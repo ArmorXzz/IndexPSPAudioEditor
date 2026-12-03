@@ -1,0 +1,11 @@
+__pycache__/
+*.pyc
+out/
+*.zip
+_batch*.json
+_b1.py
+_ren.py
+_mk*.py
+
+cpp/build/
+cpp/**/build/
