@@ -9,3 +9,4 @@ _mk*.py
 
 cpp/build/
 cpp/**/build/
+dist/
