@@ -29,11 +29,11 @@ set "TEMP=%~dp0build\tmp"
 if not exist build mkdir build
 
 echo [1/4] core tests
-"%GXX%" -std=c++17 -O2 -Wall -Wextra -I src -o build\tests.exe tests\test_core.cpp src\pspsnd.cpp src\log.cpp || exit /b 1
+"%GXX%" -std=c++17 -O2 -Wall -Wextra -I src -o build\tests.exe tests\test_core.cpp src\pspsnd.cpp src\log.cpp src\i18n.cpp || exit /b 1
 echo [2/4] cli
-"%GXX%" -std=c++17 -O2 -Wall -Wextra -I src -o build\indexpspsnd.exe src\main.cpp src\pspsnd.cpp src\log.cpp || exit /b 1
+"%GXX%" -std=c++17 -O2 -Wall -Wextra -I src -o build\indexpspsnd.exe src\main.cpp src\pspsnd.cpp src\log.cpp src\i18n.cpp || exit /b 1
 echo [3/4] gui
-"%GXX%" -std=c++17 -O2 -Wall -Wextra -mwindows -municode -DIPSND_GUI -I src -o build\indexpspsnd-gui.exe src\gui_win32.cpp src\pspsnd.cpp src\log.cpp -lcomctl32 -lole32 -lcomdlg32 -lgdi32 -lwinmm || exit /b 1
+"%GXX%" -std=c++17 -O2 -Wall -Wextra -mwindows -municode -DIPSND_GUI -I src -o build\indexpspsnd-gui.exe src\gui_win32.cpp src\pspsnd.cpp src\log.cpp src\i18n.cpp -lcomctl32 -lole32 -lcomdlg32 -lgdi32 -lwinmm || exit /b 1
 echo [4/4] run tests
 build\tests.exe
 echo.
