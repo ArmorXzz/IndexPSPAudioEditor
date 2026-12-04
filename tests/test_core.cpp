@@ -163,7 +163,7 @@ int main(int argc, char** argv) {
             std::printf("  real file: sections %zu samples %zu problems %zu\n", r.sections, r.samples,
                         r.problems.size());
             check(r.ok(), "real file check clean");
-            check(r.sections == 2124 && r.samples == 1301, "real file counts 2124/1301");
+            check(r.sections == 2124 && r.samples == 2923, "real file counts 2124/2923");
             const ipsnd::Sample* s = ps.find(5, 1);
             check(s && s->rate == 22045 && s->size == 38064, "real sample 5/1 layout");
             if (s) {

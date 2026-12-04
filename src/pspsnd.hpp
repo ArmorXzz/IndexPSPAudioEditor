@@ -4,6 +4,8 @@
 #include <cstddef>
 #include <string>
 #include <vector>
+#include <map>
+#include <utility>
 
 namespace ipsnd {
 
@@ -68,6 +70,14 @@ public:
     static bool unwrap_vag(const std::vector<uint8_t>& blob, std::vector<uint8_t>* frames,
                            uint32_t* rate);
 
+    // --- relayout support -------------------------------------------------
+    // Audio starts at (section_len - max(off+size)); verified on 2124 sections
+    // (always 16-byte aligned). Rebuild writes a canonical layout and refreshes
+    // the container index so everything after a longer sample stays valid.
+    std::map<std::pair<int, int>, std::vector<uint8_t>> over;
+    bool rebuild(std::vector<uint8_t>* out, std::string* err) const;
+    bool replace_wav_relayout(int seg, int index, const std::string& wav,
+                              size_t* written, std::string* err);
     Report check() const;
     std::vector<std::pair<uint32_t, size_t>> rate_stats() const;
 };

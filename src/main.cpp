@@ -123,17 +123,41 @@ int main(int argc, char** argv) {
             return 2;
         }
         bool silence = has(argc, argv, "--silence");
+        bool same = !has(argc, argv, "--relayout");   // relayout is still experimental
         size_t n = 0;
-        if (silence) {
-            if (!ps.replace_silence(seg, idx, &n, &err)) return fail(err);
-        } else {
-            if (!opt(argc, argv, "--wav", &wav)) {
-                usage(argv[0]);
-                return 2;
+        if (same) {
+            if (silence) {
+                if (!ps.replace_silence(seg, idx, &n, &err)) return fail(err);
+            } else {
+                if (!opt(argc, argv, "--wav", &wav)) {
+                    usage(argv[0]);
+                    return 2;
+                }
+                if (!ps.replace_wav(seg, idx, wav, &n, &err)) return fail(err);
             }
-            if (!ps.replace_wav(seg, idx, wav, &n, &err)) return fail(err);
+            if (!ps.save(out, &err)) return fail(err);
+        } else {
+            // default: rebuild the container index so a longer sample never shifts others
+            if (silence) {
+                const ipsnd::Sample* sp = ps.find(seg, idx);
+                if (!sp) return fail("sample not found");
+                std::vector<uint8_t> zeros(sp->size, 0);
+                ps.over[{seg, idx}] = zeros;
+                n = zeros.size();
+            } else {
+                if (!opt(argc, argv, "--wav", &wav)) {
+                    usage(argv[0]);
+                    return 2;
+                }
+                if (!ps.replace_wav_relayout(seg, idx, wav, &n, &err)) return fail(err);
+            }
+            std::vector<uint8_t> nb;
+            if (!ps.rebuild(&nb, &err)) return fail(err);
+            std::FILE* f = std::fopen(out.c_str(), "wb");
+            if (!f) return fail("cannot write " + out);
+            std::fwrite(nb.data(), 1, nb.size(), f);
+            std::fclose(f);
         }
-        if (!ps.save(out, &err)) return fail(err);
         ipsnd::Pspsnd back;
         std::string e2;
         if (!back.load(out, &e2)) return fail("written file does not re-parse: " + e2);

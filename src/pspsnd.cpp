@@ -119,12 +119,25 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
         if (sec.ppva + 0x20 > data.size() || std::memcmp(&data[sec.ppva], "PPVA", 4) != 0) continue;
         sec.va_size = rd32(&data[sec.ppva + 4]);
         sec.last = rd32(&data[sec.ppva + 0x14]);
-        // Audio base: section + 0x800 (verified on 2923 samples: 98.8% legal ADPCM headers,
-        // other candidates only 27%-60%).
-        sec.audio_base = s + 0x800;
-        uint32_t n = sec.last + 1;
-        size_t limit = (sec.audio_base > sec.ppva + 0x20) ? (sec.audio_base - (sec.ppva + 0x20)) / 16 : 0;
-        if (n > limit) n = (uint32_t)limit;
+        // Content length comes from the table entry; audio occupies the tail of the section:
+        //   audio_base = section_start + (content_len - max(off+size))
+        // Verified on all 2124 sections (base is always 16-byte aligned).
+        uint32_t clen = (rd32(&data[0x14 + 4 * i]) & mask) * 64u;
+        if (clen == 0 || s + clen > data.size()) clen = (uint32_t)(e - s);
+        uint32_t last = sec.last;
+        if (last > 64) last = 64;
+        uint32_t maxend = 0;
+        for (uint32_t k = 0; k <= last; ++k) {
+            size_t rec = sec.ppva + 0x20 + 16ull * k;
+            if (rec + 16 > data.size()) break;
+            uint32_t o = rd32(&data[rec]), sz = rd32(&data[rec + 8]);
+            if (o == 0xFFFFFFFFu || sz == 0 || sz == 0xFFFFFFFFu) continue;
+            if ((uint64_t)o + sz > clen) continue;
+            if (o + sz > maxend) maxend = o + sz;
+        }
+        if (maxend == 0) continue;
+        sec.audio_base = s + (size_t)(clen - maxend);
+        uint32_t n = last + 1;
         for (uint32_t k = 0; k < n; ++k) {
             size_t rec = sec.ppva + 0x20 + 16ull * k;
             if (rec + 16 > data.size()) break;
@@ -444,6 +457,120 @@ std::vector<std::pair<uint32_t, size_t>> Pspsnd::rate_stats() const {
     for (const auto& sec : sections)
         for (const auto& s : sec.samples) m[s.rate]++;
     return std::vector<std::pair<uint32_t, size_t>>(m.begin(), m.end());
+}
+
+}  // namespace ipsnd
+
+// ---------------------------------------------------------------------------
+static inline void put32(std::vector<uint8_t>& v, size_t off, uint32_t x) {
+    if (v.size() < off + 4) v.resize(off + 4, 0);
+    v[off] = (uint8_t)(x & 0xFF);
+    v[off + 1] = (uint8_t)((x >> 8) & 0xFF);
+    v[off + 2] = (uint8_t)((x >> 16) & 0xFF);
+    v[off + 3] = (uint8_t)((x >> 24) & 0xFF);
+}
+
+namespace ipsnd {
+static inline void put32(std::vector<uint8_t>& v, size_t off, uint32_t x) {
+    if (v.size() < off + 4) v.resize(off + 4, 0);
+    v[off] = (uint8_t)(x & 0xFF);
+    v[off + 1] = (uint8_t)((x >> 8) & 0xFF);
+    v[off + 2] = (uint8_t)((x >> 16) & 0xFF);
+    v[off + 3] = (uint8_t)((x >> 24) & 0xFF);
+}
+
+// Relayout: rebuild the whole file with a canonical section layout and a refreshed
+// container index, so a longer sample never shifts the following audio.
+bool Pspsnd::replace_wav_relayout(int seg, int index, const std::string& wav, size_t* written,
+                                  std::string* err) {
+    std::vector<int16_t> pcm;
+    uint32_t rate = 0;
+    if (!read_wav(wav, &pcm, &rate, err)) return false;
+    const Sample* sp = find(seg, index);
+    if (!sp) {
+        if (err) *err = "sample not found";
+        return false;
+    }
+    if (rate != sp->rate) pcm = resample(pcm, rate, sp->rate);
+    auto fr = encode(pcm);
+    if (fr.size() < 16) fr.resize(16, 0);
+    fr.resize((fr.size() + 15) / 16 * 16, 0);
+    over[{seg, index}] = fr;
+    if (written) *written = fr.size();
+    return true;
+}
+
+bool Pspsnd::rebuild(std::vector<uint8_t>* out, std::string* err) const {
+    if (sections.empty()) {
+        if (err) *err = "nothing loaded";
+        return false;
+    }
+    const size_t n = sections.size();
+    std::vector<uint8_t> body;
+    std::vector<uint32_t> table(n + 1, 0);
+    size_t start = ((0x14 + 4 * (n + 1)) + 2047) & ~(size_t)2047;
+    const size_t body_start = start;
+    for (size_t i = 0; i < n; ++i) {
+        const Section& sec = sections[i];
+        const size_t hdr_end = sec.ppva + 0x20;
+        if (hdr_end > data.size() || sec.start > hdr_end) {
+            if (err) *err = "bad section";
+            return false;
+        }
+        std::vector<uint8_t> buf(data.begin() + (ptrdiff_t)sec.start,
+                                 data.begin() + (ptrdiff_t)hdr_end);
+        const uint32_t last = sec.last;
+        const size_t recs = (size_t)(last + 1) * 16;
+        buf.resize((hdr_end - sec.start) + recs, 0);
+        for (uint32_t k = 0; k <= last; ++k) {
+            size_t r = (hdr_end - sec.start) + 16ull * k;
+            put32(buf, r + 0, 0xFFFFFFFFu);
+            put32(buf, r + 4, 0xFFFFFFFFu);
+            put32(buf, r + 8, 0xFFFFFFFFu);
+            put32(buf, r + 12, 0xFFFFFFFFu);
+        }
+        size_t audio_off = (buf.size() + 63) & ~(size_t)63;
+        buf.resize(audio_off, 0);
+        uint32_t cursor = 0;
+        for (uint32_t k = 0; k <= last; ++k) {
+            const Sample* sp = nullptr;
+            for (const auto& x : sec.samples)
+                if (x.index == (int)k) { sp = &x; break; }
+            if (!sp) continue;
+            std::vector<uint8_t> bytes;
+            auto it = over.find({sec.index, (int)k});
+            if (it != over.end()) {
+                bytes = it->second;
+            } else {
+                if (sp->abs_off + sp->size > data.size()) continue;
+                bytes.assign(data.begin() + (ptrdiff_t)sp->abs_off,
+                             data.begin() + (ptrdiff_t)(sp->abs_off + sp->size));
+            }
+            size_t r = (hdr_end - sec.start) + 16ull * k;
+            put32(buf, r + 0, cursor);
+            put32(buf, r + 4, sp->rate);
+            put32(buf, r + 8, (uint32_t)bytes.size());
+            put32(buf, r + 12, 0xFFFFFFFFu);
+            buf.insert(buf.end(), bytes.begin(), bytes.end());
+            cursor += (uint32_t)bytes.size();
+        }
+        size_t content = (buf.size() + 63) & ~(size_t)63;
+        buf.resize(content, 0);
+        size_t padded = (content + 2047) & ~(size_t)2047;
+        buf.resize(padded, 0);
+        body.insert(body.end(), buf.begin(), buf.end());
+        uint32_t lo = (uint32_t)((content + 63) / 64);
+        if (lo > mask) lo = mask;
+        table[i] = ((uint32_t)(start / chunk) << shift) | lo;
+        start += padded;
+    }
+    table[n] = ((uint32_t)(start / chunk) << shift) | 1u;
+    size_t total = start + chunk;
+    out->assign(total, 0);
+    std::memcpy(&(*out)[0], &data[0], 0x14);
+    for (size_t i = 0; i <= n; ++i) put32(*out, 0x14 + 4 * i, table[i]);
+    if (!body.empty()) std::memcpy(&(*out)[body_start], body.data(), body.size());
+    return true;
 }
 
 }  // namespace ipsnd
