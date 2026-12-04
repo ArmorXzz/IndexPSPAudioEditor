@@ -87,7 +87,7 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < pcm.size(); ++i)
             pcm[i] = (int16_t)(8000.0 * std::sin(2.0 * 3.14159265358979 * 440.0 * (double)i / 22050.0));
         auto enc = ipsnd::Pspsnd::encode(pcm);
-        check(enc.size() == pcm.size() / 28 * 16, "encode size");
+        check(enc.size() == pcm.size() / 28 * 16 + 16, "encode size (audio frames + terminator)");
         auto dec = ipsnd::Pspsnd::decode(enc.data(), enc.size());
         check(dec.size() == pcm.size(), "roundtrip length");
         long long sig = 0, err = 0;
@@ -200,7 +200,7 @@ int main(int argc, char** argv) {
         const ipsnd::Sample* c1 = c.find(1, 0);
         check(c1 && c.frames(*c1) == keep1, "relayout: untouched sample bytes identical");
         const ipsnd::Sample* c0 = c.find(0, 0);
-        check(c0 && c0->size == s0->size * 2, "relayout: edited sample grew 2x");
+        check(c0 && c0->size == s0->size * 2 + 16, "relayout: edited sample grew 2x");
 
         std::remove("t_r0.bin");
         std::remove("t_r1.bin");
@@ -360,7 +360,7 @@ int main(int argc, char** argv) {
                                         seen, bad, r2.size());
                                     check(bad == 0, "real relayout only touches the edited sample");
                                     const ipsnd::Sample* e = md.find(5, 1);
-                                    check(e && e->size == t->size * 2, "real relayout sample grew 2x");
+                                    check(e && e->size == t->size * 2 + 16, "real relayout sample grew 2x");
                                     check(md.check().ok(), "real relayout check clean");
                                 }
                                 std::remove("t_real_mod.bin");
