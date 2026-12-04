@@ -1,17 +1,11 @@
 # Changelog
 
+## v0.2.0
+- **Repository is now 100% C++** (Python implementation moved to the `python-legacy` branch)
+- New dark themed Win32 GUI: header strip, owner-drawn buttons, accent colour, per-row duration
+- **Added audio preview** (试听 / 停止) via `PlaySoundW(SND_MEMORY)`
+- `--shot out.bmp [file]` headless screenshot mode for docs/CI
+- CI now builds and tests only the C++ target
 
-## Unreleased
-
-- add a 100% C++17 implementation under `cpp/` (core + CLI + Win32 GUI, no dependencies)
-- C++ self tests cover ADPCM round trip, container fixture, WAV, VAGp and the real file
-- cross-checked: C++ and Python WAV exports are byte-identical
-
-## 0.1.0 - 2026-12-03
-
-* First public release.
-* Container / section / sample parsing (`PPHD`, `PPPG`, `PPTN`, `PPVA`).
-* Audio base resolved to `section + 0x800` (empirically, 2923 samples).
-* PS-ADPCM decode (int + MFAudio-compatible float) and encode.
-* WAV import/export, VAGp wrapper, structural report, CLI and tkinter GUI.
-* Same-length replacement with automatic re-read verification.
+## v0.1.0
+- First public release: parser, PS-ADPCM codec, WAV export, in-place replace, VAG wrapper, CLI + GUI

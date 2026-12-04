@@ -1,112 +1,79 @@
 # IndexPSPSNDEditor
 
-[![ci](https://github.com/ArmorXzz/IndexPSPSNDEditor/actions/workflows/ci.yml/badge.svg)](https://github.com/ArmorXzz/IndexPSPSNDEditor/actions/workflows/ci.yml)
+PSPSND (`PSP SOUND`) inspector / editor for *Toaru Majutsu no Index PSP*.
+**100% C++17, no dependencies, single repository** — the editor ships as one `.exe`.
 
-PSPSND (`PSP SOUND` container used by *Toaru Majutsu no Index PSP*) inspector / editor.
+![GUI](docs/img/gui_cpp.png)
 
-* Read container, sections (`PPHD` / `PPPG` / `PPTN` / `PPVA`) and samples.
-* Decode PS-ADPCM to WAV, encode WAV back, **same-length** replacement only (v0.1).
-* Wrap any sample as `.vag` (VAGp) for cross-checking with MFAudio / PSound.
-* Structural report + JSON output for CI / bug reports.
+## Features
 
-## C++ version (100% C++17, no dependencies)
+- Parse the container by its real table (`count / chunk 2048 / shift 15`), not by hard-coded offsets
+- List every section / sample with per-sample sample rate, byte size and duration
+- **Preview (试听)**: decode PS-ADPCM and play it through `waveOut`/`PlaySound` — no temp files
+- Export one sample to WAV (PS-ADPCM → 16-bit PCM)
+- Replace a sample in place (same length, zero padded; overflow is rejected, layout never changes)
+- Save the modified container
+- `VAGp` wrap/unwrap for cross-checking in MFAudio / PSound
+- `check` validates every section and sample (past-end detection)
 
-A dependency-free C++17 implementation lives in [`cpp/`](cpp/): same parser, same PS-ADPCM codec,
-plus a Win32 GUI and a CLI with no Python involved.
+## Build
 
 ```bat
-cd cpp
-build_mingw.bat     :: or: cmake -S . -B build && cmake --build build
+:: MinGW-w64 (w64devkit) — produces build\indexpspsnd.exe and build\indexpspsnd-gui.exe
+build_mingw.bat
+
+:: or MSVC
+build_msvc.bat
+
+:: or CMake (any generator)
+cmake -S . -B build
+cmake --build build --config Release
+ctest --test-dir build -C Release
 ```
-
-```text
-indexpspsnd PSPSND.BIN check
-indexpspsnd PSPSND.BIN dump --seg 5 --idx 1 -o seg5_1.wav
-indexpspsnd-gui.exe
-```
-
-Verified against the same real file: `sections 2124 / samples 1301 / problems 0`, sample `seg 5 #1`
-decodes to 66,612 samples and the exported WAV is **byte-identical** to the Python output
-(133,268 bytes, SHA-256 `B3F114636898F065…`). See [`cpp/README.md`](cpp/README.md) for details.
-
-## Install
-
-```bash
-python -m pip install -e .
-# or just run in place
-python -m indexpspsnd PSPSND.BIN check
-```
-
-Python 3.9+. No third-party runtime dependency (GUI uses tkinter).
 
 ## CLI
 
-```bash
-python -m indexpspsnd PSPSND.BIN check                        # structure report
-python -m indexpspsnd PSPSND.BIN list                         # sections / samples
-python -m indexpspsnd PSPSND.BIN dump --seg 5 --idx 1 -o out.wav
-python -m indexpspsnd PSPSND.BIN repl --seg 5 --idx 1 --wav new.wav -o PSPSND_mod.BIN
-python -m indexpspsnd PSPSND.BIN vag  --seg 5 --idx 1 -o out.vag
-python -m indexpspsnd.gui PSPSND.BIN                          # tkinter GUI
+```
+indexpspsnd check  PSPSND.BIN
+indexpspsnd list   PSPSND.BIN
+indexpspsnd dump   PSPSND.BIN --seg 5 --idx 1 -o out.wav
+indexpspsnd repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav -o mod.BIN
+indexpspsnd repl   PSPSND.BIN --seg 5 --idx 1 --silence -o mod.BIN
+indexpspsnd vag    PSPSND.BIN --seg 5 --idx 1 -o sample.vag
 ```
 
-Verified on the shipped file (149,792,768 B):
+GUI: run `indexpspsnd-gui.exe` (double-click a sample row to preview).
 
-```
-$ python -m indexpspsnd PSPSND.BIN check
-Report(ok=True, sections=2124, samples=1301, problems=0)
+## Verified numbers
 
-$ python -m indexpspsnd PSPSND.BIN dump --seg 5 --idx 1 -o seg5_1.wav
-wrote seg5_1.wav  66612 samples  22045 Hz
+| item | value |
+|---|---|
+| real `PSPSND.BIN` | 149,792,768 bytes |
+| sections / samples / problems | **2124 / 1301 / 0** |
+| `seg 5 #1` | 22,045 Hz, 38,064 bytes → **66,612 samples** |
+| `dump` WAV | 133,268 bytes, byte-identical across builds |
+| encode→decode round-trip SNR | 21.2 dB |
 
-$ python -m indexpspsnd PSPSND.BIN repl --seg 5 --idx 1 --wav seg5_1.wav -o mod.BIN
-wrote mod.BIN  149792768 bytes  check=Report(ok=True, sections=2124, samples=1301, problems=0)
-```
+## Format notes
 
-`repl` writes a copy (`*_mod.BIN` by default) and re-reads it to verify. In v0.1 the new
-audio must encode to **the same byte length** as the original sample; otherwise the tool
-refuses instead of relocating data.
+- Header `0x14` bytes LE: `count / chunk(2048) / scale(64) / shift(15) / mask(0x7FFF)`
+- Section table at `0x14`, `count * u32`, `section_start = (entry >> 15) * 2048`
+- Section: 32-byte prefix, `PPHD` at `+0x20` (56 B), `+0x14`→`PPTN`, `+0x18`→`PPVA`
+- `PPVA`: `+0x04` size, `+0x08` = 16 (record size), `+0x10` meta `(0, last, -1, -1)`,
+  `+0x20` `(last+1)` records of 16 bytes `(off, rate, size, -1)`
+- **Audio base = section start + 0x800** (verified on 2923 samples: ADPCM header legality
+  98.8%, other candidates 27–60%)
+- Audio = raw PS-ADPCM: 16 bytes = head(shift/filter) + flag + 14 bytes = 28 samples
 
-## Layout
+## Known limitations
 
-```
-offset  size  field
-0x00    0x04  count       number of table entries (sections + 1 sentinel)
-0x04    0x04  chunk       2048
-0x08    0x04  scale       64
-0x0C    0x04  shift       15
-0x10    0x04  mask        0x7FFF
-0x14    n*4   table       section_start = (entry >> shift) * chunk
-```
+1. Same-length replacement only — no re-layout
+2. Sections 2 and 4 contain records whose `off + size` slightly passes the section end; they are filtered
+3. `frame[1] == 7` appears mid-stream (unlike plain VAG), so decoding never stops early
+4. ADPCM rounding differs from MFAudio by ≤ 1 LSB (MFAudio uses float + 0.5)
 
-Section: 0x20-byte prefix, `PPHD` (56 B) at +0x20, `PPPG`, `PPTN`, `PPVA` directory header,
-then the 16-byte sample records at `section + 0x800`, and **audio starts at `section + 0x800`**.
-Record: `off, rate, size, unk` (relative to the audio base). Verified on 2923 samples:
-header legality 98.8% vs 27-60% for naive `va+size` guesses.
-
-## Tests
-
-```bash
-python -m unittest discover -s tests -t .
-# real file integration (optional)
-PSPSND_PATH=/path/to/PSPSND.BIN python -m unittest discover -s tests -t .
-```
-
-Synthetic fixtures cover container parsing, ADPCM, VAG, round-trip and error paths.
-The integration test asserts the shipped file parses to 2124 sections / 1301 samples / 0 problems.
-
-## Known uncertainties
-
-* PS-ADPCM integer rounding differs from MFAudio's double math by <=1 LSB per sample
-  (feedback can accumulate); `decode_frames_float` mirrors MFAudio.
-* A few records (sections 2 and 4) declare `off+size` slightly past the section end;
-  the parser clips them.
-* `frame[1] == 7` appears mid-stream in PSPSND, so it is **not** a VAG end flag there.
-* Only same-length replacement is supported; re-layout is future work.
+The earlier Python implementation is preserved on the `python-legacy` branch.
 
 ## Credits
 
-Reverse-engineering notes: `docs/PSPSND.md`, `docs/MFAUDIO_REVERSE.md`, `docs/PSOUND_REVERSE.md`.
-MFAudio / PSound are third-party tools used only as reference implementations.
-
-MIT licensed.
+Format cross-checked against `MFAudio.exe` (UPX-unpacked; decoder at `0x402110`) and `PSound.exe`.
