@@ -208,6 +208,55 @@ int main(int argc, char** argv) {
         std::remove("t_long.wav");
     }
 
+    // --- edit order must not matter (no index drift) ---------------
+    {
+        std::string err;
+        write_file("t_fix.bin", make_fixture());
+        std::vector<int16_t> pa(600), pb(200);
+        for (size_t i = 0; i < pa.size(); ++i) pa[i] = (int16_t)(std::sin((double)i * 0.07) * 7000.0);
+        for (size_t i = 0; i < pb.size(); ++i) pb[i] = (int16_t)(std::sin((double)i * 0.11) * 3000.0);
+        write_file("t_ord_a.wav", ipsnd::Pspsnd::wav_bytes(pa, 22050));
+        write_file("t_ord_b.wav", ipsnd::Pspsnd::wav_bytes(pb, 22050));
+
+        std::vector<uint8_t> va, vb;
+        for (int pass = 0; pass < 2; ++pass) {
+            ipsnd::Pspsnd p;
+            check(p.load("t_fix.bin", &err), "order: load fixture");
+            std::string e2;
+            size_t w = 0;
+            bool rb = false;
+            const char* toS0 = "t_ord_a.wav";
+            const char* toS1 = "t_ord_b.wav";
+            if (pass == 0) {
+                check(p.replace_wav_auto(0, 0, toS0, &w, &rb, &e2), "order: edit A");
+                check(p.replace_wav_auto(1, 0, toS1, &w, &rb, &e2), "order: edit B");
+            } else {
+                check(p.replace_wav_auto(1, 0, toS1, &w, &rb, &e2), "order: edit B first");
+                check(p.replace_wav_auto(0, 0, toS0, &w, &rb, &e2), "order: edit A second");
+            }
+            std::vector<uint8_t> out;
+            check(p.rebuild(&out, &e2), "order: rebuild");
+            (pass == 0 ? va : vb) = out;
+        }
+        if (va != vb) {
+            std::printf("  order: sizes %zu vs %zu\n", va.size(), vb.size());
+            size_t i = 0;
+            while (i < va.size() && i < vb.size() && va[i] == vb[i]) ++i;
+            std::printf("  order: first diff at %zu\n", i);
+            if (i + 32 < va.size() && i + 32 < vb.size()) {
+                std::printf("  order: A");
+                for (size_t k = 0; k < 32; ++k) std::printf(" %02X", va[i + k]);
+                std::printf("\n  order: B");
+                for (size_t k = 0; k < 32; ++k) std::printf(" %02X", vb[i + k]);
+                std::printf("\n");
+            }
+        }
+        check(va == vb, "order: byte-identical regardless of edit order");
+        std::remove("t_fix.bin");
+        std::remove("t_ord_a.wav");
+        std::remove("t_ord_b.wav");
+    }
+
     // --- VAG -------------------------------------------------------
     {
         std::vector<uint8_t> frames(64, 0);
