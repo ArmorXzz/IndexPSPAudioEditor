@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.4
+- **Fix: click/pop at the end of playback.** PS-ADPCM frames carry a VAG end marker
+  (`flags == 0x07`). Measured on the retail file: 2088 of 2923 samples have exactly one such
+  frame, 3-4 frames *before* the end of the record (the rest is padding); 825 have it on the
+  last frame; 10 have none. We used to decode the padding too, which is what you heard. Decoding
+  now stops right after the marked frame (same rule PSound uses for VAG).
+- **Encoder now writes the end marker** on the last frame, so replaced samples are
+  self-terminating exactly like the originals.
+- **Untouched sections are copied through verbatim** during `rebuild` (only their offset in the
+  container changes). Editing one sample no longer rewrites other sections' headers/padding.
+- **New test: edit order does not matter** — the same two edits applied in opposite orders must
+  produce a byte-identical file (index can no longer drift).
+
 ## v0.3.3
 - **Fix: files with non-ASCII (Chinese/Japanese) paths could not be opened from the GUI.**
   The dialog returns a wide path, which was narrowed to UTF-8, while `std::ifstream` opens
