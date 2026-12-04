@@ -5,6 +5,7 @@
 #include <vector>
 
 #include "pspsnd.hpp"
+#include "log.hpp"
 
 namespace {
 
@@ -23,6 +24,7 @@ void usage(const char* prog) {
         "  rebuild -o OUT.BIN                canonical relayout of the whole file\n"
         "  vag  --seg N --idx N -o OUT.vag  wrap sample as VAGp\n"
         "  unwrap IN.vag -o OUT.raw         strip VAGp header\n"
+        "  diag                             print what the loader saw (also appended to the log)\n"
         "  gui                              open the Win32 GUI (if built)\n",
         prog);
 }
@@ -57,6 +59,7 @@ int fail(const std::string& msg) {
 }  // namespace
 
 int main(int argc, char** argv) {
+    ipsnd::log_init(argc ? argv[0] : "indexpspsnd");
     if (argc < 3) {
         usage(argc ? argv[0] : "indexpspsnd");
         return 2;
@@ -64,11 +67,16 @@ int main(int argc, char** argv) {
     {
         std::string a1 = argv[1], a2 = (argc > 2) ? argv[2] : "";
         bool a1_is_cmd = (a1 == "check" || a1 == "list" || a1 == "dump" ||
-                          a1 == "repl" || a1 == "vag");
+                          a1 == "repl" || a1 == "vag" || a1 == "rebuild" || a1 == "diag");
         if (a1_is_cmd && argc > 2) { char* t = argv[1]; argv[1] = argv[2]; argv[2] = t; }
     }
     std::string file = argv[1];
     std::string cmd = argv[2];
+
+    if (cmd == "diag") {
+        std::printf("%s", ipsnd::diag_report(file).c_str());
+        return 0;
+    }
 
     if (cmd == "gui") {
         std::fprintf(stderr, "gui: this build has no Win32 GUI (build with -DIPSND_GUI=ON)\n");

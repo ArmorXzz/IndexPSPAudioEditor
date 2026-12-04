@@ -1,5 +1,14 @@
 # Changelog
 
+## v0.3.2
+- **Run log**: every session appends to `IndexPSPSNDEditor.log` next to the exe (falls back to
+  `%TEMP%`). The loader records file size, the first 32 bytes, the container header, and for each
+  section `start/end/pphd/pptn/ppva/clen/last/audio_base/samples`, plus every rejection reason and
+  the `PPHD`/`PPVA` sniff offsets. GUI failure dialogs now show the log path, and a new **日志**
+  button opens it.
+- **`diag` command** (CLI): `indexpspsnd <file> diag` prints the same report to stdout, so it can be
+  pasted into an issue without opening the GUI.
+
 ## v0.3.1
 - **Open by content, not by name/extension** (same idea as PSound): the dialog defaults to
   *所有文件 (\*.\*)*, and `load()` no longer trusts the header — if the container table cannot be

@@ -43,7 +43,6 @@ public:
     // Content sniffing fallback: locate PPHD/PPVA anywhere in the file (no name/extension check).
     bool load_raw_section();
     std::string sniff_message() const;
-
     uint32_t count = 0, chunk = 0, scale = 0, shift = 0, mask = 0;
     std::vector<uint8_t> data;
     std::vector<Section> sections;
@@ -89,5 +88,9 @@ public:
     Report check() const;
     std::vector<std::pair<uint32_t, size_t>> rate_stats() const;
 };
+
+// Human readable report for `diag`: what the loader saw and why it stopped.
+// Also appended to the run log, so a user can send either one.
+std::string diag_report(const std::string& path);
 
 }  // namespace ipsnd

@@ -9,7 +9,7 @@ if(NOT CMAKE_BUILD_TYPE AND NOT CMAKE_CONFIGURATION_TYPES)
   set(CMAKE_BUILD_TYPE Release CACHE STRING "" FORCE)
 endif()
 
-add_library(ipsnd_core STATIC src/pspsnd.cpp)
+add_library(ipsnd_core STATIC src/pspsnd.cpp src/log.cpp)
 target_include_directories(ipsnd_core PUBLIC src)
 
 add_executable(indexpspsnd src/main.cpp)

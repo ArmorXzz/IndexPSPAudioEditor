@@ -1,6 +1,8 @@
 // IndexPSPSNDEditor - core implementation (pure C++17).
 #include "pspsnd.hpp"
 
+#include "log.hpp"
+
 #include <algorithm>
 #include <cstdio>
 #include <cstring>
@@ -82,8 +84,15 @@ std::string json_escape(const std::string& s) {
 bool Pspsnd::load(const std::string& p, std::string* err) {
     path = p;
     sections.clear();
-    if (!slurp(p, &data, err)) return false;
+    raw = false;
+    if (!slurp(p, &data, err)) {
+        logf("load: cannot read '%s': %s", p.c_str(), err ? err->c_str() : "?");
+        return false;
+    }
+    logf("load: '%s' size=%zu first32=%s", p.c_str(), data.size(),
+         hex_dump(data.data(), data.size(), 32).c_str());
     if (data.size() < 0x18) {
+        logf("load: file too small (%zu)", data.size());
         if (err) *err = "file too small";
         return false;
     }
@@ -92,20 +101,27 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
     scale = rd32(&data[8]);
     shift = rd32(&data[12]);
     mask = rd32(&data[16]);
+    logf("load: count=%u chunk=%u scale=%u shift=%u mask=0x%X", count, chunk, scale, shift, mask);
     if (chunk != 2048 || shift != 15) {
+        logf("load: header rejected (need chunk=2048 shift=15) -> sniff");
         if (load_raw_section()) {
             raw = true;
+            logf("load: accepted as raw single section");
             return true;
         }
         if (err) *err = sniff_message();
+        logf("load: FAILED %s", err ? err->c_str() : "?");
         return false;
     }
     if ((size_t)0x14 + 4ull * count > data.size()) {
+        logf("load: table out of range (%zu + 4*%u > %zu) -> sniff", (size_t)0x14, count, data.size());
         if (load_raw_section()) {
             raw = true;
+            logf("load: accepted as raw single section");
             return true;
         }
         if (err) *err = sniff_message();
+        logf("load: FAILED %s", err ? err->c_str() : "?");
         return false;
     }
     std::vector<size_t> offs;
@@ -115,8 +131,11 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
 
     for (uint32_t i = 0; i < count; ++i) {
         size_t s = offs[i], e = offs[i + 1];
-        if (s + 0x38 > data.size()) continue;
-        if (std::memcmp(&data[s + 0x20], "PPHD", 4) != 0) continue;  // last section is PPEF
+        if (s + 0x38 > data.size()) { logf("sec %u: start %zu beyond EOF, skip", i, s); continue; }
+        if (std::memcmp(&data[s + 0x20], "PPHD", 4) != 0) {
+            if (i + 1 == count) logf("sec %u: no PPHD at +0x20 (tail marker), skip", i);
+            continue;  // last section is PPEF
+        }
         Section sec;
         sec.index = (int)i;
         sec.start = s;
@@ -124,7 +143,10 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
         sec.pphd = s + 0x20;
         sec.pptn = sec.pphd + rd32(&data[sec.pphd + 0x14]);
         sec.ppva = sec.pphd + rd32(&data[sec.pphd + 0x18]);
-        if (sec.ppva + 0x20 > data.size() || std::memcmp(&data[sec.ppva], "PPVA", 4) != 0) continue;
+        if (sec.ppva + 0x20 > data.size() || std::memcmp(&data[sec.ppva], "PPVA", 4) != 0) {
+            logf("sec %u: PPVA missing at %zu, skip", i, sec.ppva);
+            continue;
+        }
         sec.va_size = rd32(&data[sec.ppva + 4]);
         sec.last = rd32(&data[sec.ppva + 0x14]);
         // Content length comes from the table entry; audio occupies the tail of the section:
@@ -144,7 +166,10 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
             if ((uint64_t)o + sz > clen) continue;
             if (o + sz > maxend) maxend = o + sz;
         }
-        if (maxend == 0) continue;
+        if (maxend == 0) {
+            logf("sec %u: no valid records (last=%u), skip", i, sec.last);
+            continue;
+        }
         sec.audio_base = s + (size_t)(clen - maxend);
         uint32_t n = last + 1;
         for (uint32_t k = 0; k < n; ++k) {
@@ -164,16 +189,30 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
             sec.samples.push_back(sp);
         }
         sections.push_back(std::move(sec));
+        if (sections.size() <= 5 || (i % 500) == 0) {
+            const Section& z = sections.back();
+            logf("sec %u: start=%zu end=%zu pphd=%zu pptn=%zu ppva=%zu clen=%u last=%u "
+                 "maxend=%u audio_base=%zu samples=%zu",
+                 i, z.start, z.end, z.pphd, z.pptn, z.ppva, z.content_len, z.last, maxend,
+                 z.audio_base, z.samples.size());
+        }
     }
+    logf("load: sections=%zu samples=%zu", sections.size(), [&] {
+        size_t n = 0;
+        for (const Section& s : sections) n += s.samples.size();
+        return n;
+    }());
     if (sections.empty()) {
         // Content sniffing (like PSound): accept a raw single section, or a file whose
         // container table we could not walk, by locating PPHD/PPVA directly.  No
         // filename/extension is ever consulted.
         if (load_raw_section()) {
             raw = true;
+            logf("load: accepted as raw single section");
             return true;
         }
         if (err) *err = sniff_message();
+        logf("load: FAILED no sections; %s", err ? err->c_str() : "?");
         return false;
     }
     return true;
@@ -191,20 +230,30 @@ std::string Pspsnd::sniff_message() const {
 }
 
 bool Pspsnd::load_raw_section() {
-    if (data.size() < 0x100) return false;
+    if (data.size() < 0x100) {
+        logf("sniff: file too small (%zu)", data.size());
+        return false;
+    }
     size_t q = SIZE_MAX, v = SIZE_MAX;
     for (size_t i = 0; i + 4 <= data.size(); ++i)
         if (std::memcmp(&data[i], "PPHD", 4) == 0) {
             q = i;
             break;
         }
-    if (q == SIZE_MAX || q < 0x20) return false;
+    if (q == SIZE_MAX || q < 0x20) {
+        logf("sniff: no PPHD found (q=%zu)", q);
+        return false;
+    }
     for (size_t i = q; i + 4 <= data.size(); ++i)
         if (std::memcmp(&data[i], "PPVA", 4) == 0) {
             v = i;
             break;
         }
-    if (v == SIZE_MAX || v + 0x20 > data.size()) return false;
+    if (v == SIZE_MAX || v + 0x20 > data.size()) {
+        logf("sniff: PPHD at %zu but no usable PPVA (v=%zu)", q, v);
+        return false;
+    }
+    logf("sniff: PPHD at %zu, PPVA at %zu -> raw section start=%zu", q, v, q - 0x20);
 
     Section sec;
     sec.index = 0;
@@ -728,6 +777,42 @@ bool Pspsnd::rebuild(std::vector<uint8_t>* out, std::string* err) const {
     for (size_t i = 0; i <= n; ++i) put32(*out, 0x14 + 4 * i, table[i]);
     if (!body.empty()) std::memcpy(&(*out)[body_start], body.data(), body.size());
     return true;
+}
+
+std::string diag_report(const std::string& path) {
+    Pspsnd ps;
+    std::string err;
+    logf("diag: start '%s'", path.c_str());
+    bool ok = ps.load(path, &err);
+    std::ostringstream o;
+    o << "file      : " << path << "\n";
+    o << "loaded    : " << (ok ? "yes" : "NO") << "\n";
+    if (!ok) o << "error     : " << err << "\n";
+    o << "sections  : " << ps.sections.size() << "\n";
+    o << "raw       : " << (ps.raw ? "yes (single section by sniffing)" : "no") << "\n";
+    size_t ns = 0;
+    for (const Section& s : ps.sections) ns += s.samples.size();
+    o << "samples   : " << ns << "\n";
+    if (!ps.data.empty()) {
+        o << "size      : " << ps.data.size() << "\n";
+        o << "first64   : " << hex_dump(ps.data.data(), ps.data.size(), 64) << "\n";
+    }
+    o << "count     : " << ps.count << "\n";
+    o << "chunk     : " << ps.chunk << "\n";
+    o << "scale     : " << ps.scale << "\n";
+    o << "shift     : " << ps.shift << "\n";
+    o << "mask      : 0x" << std::hex << ps.mask << std::dec << "\n";
+    for (size_t i = 0; i < ps.sections.size() && i < 8; ++i) {
+        const Section& s = ps.sections[i];
+        o << "sec " << s.index << "  start=" << s.start << " end=" << s.end
+          << " pphd=" << s.pphd << " pptn=" << s.pptn << " ppva=" << s.ppva
+          << " clen=" << s.content_len << " last=" << s.last
+          << " abase=" << s.audio_base << " samples=" << s.samples.size() << "\n";
+    }
+    if (ps.sections.size() > 8) o << "... (" << (ps.sections.size() - 8) << " more sections)\n";
+    o << "log       : " << log_path() << "\n";
+    logf("diag: done ok=%d sections=%zu", (int)ok, ps.sections.size());
+    return o.str();
 }
 
 }  // namespace ipsnd

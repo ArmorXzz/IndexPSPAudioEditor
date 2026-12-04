@@ -9,13 +9,14 @@
 #include <vector>
 
 #include "pspsnd.hpp"
+#include "log.hpp"
 
-#pragma comment(lib, "comctl32.lib")
-#pragma comment(lib, "comdlg32.lib")
-#pragma comment(lib, "winmm.lib")
 
 using ipsnd::Pspsnd;
 using ipsnd::Sample;
+using ipsnd::log_init;
+using ipsnd::log_path;
+using ipsnd::logf;
 
 namespace {
 
@@ -101,9 +102,11 @@ void layout(HWND hwnd) {
         MoveWindow(b, bx, pad, btnW, btnH, TRUE);
         bx += btnW + gap;
     }
-    MoveWindow(g_hint, pad, pad + btnH + 6, rc.right - 2 * pad, 20, TRUE);
-    MoveWindow(GetDlgItem(hwnd, 1007), bx, pad + 4, 200, 22, TRUE);
-    int top = pad + btnH + 6 + 20 + 6;
+    MoveWindow(GetDlgItem(hwnd, 1008), bx, pad, 70, btnH, TRUE);
+    int row2 = pad + btnH + 6;
+    MoveWindow(GetDlgItem(hwnd, 1007), pad, row2 + 2, 200, 20, TRUE);
+    MoveWindow(g_hint, pad + 210, row2 + 2, rc.right - 2 * pad - 210, 20, TRUE);
+    int top = row2 + 24;
     MoveWindow(g_list, pad, top, rc.right - 2 * pad, rc.bottom - top - 28, TRUE);
     MoveWindow(g_status, 0, rc.bottom - 24, rc.right, 24, TRUE);
 }
@@ -119,10 +122,16 @@ void doOpen(HWND hwnd) {
     ofn.nMaxFile = MAX_PATH;
     if (!GetOpenFileNameW(&ofn)) return;
     std::string err;
+    logf("gui: open request '%s'", narrow(file).c_str());
     if (!g_ps.load(narrow(file), &err)) {
-        MessageBoxW(hwnd, widen(err).c_str(), L"打开失败", MB_ICONERROR);
+        std::wstring msg = widen(err) + L"\n\n日志：" + widen(log_path());
+        logf("gui: open failed: %s", err.c_str());
+        MessageBoxW(hwnd, msg.c_str(), L"打开失败", MB_ICONERROR);
         return;
     }
+    logf("gui: opened, sections=%zu samples=%zu raw=%d", g_ps.sections.size(),
+         [&] { size_t n = 0; for (auto& s : g_ps.sections) n += s.samples.size(); return n; }(),
+         (int)g_ps.raw);
     fillList();
 }
 
@@ -274,6 +283,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             makeButton(hwnd, 1004, L"导出 WAV…");
             makeButton(hwnd, 1005, L"替换 WAV…");
             makeButton(hwnd, 1006, L"另存为…");
+            makeButton(hwnd, 1008, L"日志");
             HWND chk = CreateWindowExW(0, L"BUTTON", L"允许变长（重建索引）",
                                        WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                                        (HMENU)(INT_PTR)1007, nullptr, nullptr);
@@ -311,6 +321,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case 1004: doExport(hwnd); break;
                 case 1005: doReplace(hwnd); break;
                 case 1006: doSaveAs(hwnd); break;
+                case 1008: {
+                    std::wstring lp = widen(log_path());
+                    logf("gui: user opened the log");
+                    ShellExecuteW(nullptr, L"open", lp.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    break;
+                }
             }
             return 0;
         case WM_NOTIFY: {
@@ -367,6 +383,12 @@ bool saveShot(HWND hwnd, const wchar_t* path) {
 
 int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     SetProcessDPIAware();
+    {
+        char exe[MAX_PATH] = {0};
+        GetModuleFileNameA(nullptr, exe, MAX_PATH);
+        log_init(exe);
+        logf("gui: start, argv=%ls", GetCommandLineW());
+    }
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES};
     InitCommonControlsEx(&icc);
 
