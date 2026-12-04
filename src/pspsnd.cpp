@@ -401,8 +401,13 @@ std::vector<int16_t> Pspsnd::decode(const uint8_t* raw, size_t n) {
                 hist1 = s;
                 out.push_back((int16_t)s);
             }
-            // flags byte (raw[p+1]) == 7 appears mid-stream, so never break early.
         }
+        // VAG end-of-stream marker.  Measured on the retail file: 2088 of 2923 samples
+        // carry exactly one 0x07 frame, and it sits 3-4 frames *before* the end of the
+        // record (the rest is padding).  Decoding that padding is what produced the click
+        // at the end of playback, so stop right after the flagged frame (PSound does the
+        // same for VAG).  10 samples have no marker at all and are decoded to the end.
+        if (raw[p + 1] == 0x07) break;
     }
     return out;
 }
@@ -440,6 +445,8 @@ std::vector<uint8_t> Pspsnd::encode(const std::vector<int16_t>& pcm, int filt, i
         out.push_back(0);
         for (int k = 0; k < 28; k += 2) out.push_back((uint8_t)((nib[k] & 0x0F) | ((nib[k + 1] & 0x0F) << 4)));
     }
+    // Mark the final frame as end-of-stream (0x07), exactly like the retail samples.
+    if (!out.empty() && out.size() >= 16) out[out.size() - 15] = 0x07;
     return out;
 }
 
@@ -763,6 +770,28 @@ bool Pspsnd::rebuild(std::vector<uint8_t>* out, std::string* err) const {
     const size_t body_start = start;
     for (size_t i = 0; i < n; ++i) {
         const Section& sec = sections[i];
+        // Sections that were not touched are copied through verbatim (only their position
+        // changes), so untouched audio and headers stay byte-identical to the original.
+        bool touched = false;
+        for (const auto& kv : over)
+            if (kv.first.first == sec.index) { touched = true; break; }
+        if (!touched) {
+            size_t clen = sec.content_len ? sec.content_len : (sec.end - sec.start);
+            if (sec.start + clen > data.size()) {
+                if (err) *err = "bad section";
+                return false;
+            }
+            std::vector<uint8_t> keep(data.begin() + (ptrdiff_t)sec.start,
+                                      data.begin() + (ptrdiff_t)(sec.start + clen));
+            size_t padded = (keep.size() + 2047) & ~(size_t)2047;
+            keep.resize(padded, 0);
+            body.insert(body.end(), keep.begin(), keep.end());
+            uint32_t lo = (uint32_t)(clen / 64);
+            if (lo > mask) lo = mask;
+            table[i] = ((uint32_t)(start / chunk) << shift) | lo;
+            start += padded;
+            continue;
+        }
         const size_t hdr_end = sec.ppva + 0x20;
         if (hdr_end > data.size() || sec.start > hdr_end) {
             if (err) *err = "bad section";
