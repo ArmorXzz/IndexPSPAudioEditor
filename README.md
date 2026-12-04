@@ -1,7 +1,7 @@
 # IndexPSPSNDEditor
 
 PSPSND (`PSP SOUND`) inspector / editor for *Toaru Majutsu no Index PSP*.
-**100% C++17, no dependencies, single repository** — the editor ships as one `.exe`.
+Single `.exe`, no runtime dependencies.
 
 ![GUI](docs/img/gui_cpp.png)
 
