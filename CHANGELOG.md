@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.3
+- **Fix: files with non-ASCII (Chinese/Japanese) paths could not be opened from the GUI.**
+  The dialog returns a wide path, which was narrowed to UTF-8, while `std::ifstream` opens
+  narrow paths with the ANSI code page — so `load()` reported `cannot open …` for a file that
+  existed. All reads and writes now go through `_wfopen` (UTF-8 first, ANSI fallback), which also
+  fixes exporting/replacing into a non-ASCII directory.
+
 ## v0.3.2
 - **Run log**: every session appends to `IndexPSPSNDEditor.log` next to the exe (falls back to
   `%TEMP%`). The loader records file size, the first 32 bytes, the container header, and for each
