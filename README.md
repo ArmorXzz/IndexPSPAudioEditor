@@ -72,7 +72,7 @@ GUI: run `indexpspsnd-gui.exe` (double-click a sample row to preview).
 3. `frame[1] == 7` appears mid-stream (unlike plain VAG), so decoding never stops early
 4. ADPCM rounding differs from MFAudio by ≤ 1 LSB (MFAudio uses float + 0.5)
 
-The earlier Python implementation is preserved on the `python-legacy` branch.
+An earlier Python prototype lives on the `python-legacy` branch (not used by the editor).
 
 ## Credits
 
