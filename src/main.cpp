@@ -58,6 +58,12 @@ int main(int argc, char** argv) {
         usage(argc ? argv[0] : "indexpspsnd");
         return 2;
     }
+    {
+        std::string a1 = argv[1], a2 = (argc > 2) ? argv[2] : "";
+        bool a1_is_cmd = (a1 == "check" || a1 == "list" || a1 == "dump" ||
+                          a1 == "repl" || a1 == "vag");
+        if (a1_is_cmd && argc > 2) { char* t = argv[1]; argv[1] = argv[2]; argv[2] = t; }
+    }
     std::string file = argv[1];
     std::string cmd = argv[2];
 
