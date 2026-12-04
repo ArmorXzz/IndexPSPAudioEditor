@@ -382,6 +382,12 @@ std::vector<int16_t> Pspsnd::decode(const uint8_t* raw, size_t n) {
     out.reserve((n / 16) * 28);
     int hist1 = 0, hist2 = 0;
     for (size_t p = 0; p + 15 < n; p += 16) {
+        // VAG marker frame: flag byte 0x07.  On the retail file its payload is 0x77 filler
+        // (decodes to a full-scale burst, RMS ~28672 while the neighbouring frames are 0),
+        // so it must NOT be decoded — it only marks the end of the stream.  2088 of 2923
+        // samples carry it 3-4 frames before the record end, 825 on the last frame,
+        // 10 samples have none.  Stop *before* it.
+        if (raw[p + 1] == 0x07) break;
         uint8_t head = raw[p];
         int sh = head & 0x0F;
         int filt = (head >> 4) & 0x0F;
@@ -402,12 +408,6 @@ std::vector<int16_t> Pspsnd::decode(const uint8_t* raw, size_t n) {
                 out.push_back((int16_t)s);
             }
         }
-        // VAG end-of-stream marker.  Measured on the retail file: 2088 of 2923 samples
-        // carry exactly one 0x07 frame, and it sits 3-4 frames *before* the end of the
-        // record (the rest is padding).  Decoding that padding is what produced the click
-        // at the end of playback, so stop right after the flagged frame (PSound does the
-        // same for VAG).  10 samples have no marker at all and are decoded to the end.
-        if (raw[p + 1] == 0x07) break;
     }
     return out;
 }
@@ -445,8 +445,13 @@ std::vector<uint8_t> Pspsnd::encode(const std::vector<int16_t>& pcm, int filt, i
         out.push_back(0);
         for (int k = 0; k < 28; k += 2) out.push_back((uint8_t)((nib[k] & 0x0F) | ((nib[k + 1] & 0x0F) << 4)));
     }
-    // Mark the final frame as end-of-stream (0x07), exactly like the retail samples.
-    if (!out.empty() && out.size() >= 16) out[out.size() - 15] = 0x07;
+    // Terminator frame, byte-for-byte the same shape the retail file uses:
+    // header 00 07 followed by 0x77 filler (payload is never decoded).
+    if (!out.empty()) {
+        out.push_back(0x00);
+        out.push_back(0x07);
+        out.insert(out.end(), 14, 0x77);
+    }
     return out;
 }
 
