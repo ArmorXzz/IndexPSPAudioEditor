@@ -10,6 +10,10 @@
 #include <map>
 #include <sstream>
 
+#if defined(_WIN32)
+#include <windows.h>
+#endif
+
 namespace ipsnd {
 namespace {
 
@@ -26,21 +30,72 @@ inline void wr32(std::vector<uint8_t>& v, uint32_t x) {
     v.push_back((uint8_t)((x >> 24) & 0xFF));
 }
 
+// Paths arriving from the GUI are UTF-8 (wide -> narrow with CP_UTF8), while paths
+// arriving from a console argv are ANSI.  Pick whichever decoding actually exists on
+// disk, so both work.  (std::ifstream takes a narrow path and uses the ANSI code page,
+// which is why non-ASCII UTF-8 names used to fail with "cannot open".)
+static bool to_wide_path(const std::string& p, std::wstring* w) {
+#if defined(_WIN32)
+    int n = MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, p.c_str(), (int)p.size(), nullptr, 0);
+    if (n > 0) {
+        w->assign((size_t)n, L'\0');
+        MultiByteToWideChar(CP_UTF8, 0, p.c_str(), (int)p.size(), &(*w)[0], n);
+        return true;
+    }
+    n = MultiByteToWideChar(CP_ACP, 0, p.c_str(), (int)p.size(), nullptr, 0);
+    if (n > 0) {
+        w->assign((size_t)n, L'\0');
+        MultiByteToWideChar(CP_ACP, 0, p.c_str(), (int)p.size(), &(*w)[0], n);
+        return true;
+    }
+#endif
+    (void)p;
+    (void)w;
+    return false;
+}
+
+static std::FILE* open_read(const std::string& p) {
+#if defined(_WIN32)
+    std::wstring w;
+    if (to_wide_path(p, &w)) {
+        if (std::FILE* f = _wfopen(w.c_str(), L"rb")) return f;
+    }
+#endif
+    return std::fopen(p.c_str(), "rb");
+}
+
+static std::FILE* open_write(const std::string& p) {
+#if defined(_WIN32)
+    std::wstring w;
+    if (to_wide_path(p, &w)) {
+        if (std::FILE* f = _wfopen(w.c_str(), L"wb")) return f;
+    }
+#endif
+    return std::fopen(p.c_str(), "wb");
+}
+
 bool slurp(const std::string& path, std::vector<uint8_t>* out, std::string* err) {
-    std::ifstream f(path, std::ios::binary);
+    std::FILE* f = open_read(path);
     if (!f) {
         if (err) *err = "cannot open " + path;
         return false;
     }
-    f.seekg(0, std::ios::end);
-    std::streamoff n = f.tellg();
-    f.seekg(0, std::ios::beg);
+    if (std::fseek(f, 0, SEEK_END) != 0) {
+        std::fclose(f);
+        if (err) *err = "bad size";
+        return false;
+    }
+    long n = std::ftell(f);
+    std::rewind(f);
     if (n < 0) {
+        std::fclose(f);
         if (err) *err = "bad size";
         return false;
     }
     out->resize((size_t)n);
-    if (n && !f.read((char*)out->data(), n)) {
+    size_t got = n ? std::fread(out->data(), 1, (size_t)n, f) : 0;
+    std::fclose(f);
+    if (got != (size_t)n) {
         if (err) *err = "read error";
         return false;
     }
@@ -48,13 +103,16 @@ bool slurp(const std::string& path, std::vector<uint8_t>* out, std::string* err)
 }
 
 bool dump(const std::string& path, const std::vector<uint8_t>& v, std::string* err) {
-    std::ofstream f(path, std::ios::binary);
+    std::FILE* f = open_write(path);
     if (!f) {
         if (err) *err = "cannot write " + path;
         return false;
     }
-    if (!v.empty()) f.write((const char*)v.data(), (std::streamsize)v.size());
-    return (bool)f;
+    size_t put = v.empty() ? 0 : std::fwrite(v.data(), 1, v.size(), f);
+    bool ok = (put == v.size());
+    if (std::fclose(f) != 0) ok = false;
+    if (!ok && err) *err = "write error";
+    return ok;
 }
 
 std::string json_escape(const std::string& s) {
