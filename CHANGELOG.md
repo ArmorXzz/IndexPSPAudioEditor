@@ -1,5 +1,12 @@
 # Changelog
 
+## v0.3.1
+- **Open by content, not by name/extension** (same idea as PSound): the dialog defaults to
+  *所有文件 (\*.\*)*, and `load()` no longer trusts the header — if the container table cannot be
+  walked it scans for `PPHD` / `PPVA` and opens the file as a **raw single section**.
+  The title bar then shows 「裸单段，按内容识别」.
+- Failure messages now include file size, the first 4 bytes and the parsed `count/chunk/shift`.
+
 ## v0.3.0
 - **Equal-length limit removed**: replacing a sample with a different length now rebuilds the
   container index (section offsets, per-record `off/size`, next-entry index) so nothing after it

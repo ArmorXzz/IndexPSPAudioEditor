@@ -80,8 +80,8 @@ void fillList() {
     (void)problems;
 
     wchar_t hint[512];
-    swprintf(hint, 512, L"%ls   段 %d   样本 %d", widen(g_ps.path).c_str(),
-             (int)g_ps.sections.size(), (int)g_rows.size());
+    swprintf(hint, 512, L"%ls%ls   段 %d   样本 %d", widen(g_ps.path).c_str(),
+             g_ps.raw ? L"（裸单段，按内容识别）" : L"", (int)g_ps.sections.size(), (int)g_rows.size());
     SetWindowTextW(g_hint, hint);
     auto rep = g_ps.check();
     wchar_t st[256];
@@ -113,7 +113,8 @@ void doOpen(HWND hwnd) {
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = L"PSPSND (*.BIN)\0*.BIN\0All files\0*.*\0";
+    ofn.lpstrFilter =
+        L"所有文件 (*.*)\0*.*\0PSPSND (*.BIN;*.PSPSND;*.SND)\0*.BIN;*.PSPSND;*.SND;*.bin\0";
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH;
     if (!GetOpenFileNameW(&ofn)) return;

@@ -93,11 +93,19 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
     shift = rd32(&data[12]);
     mask = rd32(&data[16]);
     if (chunk != 2048 || shift != 15) {
-        if (err) *err = "unsupported container (chunk/shift)";
+        if (load_raw_section()) {
+            raw = true;
+            return true;
+        }
+        if (err) *err = sniff_message();
         return false;
     }
     if ((size_t)0x14 + 4ull * count > data.size()) {
-        if (err) *err = "table out of range";
+        if (load_raw_section()) {
+            raw = true;
+            return true;
+        }
+        if (err) *err = sniff_message();
         return false;
     }
     std::vector<size_t> offs;
@@ -158,9 +166,90 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
         sections.push_back(std::move(sec));
     }
     if (sections.empty()) {
-        if (err) *err = "no parsable sections (PPHD/PPVA mismatch)";
+        // Content sniffing (like PSound): accept a raw single section, or a file whose
+        // container table we could not walk, by locating PPHD/PPVA directly.  No
+        // filename/extension is ever consulted.
+        if (load_raw_section()) {
+            raw = true;
+            return true;
+        }
+        if (err) *err = sniff_message();
         return false;
     }
+    return true;
+}
+
+std::string Pspsnd::sniff_message() const {
+    char b[256];
+    unsigned a0 = data.size() > 0 ? data[0] : 0, a1 = data.size() > 1 ? data[1] : 0;
+    unsigned a2 = data.size() > 2 ? data[2] : 0, a3 = data.size() > 3 ? data[3] : 0;
+    std::snprintf(b, sizeof b,
+                  "not a PSPSND container (size %zu, first bytes %02X %02X %02X %02X, "
+                  "count=%u chunk=%u shift=%u)",
+                  data.size(), a0, a1, a2, a3, count, chunk, shift);
+    return b;
+}
+
+bool Pspsnd::load_raw_section() {
+    if (data.size() < 0x100) return false;
+    size_t q = SIZE_MAX, v = SIZE_MAX;
+    for (size_t i = 0; i + 4 <= data.size(); ++i)
+        if (std::memcmp(&data[i], "PPHD", 4) == 0) {
+            q = i;
+            break;
+        }
+    if (q == SIZE_MAX || q < 0x20) return false;
+    for (size_t i = q; i + 4 <= data.size(); ++i)
+        if (std::memcmp(&data[i], "PPVA", 4) == 0) {
+            v = i;
+            break;
+        }
+    if (v == SIZE_MAX || v + 0x20 > data.size()) return false;
+
+    Section sec;
+    sec.index = 0;
+    sec.start = q - 0x20;
+    sec.end = data.size();
+    sec.pphd = q;
+    sec.pptn = q;
+    sec.ppva = v;
+    sec.va_size = rd32(&data[v + 4]);
+    sec.last = rd32(&data[v + 0x14]);
+    uint32_t clen = (uint32_t)(sec.end - sec.start);
+    sec.content_len = clen;
+    uint32_t last = sec.last;
+    if (last > 64) last = 64;
+    uint32_t maxend = 0;
+    for (uint32_t k = 0; k <= last; ++k) {
+        size_t rec = sec.ppva + 0x20 + 16ull * k;
+        if (rec + 16 > data.size()) break;
+        uint32_t o = rd32(&data[rec]), sz = rd32(&data[rec + 8]);
+        if (o == 0xFFFFFFFFu || sz == 0 || sz == 0xFFFFFFFFu) continue;
+        if ((uint64_t)o + sz > clen) continue;
+        if (o + sz > maxend) maxend = o + sz;
+    }
+    if (maxend == 0) return false;
+    sec.audio_base = sec.start + (size_t)(clen - maxend);
+    for (uint32_t k = 0; k <= last; ++k) {
+        size_t rec = sec.ppva + 0x20 + 16ull * k;
+        if (rec + 16 > data.size()) break;
+        uint32_t o = rd32(&data[rec]), r = rd32(&data[rec + 4]), sz = rd32(&data[rec + 8]);
+        if (o == 0xFFFFFFFFu || sz == 0 || sz == 0xFFFFFFFFu) continue;
+        if (sec.end < sec.audio_base) continue;
+        if ((uint64_t)o + sz > (uint64_t)(sec.end - sec.audio_base)) continue;
+        Sample sp;
+        sp.seg = 0;
+        sp.index = (int)k;
+        sp.off = o;
+        sp.rate = r;
+        sp.size = sz;
+        sp.abs_off = sec.audio_base + o;
+        sec.samples.push_back(sp);
+    }
+    if (sec.samples.empty()) return false;
+    sections.push_back(std::move(sec));
+    count = 1;
+    mask = 0x7FFF;
     return true;
 }
 
@@ -442,7 +531,7 @@ Report Pspsnd::check() const {
             std::snprintf(buf, sizeof buf, "section %d: audio base beyond section end", sec.index);
             r.problems.push_back(buf);
         }
-        if (sec.content_len) {
+        if (sec.content_len && !raw) {
             uint32_t maxend = 0;
             for (const auto& s : sec.samples)
                 if (s.off + s.size > maxend) maxend = s.off + s.size;

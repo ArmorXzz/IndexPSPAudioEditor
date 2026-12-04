@@ -40,11 +40,15 @@ class Pspsnd {
 public:
     bool load(const std::string& path, std::string* err = nullptr);
     bool save(const std::string& path, std::string* err = nullptr) const;
+    // Content sniffing fallback: locate PPHD/PPVA anywhere in the file (no name/extension check).
+    bool load_raw_section();
+    std::string sniff_message() const;
 
     uint32_t count = 0, chunk = 0, scale = 0, shift = 0, mask = 0;
     std::vector<uint8_t> data;
     std::vector<Section> sections;
     std::string path;
+    bool raw = false;  // loaded by content sniffing (single raw section, no container table)
 
     const Section& section(int seg) const { return sections.at((size_t)seg); }
     const Sample* find(int seg, int index) const;
