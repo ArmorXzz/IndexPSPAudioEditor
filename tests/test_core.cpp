@@ -18,6 +18,14 @@ void check(bool cond, const char* what) {
     }
 }
 
+bool write_file(const char* path, const std::vector<uint8_t>& v) {
+    std::FILE* f = std::fopen(path, "wb");
+    if (!f) return false;
+    std::fwrite(v.data(), 1, v.size(), f);
+    std::fclose(f);
+    return true;
+}
+
 // Build a minimal but valid PSPSND image in memory: 2 sections, 1 sample each.
 std::vector<uint8_t> make_fixture() {
     const size_t kSecBytes = 0x2000;
@@ -137,6 +145,69 @@ int main(int argc, char** argv) {
         std::remove("t_out.wav");
     }
 
+    // --- rebuild / relayout ---------------------------------------
+    {
+        auto img = make_fixture();
+        write_file("t_r0.bin", img);
+        ipsnd::Pspsnd a;
+        std::string err;
+        check(a.load("t_r0.bin", &err), "rebuild: load fixture");
+        std::vector<uint8_t> r1;
+        check(a.rebuild(&r1, &err), "rebuild: first pass");
+        write_file("t_r1.bin", r1);
+        ipsnd::Pspsnd b;
+        check(b.load("t_r1.bin", &err), "rebuild: reload");
+        check(b.check().ok(), "rebuild: check clean");
+        std::vector<uint8_t> r2;
+        check(b.rebuild(&r2, &err), "rebuild: second pass");
+        check(r1 == r2, "rebuild: byte-idempotent");
+
+        // audio base congruence on every section
+        bool cong = true;
+        for (const auto& sec : b.sections) {
+            uint32_t maxend = 0;
+            for (const auto& s : sec.samples)
+                if (s.off + s.size > maxend) maxend = s.off + s.size;
+            if ((sec.content_len % 64) != 0) cong = false;
+            if (maxend && ((sec.content_len - maxend) % 16) != 0) cong = false;
+        }
+        check(cong, "rebuild: content_len % 64 == 0 and base % 16 == 0");
+
+        // longer replacement: only the edited sample changes
+        const ipsnd::Sample* s0 = b.find(0, 0);
+        const ipsnd::Sample* s1 = b.find(1, 0);
+        check(s0 && s1, "relayout: fixture samples present");
+        if (!s0 || !s1) {
+            std::remove("t_r0.bin");
+            std::remove("t_r1.bin");
+            return g_fail ? 1 : 0;
+        }
+        auto fr0 = b.frames(*s0);
+        std::vector<int16_t> pcm0 = ipsnd::Pspsnd::decode(fr0.data(), fr0.size());
+        std::vector<int16_t> longPcm = pcm0;
+        longPcm.insert(longPcm.end(), pcm0.begin(), pcm0.end());
+        auto wavLong = ipsnd::Pspsnd::wav_bytes(longPcm, s0->rate);
+        write_file("t_long.wav", wavLong);
+        auto keep1 = b.frames(*s1);
+        size_t written = 0;
+        check(b.replace_wav_relayout(0, 0, "t_long.wav", &written, &err), "relayout: replace");
+        std::vector<uint8_t> r3;
+        check(b.rebuild(&r3, &err), "relayout: rebuild");
+        write_file("t_r3.bin", r3);
+        ipsnd::Pspsnd c;
+        check(c.load("t_r3.bin", &err), "relayout: reload");
+        check(c.check().ok(), "relayout: check clean");
+        const ipsnd::Sample* c1 = c.find(1, 0);
+        check(c1 && c.frames(*c1) == keep1, "relayout: untouched sample bytes identical");
+        const ipsnd::Sample* c0 = c.find(0, 0);
+        check(c0 && c0->size == s0->size * 2, "relayout: edited sample grew 2x");
+
+        std::remove("t_r0.bin");
+        std::remove("t_r1.bin");
+        std::remove("t_r3.bin");
+        std::remove("t_long.wav");
+    }
+
     // --- VAG -------------------------------------------------------
     {
         std::vector<uint8_t> frames(64, 0);
@@ -177,6 +248,79 @@ int main(int argc, char** argv) {
                 } else {
                     check(false, "real extract");
                 }
+            }
+
+            // canonical rebuild must keep every sample's frames byte-identical
+            std::vector<uint8_t> r1;
+            if (!ps.rebuild(&r1, &err)) {
+                check(false, "real rebuild");
+            } else {
+                write_file("t_real_r.bin", r1);
+                ipsnd::Pspsnd rb;
+                if (!rb.load("t_real_r.bin", &err)) {
+                    check(false, "real rebuild reload");
+                } else {
+                    auto rr = rb.check();
+                    check(rr.ok(), "real rebuild check clean");
+                    check(rr.sections == 2124 && rr.samples == 2923, "real rebuild counts");
+                    size_t diff = 0, cmp = 0;
+                    for (const auto& sec : ps.sections)
+                        for (const auto& smp : sec.samples) {
+                            const ipsnd::Sample* o = rb.find(smp.seg, smp.index);
+                            if (!o) {
+                                ++diff;
+                                continue;
+                            }
+                            ++cmp;
+                            if (rb.frames(*o) != ps.frames(smp)) ++diff;
+                        }
+                    std::printf("  rebuild: compared %zu samples, %zu differ\n", cmp, diff);
+                    check(diff == 0, "real rebuild keeps all samples byte-identical");
+
+                    // 2x length replacement on 5/1 -> only that sample changes
+                    const ipsnd::Sample* t = rb.find(5, 1);
+                    if (t) {
+                        auto raw = rb.frames(*t);
+                        auto pcm = ipsnd::Pspsnd::decode(raw.data(), raw.size());
+                        auto twice = pcm;
+                        twice.insert(twice.end(), pcm.begin(), pcm.end());
+                        write_file("t_real_long.wav", ipsnd::Pspsnd::wav_bytes(twice, t->rate));
+                        size_t w = 0;
+                        if (!rb.replace_wav_relayout(5, 1, "t_real_long.wav", &w, &err)) {
+                            check(false, "real relayout replace");
+                        } else {
+                            std::vector<uint8_t> r2;
+                            if (!rb.rebuild(&r2, &err)) {
+                                check(false, "real relayout rebuild");
+                            } else {
+                                write_file("t_real_mod.bin", r2);
+                                ipsnd::Pspsnd md;
+                                if (!md.load("t_real_mod.bin", &err)) {
+                                    check(false, "real relayout reload");
+                                } else {
+                                    size_t bad = 0, seen = 0;
+                                    for (const auto& sec : ps.sections)
+                                        for (const auto& smp : sec.samples) {
+                                            if (smp.seg == 5 && smp.index == 1) continue;
+                                            const ipsnd::Sample* o = md.find(smp.seg, smp.index);
+                                            if (!o || md.frames(*o) != ps.frames(smp)) ++bad;
+                                            ++seen;
+                                        }
+                                    std::printf(
+                                        "  relayout: %zu other samples, %zu changed, new size %zu\n",
+                                        seen, bad, r2.size());
+                                    check(bad == 0, "real relayout only touches the edited sample");
+                                    const ipsnd::Sample* e = md.find(5, 1);
+                                    check(e && e->size == t->size * 2, "real relayout sample grew 2x");
+                                    check(md.check().ok(), "real relayout check clean");
+                                }
+                                std::remove("t_real_mod.bin");
+                            }
+                        }
+                        std::remove("t_real_long.wav");
+                    }
+                }
+                std::remove("t_real_r.bin");
             }
         }
     } else {

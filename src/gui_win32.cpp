@@ -54,6 +54,7 @@ void fillList() {
     size_t problems = 0;
     for (const auto& sec : g_ps.sections) {
         for (const auto& s : sec.samples) {
+            std::wstring ord = std::to_wstring(row + 1);
             std::wstring seg = std::to_wstring(s.seg);
             std::wstring idx = std::to_wstring(s.index);
             std::wstring rate = std::to_wstring(s.rate);
@@ -64,12 +65,13 @@ void fillList() {
             LVITEMW it{};
             it.mask = LVIF_TEXT;
             it.iItem = row;
-            it.pszText = &seg[0];
+            it.pszText = &ord[0];
             int i = (int)SendMessageW(g_list, LVM_INSERTITEMW, 0, (LPARAM)&it);
-            ListView_SetItemText(g_list, i, 1, &idx[0]);
-            ListView_SetItemText(g_list, i, 2, &rate[0]);
-            ListView_SetItemText(g_list, i, 3, &bytes[0]);
-            ListView_SetItemText(g_list, i, 4, dbuf);
+            ListView_SetItemText(g_list, i, 1, &seg[0]);
+            ListView_SetItemText(g_list, i, 2, &idx[0]);
+            ListView_SetItemText(g_list, i, 3, &rate[0]);
+            ListView_SetItemText(g_list, i, 4, &bytes[0]);
+            ListView_SetItemText(g_list, i, 5, dbuf);
             g_rows.emplace_back(s.seg, s.index);
             ++row;
         }
@@ -100,6 +102,7 @@ void layout(HWND hwnd) {
         bx += btnW + gap;
     }
     MoveWindow(g_hint, pad, pad + btnH + 6, rc.right - 2 * pad, 20, TRUE);
+    MoveWindow(GetDlgItem(hwnd, 1007), bx, pad + 4, 200, 22, TRUE);
     int top = pad + btnH + 6 + 20 + 6;
     MoveWindow(g_list, pad, top, rc.right - 2 * pad, rc.bottom - top - 28, TRUE);
     MoveWindow(g_status, 0, rc.bottom - 24, rc.right, 24, TRUE);
@@ -183,6 +186,48 @@ void doReplace(HWND hwnd) {
     if (!GetOpenFileNameW(&ofn)) return;
     std::string err;
     size_t written = 0;
+    bool allow = IsDlgButtonChecked(hwnd, 1007) == BST_CHECKED;
+    if (allow) {
+        // Length may change: rebuild the container index so nothing after it shifts.
+        bool rebuilt = false;
+        if (!g_ps.replace_wav_auto(g_rows[r].first, g_rows[r].second, narrow(file), &written, &rebuilt,
+                                   &err)) {
+            MessageBoxW(hwnd, widen(err).c_str(), L"替换失败", MB_ICONERROR);
+            return;
+        }
+        if (!rebuilt) {
+            wchar_t st[256];
+            swprintf(st, 256, L"已替换：写入 %zu 字节（等长，无需重建索引）", written);
+            setStatus(st);
+            return;
+        }
+        wchar_t out[MAX_PATH] = L"PSPSND_mod.BIN";
+        OPENFILENAMEW sof{};
+        sof.lStructSize = sizeof(sof);
+        sof.hwndOwner = hwnd;
+        sof.lpstrFilter = L"BIN (*.BIN)\0*.BIN\0";
+        sof.lpstrFile = out;
+        sof.nMaxFile = MAX_PATH;
+        sof.lpstrDefExt = L"BIN";
+        if (!GetSaveFileNameW(&sof)) return;
+        std::vector<uint8_t> nb;
+        if (!g_ps.rebuild(&nb, &err)) {
+            MessageBoxW(hwnd, widen(err).c_str(), L"重建失败", MB_ICONERROR);
+            return;
+        }
+        std::FILE* f = std::fopen(narrow(out).c_str(), "wb");
+        if (!f) {
+            MessageBoxW(hwnd, L"无法写入输出文件", L"重建失败", MB_ICONERROR);
+            return;
+        }
+        std::fwrite(nb.data(), 1, nb.size(), f);
+        std::fclose(f);
+        wchar_t st[512];
+        swprintf(st, 512, L"已替换并重建索引：写入 %zu 字节 → %ls（%zu 字节，需重新打开）", written,
+                 out, nb.size());
+        setStatus(st);
+        return;
+    }
     if (!g_ps.replace_wav(g_rows[r].first, g_rows[r].second, narrow(file), &written, &err)) {
         MessageBoxW(hwnd, widen(err).c_str(), L"替换失败", MB_ICONERROR);
         return;
@@ -228,6 +273,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             makeButton(hwnd, 1004, L"导出 WAV…");
             makeButton(hwnd, 1005, L"替换 WAV…");
             makeButton(hwnd, 1006, L"另存为…");
+            HWND chk = CreateWindowExW(0, L"BUTTON", L"允许变长（重建索引）",
+                                       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                                       (HMENU)(INT_PTR)1007, nullptr, nullptr);
+            SendMessageW(chk, BM_SETCHECK, BST_CHECKED, 0);
             g_hint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
                                      hwnd, nullptr, nullptr, nullptr);
             g_list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
@@ -235,9 +284,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                      hwnd, nullptr, nullptr, nullptr);
             ListView_SetExtendedListViewStyle(
                 g_list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
-            const wchar_t* cols[] = {L"段", L"#", L"采样率", L"字节", L"时长(s)"};
-            int widths[] = {70, 60, 90, 90, 90};
-            for (int i = 0; i < 5; ++i) {
+            const wchar_t* cols[] = {L"序", L"段", L"#", L"采样率", L"字节", L"时长(s)"};
+            int widths[] = {56, 64, 56, 90, 90, 90};
+            for (int i = 0; i < 6; ++i) {
                 LVCOLUMNW c{};
                 c.mask = LVCF_TEXT | LVCF_WIDTH;
                 c.pszText = (LPWSTR)cols[i];

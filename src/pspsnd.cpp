@@ -124,6 +124,7 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
         // Verified on all 2124 sections (base is always 16-byte aligned).
         uint32_t clen = (rd32(&data[0x14 + 4 * i]) & mask) * 64u;
         if (clen == 0 || s + clen > data.size()) clen = (uint32_t)(e - s);
+        sec.content_len = clen;
         uint32_t last = sec.last;
         if (last > 64) last = 64;
         uint32_t maxend = 0;
@@ -441,6 +442,21 @@ Report Pspsnd::check() const {
             std::snprintf(buf, sizeof buf, "section %d: audio base beyond section end", sec.index);
             r.problems.push_back(buf);
         }
+        if (sec.content_len) {
+            uint32_t maxend = 0;
+            for (const auto& s : sec.samples)
+                if (s.off + s.size > maxend) maxend = s.off + s.size;
+            if ((sec.content_len % 64) != 0) {
+                char buf[96];
+                std::snprintf(buf, sizeof buf, "section %d: content length not 64-aligned", sec.index);
+                r.problems.push_back(buf);
+            }
+            if (maxend && ((sec.content_len - maxend) % 16) != 0) {
+                char buf[96];
+                std::snprintf(buf, sizeof buf, "section %d: audio base not 16-aligned", sec.index);
+                r.problems.push_back(buf);
+            }
+        }
         for (const auto& s : sec.samples) {
             if (s.abs_off + s.size > sec.end) {
                 char buf[96];
@@ -461,7 +477,7 @@ std::vector<std::pair<uint32_t, size_t>> Pspsnd::rate_stats() const {
 
 }  // namespace ipsnd
 
-// ---------------------------------------------------------------------------
+// ---------------------------------------------------------------------------
 static inline void put32(std::vector<uint8_t>& v, size_t off, uint32_t x) {
     if (v.size() < off + 4) v.resize(off + 4, 0);
     v[off] = (uint8_t)(x & 0xFF);
@@ -469,7 +485,7 @@ static inline void put32(std::vector<uint8_t>& v, size_t off, uint32_t x) {
     v[off + 2] = (uint8_t)((x >> 16) & 0xFF);
     v[off + 3] = (uint8_t)((x >> 24) & 0xFF);
 }
-
+
 namespace ipsnd {
 static inline void put32(std::vector<uint8_t>& v, size_t off, uint32_t x) {
     if (v.size() < off + 4) v.resize(off + 4, 0);
@@ -481,6 +497,45 @@ static inline void put32(std::vector<uint8_t>& v, size_t off, uint32_t x) {
 
 // Relayout: rebuild the whole file with a canonical section layout and a refreshed
 // container index, so a longer sample never shifts the following audio.
+//
+// The audio base is derived on load as (content_len - max(off+size)), so a rebuild
+// must satisfy that equation *exactly*: no tail padding after the audio, otherwise
+// a re-parse would shift every sample by the pad amount.  Every off/size is a
+// multiple of 16, hence maxend is too; padding the gap between the record table and
+// the audio (0..63 bytes) lets us make content_len a multiple of 64 while keeping
+// content_len - maxend == audio_off and audio_off % 16 == 0.
+static inline size_t pick_audio_off(size_t records_end, uint32_t maxend) {
+    size_t r = (size_t)((64u - (maxend % 64u)) % 64u);
+    size_t off = records_end;
+    while ((off % 64) != r) ++off;
+    return off;
+}
+
+bool Pspsnd::replace_wav_auto(int seg, int index, const std::string& wav, size_t* written,
+                              bool* rebuilt, std::string* err) {
+    if (rebuilt) *rebuilt = false;
+    std::vector<int16_t> pcm;
+    uint32_t rate = 0;
+    if (!read_wav(wav, &pcm, &rate, err)) return false;
+    const Sample* sp = find(seg, index);
+    if (!sp) {
+        if (err) *err = "sample not found";
+        return false;
+    }
+    if (rate != sp->rate) pcm = resample(pcm, rate, sp->rate);
+    std::vector<uint8_t> fr = encode(pcm);
+    if (fr.size() < 16) fr.resize(16, 0);
+    fr.resize((fr.size() + 15) / 16 * 16, 0);
+    if (fr.size() == sp->size) {
+        over.erase({seg, index});
+        return replace_wav(seg, index, wav, written, err);
+    }
+    over[{seg, index}] = fr;
+    if (written) *written = fr.size();
+    if (rebuilt) *rebuilt = true;
+    return true;
+}
+
 bool Pspsnd::replace_wav_relayout(int seg, int index, const std::string& wav, size_t* written,
                                   std::string* err) {
     std::vector<int16_t> pcm;
@@ -529,37 +584,50 @@ bool Pspsnd::rebuild(std::vector<uint8_t>* out, std::string* err) const {
             put32(buf, r + 8, 0xFFFFFFFFu);
             put32(buf, r + 12, 0xFFFFFFFFu);
         }
-        size_t audio_off = (buf.size() + 63) & ~(size_t)63;
-        buf.resize(audio_off, 0);
-        uint32_t cursor = 0;
+        std::vector<std::vector<uint8_t>> blobs((size_t)last + 1);
+        uint32_t maxend = 0;
         for (uint32_t k = 0; k <= last; ++k) {
             const Sample* sp = nullptr;
             for (const auto& x : sec.samples)
                 if (x.index == (int)k) { sp = &x; break; }
             if (!sp) continue;
-            std::vector<uint8_t> bytes;
             auto it = over.find({sec.index, (int)k});
             if (it != over.end()) {
-                bytes = it->second;
+                blobs[k] = it->second;
             } else {
                 if (sp->abs_off + sp->size > data.size()) continue;
-                bytes.assign(data.begin() + (ptrdiff_t)sp->abs_off,
-                             data.begin() + (ptrdiff_t)(sp->abs_off + sp->size));
+                blobs[k].assign(data.begin() + (ptrdiff_t)sp->abs_off,
+                                data.begin() + (ptrdiff_t)(sp->abs_off + sp->size));
             }
+            maxend += (uint32_t)blobs[k].size();
+        }
+        // Pad the gap (not the tail) so that content == audio_off + maxend is 64-aligned.
+        size_t audio_off = pick_audio_off(buf.size(), maxend);
+        buf.resize(audio_off, 0);
+        uint32_t cursor = 0;
+        for (uint32_t k = 0; k <= last; ++k) {
+            if (blobs[k].empty()) continue;
+            const Sample* sp = nullptr;
+            for (const auto& x : sec.samples)
+                if (x.index == (int)k) { sp = &x; break; }
+            if (!sp) continue;
             size_t r = (hdr_end - sec.start) + 16ull * k;
             put32(buf, r + 0, cursor);
             put32(buf, r + 4, sp->rate);
-            put32(buf, r + 8, (uint32_t)bytes.size());
+            put32(buf, r + 8, (uint32_t)blobs[k].size());
             put32(buf, r + 12, 0xFFFFFFFFu);
-            buf.insert(buf.end(), bytes.begin(), bytes.end());
-            cursor += (uint32_t)bytes.size();
+            buf.insert(buf.end(), blobs[k].begin(), blobs[k].end());
+            cursor += (uint32_t)blobs[k].size();
         }
-        size_t content = (buf.size() + 63) & ~(size_t)63;
-        buf.resize(content, 0);
+        size_t content = buf.size();  // must equal audio_off + maxend
+        if ((content - audio_off) != (size_t)maxend || (content % 64) != 0) {
+            if (err) *err = "internal: audio layout mismatch";
+            return false;
+        }
         size_t padded = (content + 2047) & ~(size_t)2047;
         buf.resize(padded, 0);
         body.insert(body.end(), buf.begin(), buf.end());
-        uint32_t lo = (uint32_t)((content + 63) / 64);
+        uint32_t lo = (uint32_t)(content / 64);
         if (lo > mask) lo = mask;
         table[i] = ((uint32_t)(start / chunk) << shift) | lo;
         start += padded;

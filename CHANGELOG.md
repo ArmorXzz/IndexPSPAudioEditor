@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.3.0
+- **Equal-length limit removed**: replacing a sample with a different length now rebuilds the
+  container index (section offsets, per-record `off/size`, next-entry index) so nothing after it
+  shifts. Untouched samples stay byte-identical — verified on all **2923** samples of the retail file.
+- **Audio base formula corrected**: `audio_base = section_start + (content_len - max(off+size))`
+  instead of the previous `start + 0x800`. Sample count for the retail file went 1301 → **2923**.
+  The rebuilt layout keeps `content_len % 64 == 0` and `audio_base % 16 == 0` by padding the gap
+  between the record table and the audio (never the tail), which makes `rebuild` byte-idempotent.
+- GUI: new **序** (row number) column, and a **允许变长（重建索引）** checkbox (on by default).
+- CLI: `repl` rebuilds automatically when the length differs; `--same` forces in-place,
+  `--relayout` forces a rebuild; new `rebuild` subcommand for a canonical relayout.
+- `check` now also validates the content-length / audio-base invariants per section.
+
 ## v0.2.0
 - **Repository is now 100% C++** (Python implementation moved to the `python-legacy` branch)
 - New dark themed Win32 GUI: header strip, owner-drawn buttons, accent colour, per-row duration

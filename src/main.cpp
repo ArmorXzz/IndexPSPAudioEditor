@@ -17,7 +17,10 @@ void usage(const char* prog) {
         "  list [--seg N]                   list sections / samples\n"
         "  dump --seg N --idx N -o OUT.wav  export sample as WAV\n"
         "  repl --seg N --idx N (--wav IN.wav | --silence) -o OUT.BIN\n"
-        "                                   replace sample (same length) and save\n"
+        "                                   replace sample; rebuilds the index when the\n"
+        "                                   new data differs in length (--same = in place,\n"
+        "                                   --relayout = always rebuild)\n"
+        "  rebuild -o OUT.BIN                canonical relayout of the whole file\n"
         "  vag  --seg N --idx N -o OUT.vag  wrap sample as VAGp\n"
         "  unwrap IN.vag -o OUT.raw         strip VAGp header\n"
         "  gui                              open the Win32 GUI (if built)\n",
@@ -123,9 +126,11 @@ int main(int argc, char** argv) {
             return 2;
         }
         bool silence = has(argc, argv, "--silence");
-        bool same = !has(argc, argv, "--relayout");   // relayout is still experimental
+        bool force_same = has(argc, argv, "--same");
+        bool force_relayout = has(argc, argv, "--relayout");
+        bool do_rebuild = false;
         size_t n = 0;
-        if (same) {
+        if (force_same) {
             if (silence) {
                 if (!ps.replace_silence(seg, idx, &n, &err)) return fail(err);
             } else {
@@ -137,7 +142,7 @@ int main(int argc, char** argv) {
             }
             if (!ps.save(out, &err)) return fail(err);
         } else {
-            // default: rebuild the container index so a longer sample never shifts others
+            // default: shorter/longer samples rebuild the container index
             if (silence) {
                 const ipsnd::Sample* sp = ps.find(seg, idx);
                 if (!sp) return fail("sample not found");
@@ -149,8 +154,26 @@ int main(int argc, char** argv) {
                     usage(argv[0]);
                     return 2;
                 }
-                if (!ps.replace_wav_relayout(seg, idx, wav, &n, &err)) return fail(err);
+                if (force_relayout) {
+                    if (!ps.replace_wav_relayout(seg, idx, wav, &n, &err)) return fail(err);
+                } else {
+                    bool rebuilt = false;
+                    if (!ps.replace_wav_auto(seg, idx, wav, &n, &rebuilt, &err)) return fail(err);
+                    if (!rebuilt) {  // identical size: plain in-place write
+                        if (!ps.save(out, &err)) return fail(err);
+                        ipsnd::Pspsnd back0;
+                        std::string e0;
+                        if (!back0.load(out, &e0)) return fail("written file does not re-parse: " + e0);
+                        ipsnd::Report r0 = back0.check();
+                        std::printf("wrote %s  %zu bytes (in place)  check: sections %zu samples %zu problems %zu\n",
+                                    out.c_str(), n, r0.sections, r0.samples, r0.problems.size());
+                        return r0.ok() ? 0 : 3;
+                    }
+                }
             }
+            do_rebuild = true;
+        }
+        if (do_rebuild) {
             std::vector<uint8_t> nb;
             if (!ps.rebuild(&nb, &err)) return fail(err);
             std::FILE* f = std::fopen(out.c_str(), "wb");
@@ -164,6 +187,27 @@ int main(int argc, char** argv) {
         ipsnd::Report r = back.check();
         std::printf("wrote %s  %zu bytes  check: sections %zu samples %zu problems %zu\n", out.c_str(), n,
                     r.sections, r.samples, r.problems.size());
+        return r.ok() ? 0 : 3;
+    }
+
+    if (cmd == "rebuild") {
+        std::string out;
+        if (!opt(argc, argv, "-o", &out)) {
+            usage(argv[0]);
+            return 2;
+        }
+        std::vector<uint8_t> nb;
+        if (!ps.rebuild(&nb, &err)) return fail(err);
+        std::FILE* f = std::fopen(out.c_str(), "wb");
+        if (!f) return fail("cannot write " + out);
+        std::fwrite(nb.data(), 1, nb.size(), f);
+        std::fclose(f);
+        ipsnd::Pspsnd back;
+        std::string e2;
+        if (!back.load(out, &e2)) return fail("written file does not re-parse: " + e2);
+        ipsnd::Report r = back.check();
+        std::printf("wrote %s  %zu bytes  check: sections %zu samples %zu problems %zu\n", out.c_str(),
+                    nb.size(), r.sections, r.samples, r.problems.size());
         return r.ok() ? 0 : 3;
     }
 

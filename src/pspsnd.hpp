@@ -23,6 +23,7 @@ struct Section {
     size_t start = 0, end = 0;
     size_t pphd = 0, pptn = 0, ppva = 0;
     uint32_t va_size = 0, last = 0;
+    uint32_t content_len = 0;  // section payload length from the container table (*64 bytes)
     size_t audio_base = 0;
     std::vector<Sample> samples;
 };
@@ -62,6 +63,9 @@ public:
     bool extract_wav(int seg, int index, const std::string& out, size_t* nsamples, std::string* err);
     bool replace_wav(int seg, int index, const std::string& wav, size_t* written, std::string* err);
     bool replace_silence(int seg, int index, size_t* written, std::string* err);
+    // Same length -> in-place (replace_wav); different length -> full rebuild + index refresh.
+    bool replace_wav_auto(int seg, int index, const std::string& wav, size_t* written,
+                          bool* rebuilt, std::string* err);
 
     // VAGp wrapper (0x30-byte header) for cross-checking with MFAudio / PSound
     static std::vector<uint8_t> wrap_vagp(const uint8_t* frames, size_t n, uint32_t rate,
