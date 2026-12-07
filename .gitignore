@@ -9,3 +9,5 @@ out/
 __pycache__/
 *.pyc
 debug.log
+fonts/*.ttf
+fonts/*.otft_*.wav
