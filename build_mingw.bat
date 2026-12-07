@@ -28,7 +28,7 @@ set "TMP=%~dp0build\tmp"
 set "TEMP=%~dp0build\tmp"
 
 if not exist build mkdir build
-set "CORE=src\pspsnd.cpp src\bgm.cpp src\notes.cpp src\marks.cpp src\log.cpp src\i18n.cpp src\embedded.cpp"
+set "CORE=src\pspsnd.cpp src\bgm.cpp src\notes.cpp src\marks.cpp src\log.cpp src\i18n.cpp src\embedded.cpp src\audio_other.cpp src\snd_names.cpp"
 set "WEB=src\http_server.cpp src\webui.cpp"
 set "FLAGS=-std=c++17 -O2 -Wall -Wextra -I src"
 
@@ -50,7 +50,7 @@ echo [2/6] core tests
 echo [3/6] bgm tests
 "%GXX%" %FLAGS% -o build\bgm_test.exe tests\bgm_test.cpp %CORE% || exit /b 1
 echo [4/6] cli
-"%GXX%" %FLAGS% -o build\indexpspaudio.exe src\main.cpp %CORE% %WEB% build\decoder_res.o build\icon_res.o -lws2_32 -lcomdlg32 -static || exit /b 1
+"%GXX%" %FLAGS% -o build\indexpspaudio.exe src\main.cpp %CORE% %WEB% build\decoder_res.o build\icon_res.o -lws2_32 -lcomdlg32 -lole32 -static || exit /b 1
 echo [5/6] gui
 "%GXX%" %FLAGS% -mwindows -municode -DIPSAUDIO_GUI -o build\indexpspaudio-gui.exe src\gui_win32.cpp src\ui_font.cpp src\audio_out.cpp %CORE% %WEB% build\decoder_res.o build\icon_res.o -lcomctl32 -lole32 -lcomdlg32 -lgdi32 -lwinmm -lws2_32 || exit /b 1
 echo [6/6] run tests

@@ -670,6 +670,36 @@ bool Psbgm::decode_wav(int index, const Decoder& dec, const std::string& out_wav
     return true;
 }
 
+bool Psbgm::decode_file(const std::string& src, const Decoder& dec, const std::string& out_wav,
+                        std::string* err) {
+    if (!dec.ok()) {
+        if (err) *err = "no audio decoder available";
+        return false;
+    }
+#ifdef _WIN32
+    std::vector<std::string> args;
+    if (dec.kind == DecoderKind::Embedded) {
+        // at3dec <in> <out>: the decoder embedded in the editor.
+        args = {src, out_wav};
+    } else if (dec.kind == DecoderKind::At3Tool) {
+        // at3tool only understands its own ATRAC containers; "-repeat 1" keeps
+        // the output at one pass instead of appending a loop iteration.
+        args = {"-d", "-repeat", "1", src, out_wav};
+    } else {
+        args = {"-y", "-v", "error", "-i", src, "-map_metadata", "-1", "-f", "wav", out_wav};
+    }
+    std::string e;
+    const bool ok = run_tool(dec.path, args, &e);
+    if (!ok && err) *err = e;
+    return ok;
+#else
+    (void)src;
+    (void)out_wav;
+    if (err) *err = "decoding requires Windows";
+    return false;
+#endif
+}
+
 std::string Psbgm::check() const {
     std::string out;
     if (tracks_.empty()) out += "no tracks\n";

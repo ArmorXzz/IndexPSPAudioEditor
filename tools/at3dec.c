@@ -34,6 +34,20 @@ static void put16(uint8_t* p, uint16_t v) {
 }
 
 int main(int argc, char** argv) {
+    if (argc > 1 && strcmp(argv[1], "--list") == 0) {
+        // Machine readable capability list, used by the editor's "Other" tab so
+        // the UI can advertise exactly what this build can open.
+        const AVInputFormat* f = NULL;
+        void* it = NULL;
+        int n = 0;
+        while ((f = av_demuxer_iterate(&it)) != NULL) {
+            if (!f->name) continue;
+            printf("%s\n", f->name);
+            ++n;
+        }
+        fprintf(stderr, "%d demuxers\n", n);
+        return 0;
+    }
     if (argc < 3) {
         fprintf(stderr, "usage: at3dec <in.at3> <out.wav> [max_frames]\n");
         return 2;
@@ -76,8 +90,13 @@ int main(int argc, char** argv) {
     size_t pcm_len = 0, pcm_cap = 0;
     SwrContext* swr = NULL;
     uint8_t* conv = NULL;
-    const int out_rate = cc->sample_rate;
-    const int out_ch = 2;
+    const int out_rate = cc->sample_rate ? cc->sample_rate : 44100;
+    // Keep the source channel count when it is mono or stereo so that exporting
+    // a mono effect (most PSP SE banks) does not silently duplicate it; anything
+    // wider is downmixed to stereo.
+    int out_ch = st->codecpar->ch_layout.nb_channels;
+    if (out_ch < 1) out_ch = 1;
+    if (out_ch > 2) out_ch = 2;
     int64_t frames_done = 0;
 
     AVPacket* pkt = av_packet_alloc();

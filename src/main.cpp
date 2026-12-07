@@ -5,11 +5,13 @@
 #include <string>
 #include <vector>
 
+#include "audio_other.hpp"
 #include "bgm.hpp"
 #include "embedded.hpp"
 #include "log.hpp"
 #include "notes.hpp"
 #include "pspsnd.hpp"
+#include "snd_names.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -46,6 +48,8 @@ void usage(const char* prog) {
         "  vag  --seg N --idx N -o OUT.vag  wrap sample as VAGp\n"
         "  unwrap IN.vag -o OUT.raw         strip VAGp header\n"
         "  diag                             print what the loader saw (also appended to the log)\n"
+        "  sndnames [--q TERM] [--bgm] [--limit N]\n"
+        "                                   DAT12 cue names (name <-> section/sample)\n"
         "\nPSPBGM commands:\n"
         "  bgmcheck                         structural report of all tracks\n"
         "  bgmlist [--json]                 track table (rate, length, loop points)\n"
@@ -57,6 +61,8 @@ void usage(const char* prog) {
         "  bgmreplace --idx N --at3 IN.at3 -o OUT.BIN\n"
         "  bgmreplace --idx N --wav IN.wav [--loop S E] [--at3tool PATH] -o OUT.BIN\n"
         "  bgmencode --wav IN.wav [--rate R] [--loop S E] [--at3tool PATH] -o OUT.at3\n"
+        "  other-list <file|folder> [--json]\n"
+        "  other-wav <file> -o OUT.wav [--decoder PATH]\n"
         "                                   replace a track with an at3tool output\n"
         "  bgmrebuild -o OUT.BIN            rewrite the container unchanged\n"
         "\nShared:\n"
@@ -158,10 +164,49 @@ Kind sniff(const std::string& path) {
     return Kind::Unknown;
 }
 
+int cmd_sndnames(int argc, char** argv) {
+        std::string q;
+        opt(argc, argv, "--q", &q);
+        const bool bgm_only = has(argc, argv, "--bgm");
+        int limit = 0;
+        opt_int(argc, argv, "--limit", &limit);
+        if (!q.empty()) {
+            std::vector<int> hits(8192);
+            const int n = ipsaudio::snd_name_search(q.c_str(), bgm_only ? 1 : 0, hits.data(),
+                                                    (int)hits.size());
+            for (int i = 0; i < n; ++i) {
+                const int h = hits[i];
+                if (h >= 0)
+                    std::printf("%4d  %s\n", h, ipsaudio::snd_name_at(h));
+                else
+                    std::printf("BGM%-2d %s\n", -h - 1, ipsaudio::bgm_name_at(-h - 1));
+            }
+            std::printf("matches %d\n", n);
+            return 0;
+        }
+        if (bgm_only) {
+            for (int t = 0; t < ipsaudio::bgm_name_count(); ++t) {
+                const char* nm = ipsaudio::bgm_name_at(t);
+                std::printf("%2d  %s\n", t, nm ? nm : "");
+            }
+            return 0;
+        }
+        int n = ipsaudio::snd_name_count();
+        if (limit > 0 && limit < n) n = limit;
+        for (int i = 0; i < n; ++i) {
+            const char* nm = ipsaudio::snd_name_at(i);
+            if (!nm) continue;
+            std::printf("%4d  %s\n", i, nm);
+        }
+        return 0;
+}
+
 int run_bgm(const std::string& file, const std::string& cmd, int argc, char** argv) {
     ipsaudio::Psbgm bgm;
     std::string err;
     if (!bgm.load(file, &err)) return fail(err);
+
+    if (cmd == "sndnames") return cmd_sndnames(argc, argv);
 
     if (cmd == "info") {
         std::printf("file      %s\nkind      PSPBGM container\nsize      %zu bytes\ntracks    %zu\n",
@@ -400,10 +445,10 @@ int main(int argc, char** argv) {
         const std::string a1 = argv[1];
         const bool a1_is_cmd =
             (a1 == "check" || a1 == "list" || a1 == "dump" || a1 == "repl" || a1 == "vag" ||
-             a1 == "rebuild" || a1 == "diag" || a1 == "info" || a1 == "bgmcheck" ||
+             a1 == "rebuild" || a1 == "diag" || a1 == "sndnames" || a1 == "info" || a1 == "bgmcheck" ||
              a1 == "bgmlist" || a1 == "bgmextract" || a1 == "bgmwav" || a1 == "bgmloop" ||
              a1 == "bgmreplace" || a1 == "bgmrebuild" || a1 == "bgmencode" || a1 == "notes" || a1 == "note-set" ||
-             a1 == "note-get");
+             a1 == "note-get" || a1 == "other-list" || a1 == "other-wav");
         if (a1_is_cmd && argc > 2) {
             char* t = argv[1];
             argv[1] = argv[2];
@@ -480,6 +525,66 @@ int main(int argc, char** argv) {
     }
 
     const Kind kind = sniff(file);
+    if (cmd == "other-list" || cmd == "other-wav") {
+        // "Other" tab: a folder or a single file of arbitrary audio formats.
+        ipsaudio::OtherScan scan;
+        std::string err;
+        if (!ipsaudio::other_scan(file, &scan, &err)) return fail(err);
+        if (cmd == "other-list") {
+            if (has(argc, argv, "--json")) {
+                std::printf("%s\n", scan.to_json().c_str());
+                return 0;
+            }
+            std::printf("root      %s (%s)\nfiles     %zu (skipped %zu)\n", scan.root.c_str(),
+                        scan.is_dir ? "folder" : "file", scan.entries.size(), scan.skipped.size());
+            std::printf("%-28s %-7s %8s %7s %6s %5s %9s\n", "name", "format", "rate", "ch",
+                        "bits", "d", "duration");
+            for (const auto& e : scan.entries) {
+                std::printf("%-28s %-7s %8u %7u %6u %5u %9.3f\n", e.name.c_str(),
+                            e.kind_name.c_str(), e.rate, e.channels, e.bits, e.payload_off,
+                            e.duration);
+            }
+            return 0;
+        }
+        std::string out;
+        if (!opt(argc, argv, "-o", &out)) out.clear();
+        if (out.empty()) {
+            usage(argv[0]);
+            return 2;
+        }
+        const ipsaudio::OtherEntry* pick = nullptr;
+        for (const auto& e : scan.entries) {
+            if (e.name == file || e.path == file) pick = &e;
+        }
+        if (!pick && scan.entries.size() == 1) pick = &scan.entries.front();
+        if (!pick) {
+            return fail("other-wav needs a single file (this path scanned " +
+                        std::to_string(scan.entries.size()) + " entries)");
+        }
+        if (pick->direct_wav) {
+            if (!ipsaudio::other_export(*pick, out, &err)) return fail(err);
+            std::printf("copied %s (%s, %u Hz, %u ch) -> %s\n", pick->name.c_str(),
+                        pick->kind_name.c_str(), pick->rate, pick->channels, out.c_str());
+            return 0;
+        }
+        std::string decpath;
+        if (!opt(argc, argv, "--decoder", &decpath)) decpath.clear();
+        ipsaudio::Psbgm::Decoder dec = ipsaudio::Psbgm::find_decoder(dir_of(file), decpath);
+        if (!dec.ok()) {
+            const std::wstring tmpd = std::wstring();
+            (void)tmpd;
+            std::string e2;
+            const std::wstring wp = ipsaudio::extract_embedded_decoder(std::wstring(), &e2);
+            if (!wp.empty()) {
+                dec.path = ipsaudio::wide_to_utf8(wp);
+                dec.kind = ipsaudio::Psbgm::DecoderKind::Embedded;
+            }
+        }
+        if (!ipsaudio::other_decode(*pick, dec, out, &err)) return fail(err);
+        std::printf("decoded %s (%s) -> %s\n", pick->name.c_str(), pick->kind_name.c_str(),
+                    out.c_str());
+        return 0;
+    }
     if (kind == Kind::Psbgm) return run_bgm(file, cmd, argc, argv);
     if (kind == Kind::Unknown) return fail("cannot identify '" + file + "'");
 
@@ -510,11 +615,17 @@ int main(int argc, char** argv) {
         return r.ok() ? 0 : 3;
     }
 
+    if (cmd == "sndnames") return cmd_sndnames(argc, argv);
+
     if (cmd == "list") {
         int want = -1;
         opt_int(argc, argv, "--seg", &want);
+        int ord = 0;  // ordinal in PSPSND sample order == DAT12 Sec0 index
         for (const auto& sec : ps.sections) {
-            if (want >= 0 && sec.index != want) continue;
+            if (want >= 0 && sec.index != want) {
+                ord += (int)sec.samples.size();
+                continue;
+            }
             std::printf("section %d @0x%zX  samples %zu  audio 0x%zX..0x%zX\n", sec.index, sec.start,
                         sec.samples.size(), sec.audio_base,
                         sec.samples.empty()
@@ -522,8 +633,10 @@ int main(int argc, char** argv) {
                             : sec.samples.back().abs_off + sec.samples.back().size);
             for (const auto& s : sec.samples) {
                 const double dur = (double)s.size / 16.0 * 28.0 / (s.rate ? s.rate : 1);
-                std::printf("  #%-2d off=%-7u rate=%-6u size=%-7u %.2fs\n", s.index, s.off, s.rate,
-                            s.size, dur);
+                const char* nm = ipsaudio::snd_name_at(ord);
+                std::printf("  #%-2d off=%-7u rate=%-6u size=%-7u %.2fs  %s\n", s.index, s.off,
+                            s.rate, s.size, dur, nm ? nm : "");
+                ++ord;
             }
         }
         return 0;

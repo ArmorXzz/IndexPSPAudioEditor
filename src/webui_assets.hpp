@@ -13,8 +13,9 @@ inline const char* kIndexHtml = R"HTML(<!doctype html>
 <div id="shell">
   <header>
     <div class="brand"><span class="logo"></span><b>IndexPSP</b><i>Audio Editor</i></div>
-    <nav><button class="tab on" data-tab="snd">PSPSND</button><button class="tab" data-tab="bgm">PSPBGM</button></nav>
+    <nav><button class="tab on" data-tab="snd">PSPSND</button><button class="tab" data-tab="bgm">PSPBGM</button><button class="tab" data-tab="other">Other</button></nav><div id="otherBar" style="display:none"><button id="oFolder">Open folder…</button><button id="oFile">Open file…</button></div>
     <div class="grow"></div>
+    <input id="q" class="search" placeholder="filter by name…" />
     <button id="btnOpen" class="pill">Open…</button>
     <button id="btnSave" class="pill accent">Save &amp; export…</button>
     <button id="btnFs" class="pill ghost" title="Fullscreen">⛶</button>
@@ -112,7 +113,7 @@ nav{display:flex;gap:4px;margin-left:14px;background:var(--card);padding:3px;bor
 #listHead{position:absolute;visibility:hidden}
 #list{flex:1;overflow:auto;padding:0 6px 8px}
 .rows{--h:30px}
-.row{display:grid;grid-template-columns:52px 62px 62px 92px 92px 92px 92px 92px 1fr;gap:2px;align-items:center;
+.row{display:grid;grid-template-columns:52px 58px 54px 84px 80px 74px 80px 80px 1.6fr 1fr;gap:2px;align-items:center;
   height:30px;padding:0 8px;border-radius:8px;cursor:default;font-variant-numeric:tabular-nums}
 .row:nth-child(odd){background:rgba(255,255,255,.012)}
 .row:hover{background:rgba(76,141,255,.10)}
@@ -123,7 +124,11 @@ nav{display:flex;gap:4px;margin-left:14px;background:var(--card);padding:3px;bor
 .row.m1{background:rgba(255,138,138,.13)} .row.m2{background:rgba(255,196,107,.13)} .row.m3{background:rgba(109,223,160,.13)}
 .row.m1 .ord{color:var(--m1)} .row.m2 .ord{color:var(--m2)} .row.m3 .ord{color:var(--m3)}
 .row .dur,.row .rate{color:var(--mut)}
+.row.oth{grid-template-columns:52px 1.6fr 90px 90px 60px 60px 90px}
+#otherBar{display:flex;gap:8px;padding:8px 18px}
 .row .tag{color:var(--acc2);font-size:11px}
+.row .nm{color:#cdd7ea;font-family:ui-monospace,Consolas,monospace;font-size:11px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.search{background:#111520;border:1px solid #232a3a;border-radius:9px;color:var(--fg);padding:6px 10px;font:12px inherit;min-width:190px}
 #side{width:300px;border-left:1px solid var(--line);padding:12px;overflow:auto;background:rgba(18,21,29,.5)}
 .card{background:var(--card);border:1px solid var(--line);border-radius:14px;padding:12px;margin-bottom:10px}
 .label{font-size:11px;text-transform:uppercase;letter-spacing:.08em;color:var(--mut);margin:10px 0 6px}
@@ -145,7 +150,7 @@ footer{padding:6px 14px;border-top:1px solid var(--line);color:var(--mut);font-s
 )CSS";
 
 inline const char* kAppJs = R"JS(const $ = (s) => document.querySelector(s);
-const st = { kind: 'snd', path: '', rows: [], total: 0, sel: -1, t: 0, dur: 0, ab: { a: null, b: null }, playing: false };
+const st = { kind: 'snd', path: '', rows: [], orows: [], total: 0, sel: -1, t: 0, dur: 0, ab: { a: null, b: null }, playing: false };
 const fmt = (sec) => {
   if (!isFinite(sec) || sec < 0) sec = 0;
   const m = Math.floor(sec / 60), s = sec - m * 60;
@@ -160,6 +165,14 @@ const api = async (p, body) => {
 const setStatus = (t) => { $('#status').textContent = t; };
 
 async function loadRows() {
+  if (st.kind === 'other') {
+    const r = await api('/api/other/rows');
+    st.orows = r.items || []; st.total = st.orows.length; st.path = r.root || '';
+    render();
+    $('#stat').textContent = st.total + ' file(s) ' + (r.dir ? '(folder)' : '(file)');
+    setStatus(st.path || 'no folder opened');
+    return;
+  }
   const r = await api('/api/rows?from=0&count=' + (st.total || 100000));
   st.rows = r.rows; st.total = r.total; st.kind = r.kind; st.path = r.path;
   render();
@@ -170,11 +183,29 @@ async function loadRows() {
 }
 
 function render() {
+  if (st.kind === 'other') {
+    $('#listHead').innerHTML = '';
+    $('#list').innerHTML = st.orows.map((r, i) => {
+      const cls = ['row', 'oth'];
+      if (i === st.sel) cls.push('sel');
+      const cells = [i + 1, esc(r.name), r.kind, r.rate || '-', r.ch || '-', r.bits || '-',
+                     r.dur ? fmt(r.dur) : '-'];
+      return '<div class="' + cls.join(' ') + '" data-i="' + i + '">' +
+        cells.map((c, k) => '<span class="' + (k === 0 ? 'ord' : '') + '">' + c + '</span>').join('') +
+        '</div>';
+    }).join('');
+    return;
+  }
   const head = st.kind === 'snd'
-    ? ['#', 'seg', 'idx', 'rate', 'bytes', 'length', 'loop A', 'loop B']
-    : ['#', 'track', 'ch', 'rate', 'bytes', 'length', 'loop A', 'loop B'];
+    ? ['#', 'seg', 'idx', 'rate', 'bytes', 'length', 'loop A', 'loop B', 'name', 'note']
+    : ['#', 'track', 'ch', 'rate', 'bytes', 'length', 'loop A', 'loop B', 'name', 'note'];
   $('#listHead').innerHTML = '';
-  const rows = st.rows.map((r, i) => {
+  const q = (($('#q') && $('#q').value) || '').trim().toLowerCase();
+  const view = q
+    ? st.rows.filter((r) => (r.name || '').toLowerCase().includes(q) ||
+                             (r.note || '').toLowerCase().includes(q))
+    : st.rows;
+  const rows = view.map((r, i) => {
     const cls = ['row'];
     if (i === st.sel) cls.push('sel');
     if (r.staged) cls.push('mod');
@@ -184,8 +215,9 @@ function render() {
       ? [r.ord, r.a, r.b, r.rate, r.bytes, fmt(r.dur), r.hasLoop ? fmt(r.loopA) : '-', r.hasLoop ? fmt(r.loopB) : '-']
       : [r.ord, r.a, r.ch, r.rate, r.bytes, fmt(r.dur), r.hasLoop ? fmt(r.loopA) : '-', r.hasLoop ? fmt(r.loopB) : '-'];
     const note = r.note ? '<span class="tag">' + esc(r.note) + '</span>' : '';
-    return '<div class="' + cls.join(' ') + '" data-i="' + i + '">' +
+    return '<div class="' + cls.join(' ') + '" data-i="' + st.rows.indexOf(r) + '">' +
       cells.map((c, k) => '<span class="' + (k === 0 ? 'ord' : k === 5 ? 'dur' : k === 3 ? 'rate' : '') + '">' + c + '</span>').join('') +
+      '<span class="nm" title="' + esc(r.name || '') + '">' + esc(r.name || '') + '</span>' +
       '<span>' + note + '</span></div>';
   }).join('');
   $('#list').innerHTML = rows;
@@ -194,11 +226,22 @@ const esc = (s) => String(s).replace(/[&<>"]/g, (c) => ({ '&': '&amp;', '<': '&l
 
 function selectRow(i) {
   st.sel = i; render();
+  if (st.kind === 'other') {
+    const o = st.orows[i];
+    if (!o) return;
+    $('#selInfo').textContent = o.name + '  \u00b7  ' + o.kind + '  \u00b7  ' +
+      (o.rate || '?') + ' Hz  ' + (o.ch || '?') + ' ch  ' + (o.bits || '?') + ' bit';
+    $('#loopA').value = ''; $('#loopB').value = '';
+    $('#note').value = '';
+    st.ab = { a: null, b: null }; st.dur = o.dur || 0; drawAB();
+    return;
+  }
   const r = st.rows[i];
   if (!r) return;
-  $('#selInfo').innerHTML = st.kind === 'snd'
+  $('#selInfo').innerHTML = (st.kind === 'snd'
     ? 'sample ' + r.a + ' / #' + r.b + ' &middot; ' + r.rate + ' Hz'
-    : 'track ' + r.a + ' &middot; ' + r.rate + ' Hz';
+    : 'track ' + r.a + ' &middot; ' + r.rate + ' Hz') +
+    (r.name ? ' &middot; <b>' + esc(r.name) + '</b>' : '');
   $('#loopA').value = r.hasLoop ? fmt(r.loopA) : '';
   $('#loopB').value = r.hasLoop ? fmt(r.loopB) : '';
   $('#note').value = r.note || '';
@@ -236,7 +279,8 @@ function tick() {
 async function play() {
   if (st.sel < 0) return setStatus('select an entry first');
   const r = st.rows[st.sel];
-  const q = st.kind === 'snd' ? ('?a=' + r.a + '&b=' + r.b) : ('?track=' + r.a);
+  const q = st.kind === 'other' ? ('?other=' + st.sel)
+          : st.kind === 'snd' ? ('?a=' + r.a + '&b=' + r.b) : ('?track=' + r.a);
   const url = '/api/audio' + q + '&loop=' + ($('#loopOn').checked ? 1 : 0);
   if (window.au) { window.au.pause(); }
   const au = new Audio(url);
@@ -363,9 +407,22 @@ document.querySelectorAll('[data-mark]').forEach((b) => b.onclick = () => setMar
 document.querySelectorAll('.tab').forEach((b) => b.onclick = async () => {
   document.querySelectorAll('.tab').forEach((x) => x.classList.toggle('on', x === b));
   st.kind = b.dataset.tab;
-  await api('/api/tab', { kind: st.kind });
+  $('#otherBar').style.display = st.kind === 'other' ? 'flex' : 'none';
+  if (st.kind !== 'other') await api('/api/tab', { kind: st.kind });
   st.sel = -1; await loadRows();
 });
+const otherOpen = async (folder) => {
+  const p = await api('/api/other/pick', { folder: folder });
+  if (!p || !p.path) return;
+  const r = await api('/api/other/scan', { path: p.path });
+  if (!r.ok) return setStatus('error: ' + (r.error || 'scan failed'));
+  st.kind = 'other';
+  document.querySelectorAll('.tab').forEach((x) => x.classList.toggle('on', x.dataset.tab === 'other'));
+  $('#otherBar').style.display = 'flex';
+  st.sel = -1; await loadRows();
+};
+$('#oFolder').onclick = () => otherOpen(true);
+$('#oFile').onclick = () => otherOpen(false);
 $('#btnFs').onclick = () => { if (!document.fullscreenElement) document.documentElement.requestFullscreen(); else document.exitFullscreen(); };
 
 const bar = $('#bar');

@@ -1,6 +1,7 @@
 // Web UI mode: a local HTTP server plus a small JSON API.  The browser window is
 // only the front-end; every format operation still goes through the C++ core.
 #include <windows.h>
+#include <shlobj.h>
 #include <commdlg.h>
 
 #include <algorithm>
@@ -17,6 +18,8 @@
 #include "marks.hpp"
 #include "notes.hpp"
 #include "pspsnd.hpp"
+#include "snd_names.hpp"
+#include "audio_other.hpp"
 #include "webui_assets.hpp"
 
 namespace ipsaudio {
@@ -30,7 +33,8 @@ struct WebState {
     std::string path;      // container currently open
     std::string snd_path;
     std::string bgm_path;
-    int tab = 0;           // 0 = PSPSND page, 1 = PSPBGM page
+    OtherScan other;       // "Other" page: folder/file scan of arbitrary audio
+    int tab = 0;           // 0 = PSPSND page, 1 = PSPBGM page, 2 = Other
 };
 
 WebState* g_w = nullptr;
@@ -113,6 +117,24 @@ bool parse_time(const std::string& text, double* out) {
 }
 
 // -------------------------------------------------------------------- misc
+
+// Folder picker for the "Other" page.  SHBrowseForFolderW is old but needs no COM
+// initialisation and works from any thread.
+std::string pick_folder(const wchar_t* title, bool* ok) {
+    if (ok) *ok = false;
+    BROWSEINFOW bi = {};
+    bi.lpszTitle = title;
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE | BIF_USENEWUI;
+    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return std::string();
+    wchar_t buf[MAX_PATH * 4] = {};
+    const bool got = SHGetPathFromIDListW(pidl, buf) != FALSE;
+    CoTaskMemFree(pidl);
+    if (!got) return std::string();
+    if (ok) *ok = true;
+    return narrow(buf);
+}
+
 std::string pick_file(bool save, const wchar_t* filter, const wchar_t* def_ext, bool* ok) {
     wchar_t buf[MAX_PATH * 2] = L"";
     OPENFILENAMEW ofn{};
@@ -185,7 +207,17 @@ std::string embedded_decoder() {
     return cached;
 }
 
+// Same decoder, expressed as a Decoder for the generic file paths.
+Psbgm::Decoder other_decoder() {
+    Psbgm::Decoder d;
+    d.path = embedded_decoder();
+    if (!d.path.empty()) d.kind = Psbgm::DecoderKind::Embedded;
+    return d;
+}
+
 // ------------------------------------------------------------------- rows
+std::string name_or_empty(const char* p) { return p ? std::string(p) : std::string(); }
+
 std::string rows_json() {
     if (!g_w) return "{\"kind\":\"snd\",\"rows\":[],\"total\":0,\"sections\":0,\"path\":\"\"}";
     const bool bgm = g_w->tab == 1;
@@ -213,9 +245,12 @@ std::string rows_json() {
             out += ",\"applied\":false";
             const int mk = g_w->marks.get("bgm", (int)i, -1);
             out += ",\"mark\":" + std::to_string(mk);
+            out += ",\"name\":\"" +
+                   json_escape(name_or_empty(ipsaudio::bgm_name_at((int)i))) + "\"";
             out += ",\"note\":\"" + json_escape(wide_to_utf8(g_w->notes.get("bgm", (int)i, -1))) + "\"}";
         }
     } else {
+        int ord = 0;  // DAT12 Sec0 index == PSPSND sample ordinal
         for (const Section& sec : g_w->ps.sections) {
             for (const Sample& s : sec.samples) {
                 if (!first) out += ",";
@@ -232,6 +267,8 @@ std::string rows_json() {
                 out += ",\"staged\":" + std::string(staged ? "true" : "false");
                 out += ",\"applied\":false";
                 const int mk = g_w->marks.get("pspsnd", s.seg, s.index);
+                out += ",\"name\":\"" + json_escape(name_or_empty(ipsaudio::snd_name_at(ord))) + "\"";
+                ++ord;
                 out += ",\"mark\":" + std::to_string(mk);
                 out += ",\"note\":\"" +
                        json_escape(wide_to_utf8(g_w->notes.get("pspsnd", s.seg, s.index))) + "\"}";
@@ -268,6 +305,62 @@ HttpResponse handle(const HttpRequest& req) {
     if (p == "/api/quit") {
         res.body = "{\"ok\":true}";
         http_stop();
+        return res;
+    }
+
+    if (p == "/api/other/pick") {
+        const bool folder = json_str(req.body, "folder") == "true";
+        bool ok = false;
+        std::string path;
+        if (folder) {
+            path = pick_folder(L"Select a folder with audio files", &ok);
+        } else {
+            path = pick_file(false,
+                             L"Audio (*.wav;*.vaw;*.ogg;*.mp3;*.flac;*.m4a;*.wma;*.adx;*.vag;*.hca)\0"
+                             L"*.wav;*.vaw;*.ogg;*.mp3;*.flac;*.m4a;*.wma;*.adx;*.vag;*.hca\0"
+                             L"All files\0*.*\0\0",
+                             L"wav", &ok);
+        }
+        res.body = std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"path\":\"" +
+                   json_escape(path) + "\"}";
+        return res;
+    }
+    if (p == "/api/other/scan") {
+        const std::string path = json_str(req.body, "path");
+        std::string err;
+        OtherScan scan;
+        const bool ok = other_scan(path, &scan, &err);
+        if (ok) {
+            g_w->other = scan;
+            g_w->tab = 2;
+        }
+        res.body = std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"count\":" +
+                   std::to_string(g_w->other.entries.size()) + ",\"error\":\"" +
+                   json_escape(err) + "\"}";
+        return res;
+    }
+    if (p == "/api/other/rows") {
+        res.body = g_w->other.to_json();
+        return res;
+    }
+    if (p == "/api/other/export") {
+        const std::string si = json_str(req.body, "index");
+        const std::string out = json_str(req.body, "path");
+        const long idx = si.empty() ? -1 : std::strtol(si.c_str(), nullptr, 10);
+        std::string err;
+        bool ok = false;
+        if (idx >= 0 && (std::size_t)idx < g_w->other.entries.size() && !out.empty()) {
+            const OtherEntry& e = g_w->other.entries[(std::size_t)idx];
+            if (e.direct_wav) {
+                ok = other_export(e, out, &err);
+            } else {
+                ok = other_decode(e, other_decoder(), out, &err);
+            }
+        } else {
+            err = "bad index or path";
+        }
+        res.body = std::string("{\"ok\":") + (ok ? "true" : "false") + ",\"error\":\"" +
+                   json_escape(err) + "\"}";
         return res;
     }
     if (p == "/api/pick") {
@@ -338,7 +431,31 @@ HttpResponse handle(const HttpRequest& req) {
         const long long a = qa.empty() ? -1 : std::strtoll(qa.c_str(), nullptr, 10);
         const long long b = qb.empty() ? -1 : std::strtoll(qb.c_str(), nullptr, 10);
         const long long track = qt.empty() ? -1 : std::strtoll(qt.c_str(), nullptr, 10);
+        const std::string qo = req.param("other");
+        const long long other = qo.empty() ? -1 : std::strtoll(qo.c_str(), nullptr, 10);
         std::string wav;
+        if (other >= 0 && (std::size_t)other < g_w->other.entries.size()) {
+            const OtherEntry& e = g_w->other.entries[(std::size_t)other];
+            if (e.direct_wav) {
+                std::vector<std::uint8_t> payload;
+                std::string e2;
+                if (other_payload(e, &payload, &e2))
+                    wav.assign((const char*)payload.data(), payload.size());
+            } else {
+                const std::string tmp = dir_of(g_w->path) + "ipsaudio_other_preview.wav";
+                std::string e2;
+                if (other_decode(e, other_decoder(), tmp, &e2)) {
+                    std::FILE* f = std::fopen(tmp.c_str(), "rb");
+                    if (f) {
+                        char buf[65536];
+                        std::size_t n = 0;
+                        while ((n = std::fread(buf, 1, sizeof buf, f)) > 0) wav.append(buf, n);
+                        std::fclose(f);
+                    }
+                    std::remove(tmp.c_str());
+                }
+            }
+        }
         if (track >= 0) wav = wav_bytes_for_bgm((int)track, embedded_decoder());
         else if (a >= 0 && b >= 0) wav = wav_bytes_for_snd((int)a, (int)b);
         if (wav.empty()) {

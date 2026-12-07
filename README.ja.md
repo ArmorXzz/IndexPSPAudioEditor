@@ -103,6 +103,38 @@ PS-ADPCM サンプルのループは記録テーブルには無く、**16 バイ
 合法に所有しているゲームのコピーと組み合わせてのみ使用してください。中身は音声コンテナだけで、
 コードは含みません。
 
+## キュー名（DAT12）
+
+ゲームは各サウンドの可読名を **DAT12**（`DAT.BIN` のスロット 12、3013 文字列
+＋ 41 件の BGM 名表）に格納しています。エディタはこの表を内蔵しているため、
+各行に実名が表示されます：
+
+```
+indexpspaudio PSPSND.BIN list --seg 0
+  #0  off=0       rate=22050  size=528     0.04s  SE_SYS_CMN_CURSOR
+  #2  off=528     rate=16000  size=12224   1.34s  SE_SYS_CMN_OK
+indexpspaudio PSPSND.BIN sndnames --q BTLSPC      # 49 件ヒット
+indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
+```
+
+- 3013 件の名前は「セクション昇順・サンプル番号昇順」で 2923 個のデコード可能な
+  サンプルと **1:1** に対応します。残り 90 件は未使用の `VCE_BTLSPC_*` ペアです。
+- 41 件の BGM 名表は 40 本の PSPBGM トラックと **1:1** に対応します。
+- `sndnames --q <文字列>` は両方の表を検索し、`--limit N` で件数を制限します。
+- 中国語訳・対応表・形式の説明は [docs/DAT12.md](docs/DAT12.md) と
+  `docs/dat12/*.csv` にあります。
+- Web UI ではリスト上部の検索ボックスが同じ名前で絞り込みます。
+
+## その他の形式
+
+**その他**タブはコンテナとは無関係です。単一ファイルまたはフォルダ全体を開くと、
+認識できる音声ファイルを一覧表示します（WAV、VAW、OGG、MP3、FLAC、M4A/AAC、
+WMA、AIFF、AU、CAF、ADX、VAG、HCA、TTA、APE、WV、DSF、生の PS-ADPCM）。
+デコードは内蔵 FFmpeg（26 demuxer）が行い、`その他 → WAV を書き出す` は
+WAV を書き出すだけで元ファイルは変更しません。Falcom / YuzuSoft 系の `.vaw` は
+64 バイトの ASCII 説明（`IF PACKTYPE==0 CUT THIS 64 BYTE THEN REMAKE WAV`）
+＋ 完全な RIFF/WAVE なので、その 64 バイトを読み飛ばすだけです。
+
 ## 動作要件
 
 - ランタイム依存なし：PSPSND の編集、PSPBGM の試聴、WAV 書き出し、ループ点編集、コンテナ再構築は

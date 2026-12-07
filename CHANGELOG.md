@@ -1,5 +1,34 @@
 # Changelog
 
+## v0.12.0
+
+Other audio formats, a much wider decoder, and real cue names for every sound.
+
+### Added
+- **Other tab** (independent of PSPSND / PSPBGM): open a single file or a whole
+  folder and every recognised audio file is listed with format, sample rate,
+  channels, bit depth, duration and size.  Export writes a plain WAV and never
+  modifies the source.  `.vaw` (Falcom / YuzuSoft style: 64 byte ASCII letterhead
+  + RIFF/WAVE) is handled natively.
+- `other-list <file|folder> [--json]` and `other-wav <file> -o OUT.wav` on the
+  command line.
+- The embedded decoder was rebuilt from a much wider FFmpeg 7.1 configuration:
+  **26 demuxers** (wav, w64, ogg, mp3, flac, aac, mov/mp4, asf, aiff, au, caf,
+  adx, vag, hca, xwma, matroska, avi, mpegps, wv, tta, ape, qoa, sbc, dsf, oma,
+  wsaud), PCM full family, 24 ADPCM variants, ATRAC1/3/3AL/3+/3PAL/9, plus
+  mp3, aac, vorbis, opus, cook, qdm2, gsm, wma, hca, alac, flac, wavpack, tta,
+  ape, qoa.  Executable grows to ~6.2 MB; the binary is still self-contained.
+- **DAT12 cue names**: the 3013 sound names and the 41 entry BGM table are
+  embedded (`src/snd_names.cpp`).  `list` shows the name after each row,
+  `sndnames [--q TEXT] [--bgm] [--limit N]` searches them, the web UI has a
+  search box and a `Name` column, and `docs/DAT12.md` + `docs/dat12/*.csv`
+  document the format, the 1:1 mapping onto 2923 samples / 40 tracks, the 90
+  unused names, and Chinese translations.
+
+### Changed
+- CLI links `ole32` (needed by the shell pickers used in the web UI).
+- Build scripts and CMake include `src/audio_other.cpp` and `src/snd_names.cpp`.
+
 ## v0.11.0
 
 Browser based player UI, plus appending new entries to a container.

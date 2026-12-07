@@ -17,6 +17,8 @@ add_library(ipsaudio_core STATIC
   src/log.cpp
   src/i18n.cpp
   src/embedded.cpp
+  src/audio_other.cpp
+  src/snd_names.cpp
   src/http_server.cpp
   src/webui.cpp)
 target_include_directories(ipsaudio_core PUBLIC src)

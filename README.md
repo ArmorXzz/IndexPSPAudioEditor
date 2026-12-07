@@ -128,6 +128,40 @@ The web UI can append new entries: pick a WAV, choose the sample rate, set
 optional A/B loop points, and the entry is encoded and appended in memory. The
 index is rebuilt only when you press **Save & export…**.
 
+## Cue names (DAT12)
+
+The game stores the human readable name of every sound in **DAT12** (slot 12 of
+`DAT.BIN`, 3013 strings + a 41 entry BGM table).  The editor embeds that table,
+so every row shows its real name:
+
+```
+indexpspaudio PSPSND.BIN list --seg 0
+  #0  off=0       rate=22050  size=528     0.04s  SE_SYS_CMN_CURSOR
+  #2  off=528     rate=16000  size=12224   1.34s  SE_SYS_CMN_OK
+indexpspaudio PSPSND.BIN sndnames --q BTLSPC      # 49 matches
+indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
+```
+
+- 3013 names map **1:1** onto the 2923 decoded samples, in ascending section and
+  sample order; the 90 names left over are unused `VCE_BTLSPC_*` pairs.
+- The 41 entry BGM table maps **1:1** onto the 40 PSPBGM tracks.
+- `sndnames --q <text>` searches both tables, `--limit N` caps the output.
+- Chinese translations of all names, the full cross reference and the format
+  description are in [docs/DAT12.md](docs/DAT12.md) and `docs/dat12/*.csv`.
+- The web UI has a search box above the list that filters on the same names.
+
+## Other formats
+
+The **Other** tab has nothing to do with the containers: you can open a single
+file or a whole folder and it will list every audio file it recognises (WAV,
+VAW, OGG, MP3, FLAC, M4A/AAC, WMA, AIFF, AU, CAF, ADX, VAG, HCA, TTA, APE, WV,
+DSF, plus raw PS-ADPCM).  Files are decoded by the embedded FFmpeg build
+(26 demuxers), and `Other -> Export WAV` writes a plain WAV without touching the
+source.  Nihon Falcom / YuzuSoft style `.vaw` files are handled natively: the
+format is a 64 byte ASCII letterhead (`IF PACKTYPE==0 CUT THIS 64 BYTE THEN
+REMAKE WAV`) followed by a complete RIFF/WAVE, so the editor simply strips
+those 64 bytes.
+
 ## Requirements
 
 - No runtime dependencies: PSPSND editing, PSPBGM preview, WAV export, loop editing and container

@@ -133,6 +133,12 @@ public:
     bool decode_wav(int index, const Decoder& dec, const std::string& out_wav,
                     std::string* err = nullptr) const;
 
+    // Decode an arbitrary audio file (not necessarily a track of this container)
+    // to 16-bit PCM WAV. Used by the "Other" tab, which scans folders of game
+    // audio (VAW, WAV, Ogg, MP3, FLAC, ADX, VAG, HCA, ...).
+    static bool decode_file(const std::string& src, const Decoder& dec,
+                            const std::string& out_wav, std::string* err = nullptr);
+
     // --- ATRAC3+ encoding ---------------------------------------------------
     // Encoding must go through Sony's at3tool: it is the only tool that writes a
     // bit-exact `fact`/`smpl` pair the game accepts, and it is what produced the

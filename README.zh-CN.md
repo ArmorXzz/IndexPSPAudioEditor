@@ -106,6 +106,37 @@ indexpspaudio-gui.exe --web 某个\PSPSND.BIN 或 PSPBGM.BIN
 A/B 循环点，程序按目标采样率重采样并编码（PSPSND 用 PS-ADPCM，PSPBGM 用 at3tool
 的 ATRAC3+），条目先保存在内存中；只有按「保存并导出…」时才一次性重建索引并写盘。
 
+## 名称表（DAT12）
+
+游戏把每个音效/语音的可读名称存在 **DAT12**（`DAT.BIN` 第 12 槽，3013 条字符串
++ 41 条 BGM 名称表）。编辑器已内嵌这张表，所以每一行都会显示真实名称：
+
+```
+indexpspaudio PSPSND.BIN list --seg 0
+  #0  off=0       rate=22050  size=528     0.04s  SE_SYS_CMN_CURSOR
+  #2  off=528     rate=16000  size=12224   1.34s  SE_SYS_CMN_OK
+indexpspaudio PSPSND.BIN sndnames --q BTLSPC      # 命中 49 条
+indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
+```
+
+- 3013 条名称按「段升序、样本号升序」与 2923 个可解码样本 **1:1** 对齐；剩 90 条
+  是未使用的 `VCE_BTLSPC_*` 成对语音。
+- 41 条 BGM 名称表与 40 条 PSPBGM 轨道 **1:1** 对齐。
+- `sndnames --q <文本>` 同时搜索两张表，`--limit N` 限制输出条数。
+- 全部名称的中文译名、交叉对照表与格式说明见 [docs/DAT12.md](docs/DAT12.md)
+  与 `docs/dat12/*.csv`。
+- 网页版列表上方有搜索框，按同样的名称过滤。
+
+## 其他格式
+
+**其他**页签与容器无关：可以打开单个文件或整个文件夹，它会列出所有能识别的
+音频（WAV、VAW、OGG、MP3、FLAC、M4A/AAC、WMA、AIFF、AU、CAF、ADX、VAG、HCA、
+TTA、APE、WV、DSF 以及裸 PS-ADPCM）。解码由内嵌的 FFmpeg 构建（26 个
+demuxer）完成，`其他 → 导出 WAV` 只写出 WAV，不会改动源文件。Falcom /
+YuzuSoft 风格的 `.vaw` 已原生支持：结构是 64 字节 ASCII 说明
+（`IF PACKTYPE==0 CUT THIS 64 BYTE THEN REMAKE WAV`）加完整 RIFF/WAVE，
+编辑器直接跳过这 64 字节即可。
+
 ## 运行要求
 
 - 无运行时依赖：PSPSND 编辑、PSPBGM 试听、WAV 导出、循环点编辑、容器重建在干净系统上即可用 ——
