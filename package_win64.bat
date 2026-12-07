@@ -16,7 +16,7 @@ if not exist "build\fonts\OPPO Sans 4.0.ttf" (
   echo [warn] build\fonts\OPPO Sans 4.0.ttf missing - the archive will fall back to system fonts.
 )
 
-set "REL=v0.6.2"
+set "REL=v0.8.0"
 set "NAME=IndexPSPAudioEditor_%REL%_win64"
 if exist "dist\%NAME%" rd /s /q "dist\%NAME%"
 mkdir "dist\%NAME%"
@@ -30,6 +30,8 @@ copy /y LICENSE                      "dist\%NAME%\" >nul
 if exist "build\fonts\OPPO Sans 4.0.ttf" copy /y "build\fonts\OPPO Sans 4.0.ttf" "dist\%NAME%\fonts\" >nul
 copy /y "fonts\OPPO Sans 4.0 License Notice.txt" "dist\%NAME%\fonts\" >nul
 copy /y "fonts\README.md"                        "dist\%NAME%\fonts\" >nul
+mkdir "dist\%NAME%\licenses" 2>nul
+copy /y "licenses\FFMPEG_LGPLv2.1.txt" "dist\%NAME%\licenses\" >nul
 
 powershell -NoProfile -Command "Compress-Archive -Path 'dist\%NAME%\*' -DestinationPath 'dist\%NAME%.zip' -Force"
 if errorlevel 1 (
