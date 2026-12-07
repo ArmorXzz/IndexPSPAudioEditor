@@ -487,42 +487,95 @@ bool Psbgm::commit(const std::string& out_path, std::string* err) {
     return true;
 }
 
-std::string Psbgm::find_ffmpeg(const std::string& exe_dir) {
-#ifdef _WIN32
-    const char* names[] = {"\\ffmpeg.exe", "\\..\\ffmpeg.exe", "\\tools\\ffmpeg.exe",
-                           "\\bin\\ffmpeg.exe"};
-    for (const char* n : names) {
-        const std::string p = exe_dir + n;
-        std::vector<std::uint8_t> probe;
-        if (read_file_bytes(p, &probe) && probe.size() > 2) return p;
+Psbgm::DecoderKind Psbgm::kind_of(const std::string& path) {
+    if (path.empty()) return DecoderKind::None;
+    std::string lower;
+    lower.reserve(path.size());
+    for (char c : path) lower += static_cast<char>(std::tolower(static_cast<unsigned char>(c)));
+    // A bare name such as "at3tool" (PATH lookup) counts as at3tool as well.
+    if (lower.find("at3tool") != std::string::npos || lower.find("at9tool") != std::string::npos) {
+        return DecoderKind::At3Tool;
     }
-    wchar_t buf[MAX_PATH * 2];
-    const DWORD got = SearchPathW(nullptr, L"ffmpeg.exe", nullptr, MAX_PATH * 2, buf, nullptr);
-    if (got > 0 && got < MAX_PATH * 2) return wide_to_utf8(std::wstring(buf, buf + got));
-#else
-    (void)exe_dir;
-#endif
-    return std::string();
+    return DecoderKind::Ffmpeg;
 }
 
-bool Psbgm::decode_wav(int index, const std::string& ffmpeg, const std::string& out_wav,
+Psbgm::Decoder Psbgm::find_decoder(const std::string& exe_dir, const std::string& preferred) {
+    Decoder d;
+#ifdef _WIN32
+    auto accept = [&d](const std::string& p) -> bool {
+        if (p.empty()) return false;
+        // Existence check only: some environments deny reading files under
+        // Program Files, but the tool may still be executed from there.
+        const std::wstring w = utf8_to_wide(p);
+        const DWORD attrs = GetFileAttributesW(w.c_str());
+        if (attrs == INVALID_FILE_ATTRIBUTES) return false;
+        if (attrs & FILE_ATTRIBUTE_DIRECTORY) return false;
+        d.path = p;
+        d.kind = kind_of(p);
+        return true;
+    };
+    if (!preferred.empty() && accept(preferred)) return d;
+
+    const char* rel[] = {"\\ffmpeg.exe", "\\..\\ffmpeg.exe", "\\tools\\ffmpeg.exe",
+                         "\\bin\\ffmpeg.exe", "\\at3tool.exe", "\\..\\at3tool.exe",
+                         "\\tools\\at3tool.exe", "\\bin\\at3tool.exe"};
+    for (const char* r : rel) {
+        if (accept(exe_dir + r)) return d;
+    }
+
+    for (const wchar_t* name : {L"ffmpeg.exe", L"at3tool.exe"}) {
+        wchar_t buf[MAX_PATH * 2];
+        const DWORD got = SearchPathW(nullptr, name, nullptr, MAX_PATH * 2, buf, nullptr);
+        if (got > 0 && got < MAX_PATH * 2) {
+            if (accept(wide_to_utf8(std::wstring(buf, buf + got)))) return d;
+        }
+    }
+
+    // Typical install locations of the AT9/AT3 converter (it is portable, so
+    // check every fixed drive).
+    const char* suffixes[] = {
+        ":\\Program Files\\AT9_AT3_ Converter\\at3tool\\at3tool.exe",
+        ":\\Program Files (x86)\\AT9_AT3_ Converter\\at3tool\\at3tool.exe",
+        ":\\Program Files\\AT9&AT3_ Converter\\ATRAC\\PSP_at3tool.exe",
+        ":\\Program Files (x86)\\AT9&AT3_ Converter\\ATRAC\\PSP_at3tool.exe",
+        ":\\AT9_AT3_ Converter\\at3tool\\at3tool.exe",
+    };
+    for (const char* drive : {"C", "D", "E", "F", "G", "H"}) {
+        for (const char* s : suffixes) {
+            if (accept(std::string(drive) + s)) return d;
+        }
+    }
+#else
+    (void)exe_dir;
+    (void)preferred;
+#endif
+    return d;
+}
+
+bool Psbgm::decode_wav(int index, const Decoder& dec, const std::string& out_wav,
                        std::string* err) const {
     const BgmTrack* t = track(index);
     if (!t || !t->riff_ok) {
         if (err) *err = "track has no RIFF image";
         return false;
     }
-    if (ffmpeg.empty()) {
-        if (err) *err = "ffmpeg not found";
+    if (!dec.ok()) {
+        if (err) *err = "no ATRAC3+ decoder available (ffmpeg.exe or at3tool.exe)";
         return false;
     }
     const std::string src = out_wav + ".src.at3";
     if (!extract(index, src, err)) return false;
 #ifdef _WIN32
-    const std::vector<std::string> args = {"-y", "-v", "error", "-i", src,
-                                           "-map_metadata", "-1", "-f", "wav", out_wav};
+    std::vector<std::string> args;
+    if (dec.kind == DecoderKind::At3Tool) {
+        // "-repeat 1" makes at3tool write exactly fact[0] samples (the default
+        // appends one loop iteration).
+        args = {"-d", "-repeat", "1", src, out_wav};
+    } else {
+        args = {"-y", "-v", "error", "-i", src, "-map_metadata", "-1", "-f", "wav", out_wav};
+    }
     std::string e;
-    const bool ok = run_tool(ffmpeg, args, &e);
+    const bool ok = run_tool(dec.path, args, &e);
     std::remove(src.c_str());
     if (!ok) {
         // std::remove cannot open a wide path; use DeleteFileW as a fallback.
@@ -531,7 +584,7 @@ bool Psbgm::decode_wav(int index, const std::string& ffmpeg, const std::string& 
         return false;
     }
 #else
-    (void)ffmpeg;
+    (void)dec;
     std::remove(src.c_str());
     if (err) *err = "decoding requires Windows";
     return false;
