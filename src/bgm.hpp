@@ -112,7 +112,7 @@ public:
     // ATRAC3+ needs an external decoder; the tool ships none.  ffmpeg and
     // Sony's at3tool are both accepted (at3tool already produces exactly
     // fact[0] samples with "-repeat 1").
-    enum class DecoderKind { None, Ffmpeg, At3Tool };
+    enum class DecoderKind { None, Ffmpeg, At3Tool, Embedded };
     struct Decoder {
         std::string path;
         DecoderKind kind = DecoderKind::None;
