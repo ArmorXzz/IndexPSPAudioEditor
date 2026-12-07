@@ -36,6 +36,24 @@ struct Report {
     std::string to_json() const;
 };
 
+// What an imported WAV actually was, so the UI can report the conversion it made.
+struct WavInfo {
+    uint32_t rate = 0;
+    uint32_t channels = 0;
+    uint32_t bits = 0;     // 8 / 16 / 24 / 32 / 64
+    uint32_t format = 0;   // 1 = integer PCM, 3 = IEEE float
+    size_t frames = 0;     // per-channel frame count
+};
+
+// Result of staging one replacement (nothing is written to the container yet).
+struct StageInfo {
+    uint32_t src_rate = 0, dst_rate = 0;
+    uint32_t src_channels = 0, src_bits = 0, src_format = 0;
+    size_t src_frames = 0, dst_frames = 0;  // after resampling
+    size_t raw_bytes = 0;                   // encoded PS-ADPCM bytes (incl. terminator)
+    size_t old_bytes = 0;                   // bytes currently used by that sample
+};
+
 class Pspsnd {
 public:
     bool load(const std::string& path, std::string* err = nullptr);
@@ -56,11 +74,16 @@ public:
     // PS-ADPCM
     static std::vector<int16_t> decode(const uint8_t* raw, size_t n);
     static std::vector<uint8_t> encode(const std::vector<int16_t>& pcm, int filt = 4, int shiftv = 8);
+    // Per-frame search over the 5 prediction filters and 13 shift values: picks the
+    // combination with the lowest reconstruction error for that frame.  Same output
+    // format as encode() (16-byte frames + the 00 07 terminator frame).
+    static std::vector<uint8_t> encode_best(const std::vector<int16_t>& pcm);
 
-    // WAV
-    static std::vector<uint8_t> wav_bytes(const std::vector<int16_t>& pcm, uint32_t rate);
+    // WAV: accepts integer PCM 8/16/24/32 and IEEE float 32/64, any channel count.
+    // Output is always mono 16-bit; extra channels are averaged (not dropped).
     static bool read_wav(const std::string& path, std::vector<int16_t>* pcm, uint32_t* rate,
-                         std::string* err = nullptr);
+                         std::string* err = nullptr, WavInfo* info = nullptr);
+    static std::vector<uint8_t> wav_bytes(const std::vector<int16_t>& pcm, uint32_t rate);
     static std::vector<int16_t> resample(const std::vector<int16_t>& pcm, uint32_t src, uint32_t dst);
 
     bool extract_wav(int seg, int index, const std::string& out, size_t* nsamples, std::string* err);
@@ -76,6 +99,19 @@ public:
                                           bool normalize_flags = false);
     static bool unwrap_vag(const std::vector<uint8_t>& blob, std::vector<uint8_t>* frames,
                            uint32_t* rate);
+
+    // --- deferred editing ------------------------------------------------
+    // Replacements are staged (encoded, kept in memory) and only written when
+    // commit() runs, so the container index is rebuilt once for the whole session
+    // and no earlier edit can be invalidated by a later one.
+    bool stage_wav(int seg, int index, const std::string& wav, StageInfo* info, std::string* err);
+    bool stage_silence(int seg, int index, StageInfo* info, std::string* err);
+    void unstage(int seg, int index);
+    bool staged(int seg, int index) const;
+    size_t pending() const { return over.size(); }
+    void clear_pending() { over.clear(); }
+    // rebuild() + write to `out` + reload from it (so sizes/rates refresh in the UI).
+    bool commit(const std::string& out, size_t* bytes, std::string* err);
 
     // --- relayout support -------------------------------------------------
     // Audio starts at (section_len - max(off+size)); verified on 2124 sections
