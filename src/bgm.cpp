@@ -657,4 +657,275 @@ std::string Psbgm::check() const {
     return out;
 }
 
+
+// ---------------------------------------------------------------- encoding
+namespace {
+
+// Directory part of a path (used for scratch files next to the user's data).
+std::string dir_of(const std::string& path) {
+    const std::size_t k = path.find_last_of("\\/");
+    return k == std::string::npos ? std::string(".") : path.substr(0, k);
+}
+
+std::string join_path(const std::string& dir, const char* leaf) {
+    if (dir.empty() || dir == ".") return std::string(leaf);
+    const char last = dir[dir.size() - 1];
+    return dir + ((last == '\\' || last == '/') ? "" : "\\") + leaf;
+}
+
+// Reads any supported WAV as interleaved stereo int16 at its own rate.
+bool read_wav_stereo16(const std::string& path, std::vector<std::int16_t>* pcm,
+                       std::uint32_t* rate, std::string* err) {
+    std::vector<std::uint8_t> b;
+    if (!read_file_bytes(path, &b)) {
+        if (err) *err = "cannot read " + path;
+        return false;
+    }
+    if (b.size() < 12 || std::memcmp(b.data(), "RIFF", 4) || std::memcmp(b.data() + 8, "WAVE", 4)) {
+        if (err) *err = "not a WAV file";
+        return false;
+    }
+    std::size_t pos = 12;
+    std::uint32_t r = 44100, ch = 2, bits = 16, fmt = 1, block_align = 0;
+    std::size_t data_off = 0, data_len = 0;
+    bool have_fmt = false, have_data = false;
+    while (pos + 8 <= b.size()) {
+        const std::uint32_t sz = rd32(&b[pos + 4]);
+        const std::size_t body = pos + 8;
+        const std::size_t avail = body + sz > b.size() ? b.size() - body : sz;
+        if (!std::memcmp(&b[pos], "fmt ", 4) && avail >= 16) {
+            fmt = rd16(&b[body + 0]);
+            ch = rd16(&b[body + 2]);
+            r = rd32(&b[body + 4]);
+            block_align = rd16(&b[body + 12]);
+            bits = rd16(&b[body + 14]);
+            if (fmt == 0xFFFE && avail >= 40) fmt = rd16(&b[body + 24]);
+            have_fmt = true;
+        } else if (!std::memcmp(&b[pos], "data", 4)) {
+            data_off = body;
+            data_len = avail;
+            have_data = true;
+        }
+        pos = body + avail + (avail & 1);
+    }
+    if (!have_fmt || !have_data) {
+        if (err) *err = have_fmt ? "no data chunk" : "no fmt chunk";
+        return false;
+    }
+    if (ch == 0 || ch > 8 || r == 0) {
+        if (err) *err = "unsupported WAV layout";
+        return false;
+    }
+    if ((fmt != 1 && fmt != 3) || (fmt == 1 && bits != 8 && bits != 16 && bits != 24 && bits != 32) ||
+        (fmt == 3 && bits != 32 && bits != 64)) {
+        if (err) *err = "unsupported WAV format (PCM 8/16/24/32 or float 32/64)";
+        return false;
+    }
+    const std::uint32_t bps = bits / 8;
+    std::uint32_t frame_bytes = block_align ? block_align : bps * ch;
+    if (frame_bytes < bps * ch) frame_bytes = bps * ch;
+    const std::size_t frames = frame_bytes ? data_len / frame_bytes : 0;
+    pcm->clear();
+    pcm->reserve(frames * 2);
+    for (std::size_t i = 0; i < frames; ++i) {
+        const std::uint8_t* base = &b[data_off + i * frame_bytes];
+        if (ch == 1) {
+            const std::int16_t v = Pspsnd::int16_of(base, fmt, bits);
+            pcm->push_back(v);
+            pcm->push_back(v);
+            continue;
+        }
+        std::int64_t l = 0, rr = 0;
+        if (ch == 2) {
+            l = Pspsnd::int16_of(base, fmt, bits);
+            rr = Pspsnd::int16_of(base + bps, fmt, bits);
+        } else {
+            std::int64_t acc = 0;
+            for (std::uint32_t c = 0; c < ch; ++c) acc += Pspsnd::int16_of(base + (std::size_t)c * bps, fmt, bits);
+            l = rr = acc / ch;
+        }
+        pcm->push_back(static_cast<std::int16_t>(l));
+        pcm->push_back(static_cast<std::int16_t>(rr));
+    }
+    *rate = r;
+    return true;
+}
+
+std::vector<std::uint8_t> wav_stereo_bytes(const std::vector<std::int16_t>& pcm,
+                                           std::uint32_t rate) {
+    std::vector<std::uint8_t> v;
+    const std::uint32_t bytes = static_cast<std::uint32_t>(pcm.size() * 2);
+    v.insert(v.end(), {'R', 'I', 'F', 'F'});
+    for (int i = 0; i < 4; ++i) v.push_back(static_cast<std::uint8_t>((36 + bytes) >> (8 * i)));
+    v.insert(v.end(), {'W', 'A', 'V', 'E', 'f', 'm', 't', ' '});
+    for (int i = 0; i < 4; ++i) v.push_back(static_cast<std::uint8_t>(16 >> (8 * i)));
+    v.push_back(1); v.push_back(0);   // PCM
+    v.push_back(2); v.push_back(0);   // stereo
+    for (int i = 0; i < 4; ++i) v.push_back(static_cast<std::uint8_t>(rate >> (8 * i)));
+    const std::uint32_t abps = rate * 4;
+    for (int i = 0; i < 4; ++i) v.push_back(static_cast<std::uint8_t>(abps >> (8 * i)));
+    v.push_back(4); v.push_back(0);   // block align
+    v.push_back(16); v.push_back(0);  // bits
+    v.insert(v.end(), {'d', 'a', 't', 'a'});
+    for (int i = 0; i < 4; ++i) v.push_back(static_cast<std::uint8_t>(bytes >> (8 * i)));
+    for (std::int16_t s : pcm) {
+        v.push_back(static_cast<std::uint8_t>(static_cast<std::uint16_t>(s) & 0xFF));
+        v.push_back(static_cast<std::uint8_t>((static_cast<std::uint16_t>(s) >> 8) & 0xFF));
+    }
+    return v;
+}
+
+// Reads `fact[0]` out of an AT3 image.
+std::uint32_t at3_total_samples(const std::vector<std::uint8_t>& img) {
+    std::size_t pos = 12;
+    while (pos + 8 <= img.size()) {
+        const std::uint32_t sz = rd32(&img[pos + 4]);
+        if (!std::memcmp(&img[pos], "fact", 4) && sz >= 4) return rd32(&img[pos + 8]);
+        pos += 8 + static_cast<std::size_t>(sz) + (sz & 1);
+    }
+    return 0;
+}
+
+}  // namespace
+
+Psbgm::Decoder Psbgm::find_encoder(const std::string& exe_dir, const std::string& preferred) {
+    const Decoder d = find_decoder(exe_dir, preferred);
+    if (d.kind == DecoderKind::At3Tool) return d;
+    Decoder none;
+    if (d.kind == DecoderKind::Ffmpeg) {
+        // A plain ffmpeg cannot write ATRAC3plus, so keep looking for at3tool only.
+        const std::string rel[] = {"\\at3tool.exe", "\\tools\\at3tool.exe",
+                                   "\\..\\at3tool.exe"};
+        for (const std::string& r : rel) {
+            const std::string p = exe_dir + r;
+            const std::wstring w = utf8_to_wide(p);
+            const DWORD attrs = GetFileAttributesW(w.c_str());
+            if (attrs != INVALID_FILE_ATTRIBUTES && !(attrs & FILE_ATTRIBUTE_DIRECTORY)) {
+                none.path = p;
+                none.kind = DecoderKind::At3Tool;
+                return none;
+            }
+        }
+    }
+    return none;
+}
+
+bool Psbgm::wav_to_at3_input(const std::string& in_wav, std::uint32_t rate,
+                             const std::string& out_wav, std::uint32_t* frames,
+                             std::string* err) {
+    std::vector<std::int16_t> pcm;
+    std::uint32_t src_rate = 0;
+    if (!read_wav_stereo16(in_wav, &pcm, &src_rate, err)) return false;
+    const std::size_t n = pcm.size() / 2;
+    if (n == 0) {
+        if (err) *err = "the WAV file contains no samples";
+        return false;
+    }
+    std::vector<std::int16_t> out;
+    if (src_rate != rate) {
+        // Resample the two channels separately, then interleave again.
+        std::vector<std::int16_t> l(n), r(n);
+        for (std::size_t i = 0; i < n; ++i) {
+            l[i] = pcm[i * 2 + 0];
+            r[i] = pcm[i * 2 + 1];
+        }
+        const std::vector<std::int16_t> lr = Pspsnd::resample(l, src_rate, rate);
+        const std::vector<std::int16_t> rr = Pspsnd::resample(r, src_rate, rate);
+        const std::size_t m = lr.size() < rr.size() ? lr.size() : rr.size();
+        out.reserve(m * 2);
+        for (std::size_t i = 0; i < m; ++i) {
+            out.push_back(lr[i]);
+            out.push_back(rr[i]);
+        }
+    } else {
+        out = pcm;
+    }
+    const std::vector<std::uint8_t> bytes = wav_stereo_bytes(out, rate);
+    if (!write_file_bytes(out_wav, bytes)) {
+        if (err) *err = "cannot write " + out_wav;
+        return false;
+    }
+    if (frames) *frames = static_cast<std::uint32_t>(out.size() / 2);
+    logf("encode: %s -> %s (%u Hz stereo, %zu frames, source %u Hz)",
+         in_wav.c_str(), out_wav.c_str(), rate, out.size() / 2, src_rate);
+    return true;
+}
+
+bool Psbgm::encode_at3(const std::string& at3tool, const std::string& wav,
+                       const std::string& out_at3, std::int64_t loop_start,
+                       std::int64_t loop_end, std::uint32_t* total_samples,
+                       std::string* err) {
+#ifdef _WIN32
+    std::vector<std::string> args = {"-e"};
+    if (loop_start >= 0 && loop_end > loop_start) {
+        args.push_back("-loop");
+        args.push_back(std::to_string(loop_start));
+        args.push_back(std::to_string(loop_end));
+    }
+    args.push_back(wav);
+    args.push_back(out_at3);
+    std::string e;
+    if (!run_tool(at3tool, args, &e)) {
+        if (err) *err = "at3tool failed: " + e;
+        return false;
+    }
+    std::vector<std::uint8_t> img;
+    if (!read_file_bytes(out_at3, &img) || img.size() < 12) {
+        if (err) *err = "at3tool produced no output";
+        return false;
+    }
+    if (total_samples) *total_samples = at3_total_samples(img);
+    logf("encode: at3tool loop=[%lld,%lld] -> %zu bytes, fact[0]=%u", (long long)loop_start,
+         (long long)loop_end, img.size(), total_samples ? *total_samples : 0);
+    DeleteFileW(utf8_to_wide(wav).c_str());
+    return true;
+#else
+    (void)at3tool; (void)wav; (void)out_at3; (void)loop_start; (void)loop_end;
+    (void)total_samples;
+    if (err) *err = "encoding requires Windows";
+    return false;
+#endif
+}
+
+bool Psbgm::replace_from_wav(int index, const std::string& wav, const std::string& at3tool,
+                             std::int64_t loop_start, std::int64_t loop_end,
+                             std::string* err) {
+    const BgmTrack* t = track(index);
+    if (!t) {
+        if (err) *err = "no such track";
+        return false;
+    }
+    Decoder enc;
+    enc.path = at3tool;
+    enc.kind = at3tool.empty() ? DecoderKind::None : DecoderKind::At3Tool;
+    if (!enc.ok()) {
+        if (err) *err = "at3tool.exe is required to encode ATRAC3plus";
+        return false;
+    }
+    const std::string dir = dir_of(path_.empty() ? wav : path_);
+    const std::string tmp_wav = join_path(dir, "ipsaudio_encode.tmp.wav");
+    const std::string tmp_at3 = join_path(dir, "ipsaudio_encode.tmp.at3");
+    std::uint32_t frames = 0;
+    if (!wav_to_at3_input(wav, t->rate ? t->rate : 44100, tmp_wav, &frames, err)) return false;
+    if (loop_start >= 0 && loop_end > loop_start) {
+        if (loop_end >= (std::int64_t)frames) loop_end = (std::int64_t)frames - 1;
+        if (loop_start >= loop_end) {
+            if (err) *err = "the loop range is empty after resampling";
+            DeleteFileW(utf8_to_wide(tmp_wav).c_str());
+            return false;
+        }
+    } else {
+        loop_start = loop_end = -1;
+    }
+    std::uint32_t total = 0;
+    if (!encode_at3(enc.path, tmp_wav, tmp_at3, loop_start, loop_end, &total, err)) return false;
+    const bool ok = replace(index, tmp_at3, err);
+    DeleteFileW(utf8_to_wide(tmp_at3).c_str());
+    if (!ok) return false;
+    if (t) (void)t;
+    logf("encode: staged track %d from '%s' (loop [%lld,%lld], fact[0]=%u)", index,
+         wav.c_str(), (long long)loop_start, (long long)loop_end, total);
+    return true;
+}
+
 }  // namespace ipsaudio
