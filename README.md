@@ -84,7 +84,8 @@ container once; *Discard edits* drops everything staged.
 | canonical `rebuild` | 2923/2923 samples byte-identical, idempotent |
 | 2× longer sample | 1 sample changed, 2922 untouched, `check` clean |
 | staged edits | 44.1 kHz stereo WAV → same rate as target, original duration ±2% |
-| encode→decode round-trip SNR | 21.2 dB fixed predictor, **41.5 dB** with per-frame search |
+| real-audio import | 44.1 kHz stereo → 22.045 kHz PS-ADPCM, **14.0 dB** SNR vs source |
+| encode→decode round-trip SNR | 21.2 dB fixed predictor, **46.9 dB** with per-frame search |
 
 ## Format notes
 
