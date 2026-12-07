@@ -1,5 +1,32 @@
 # Changelog
 
+## v0.9.0
+- **Player style, flat UI.** The window is now laid out like an audio player: an action row, a white
+  rounded transport card (big play/pause button, stop, elapsed/total clock, one full-width seek
+  bar) and two flat checkboxes, then the note/loop editors, the list and a flat status bar.  All
+  buttons are owner-drawn (`BS_OWNERDRAW`, rounded, one accent colour), the list lost its bevels and
+  grid lines, and the palette is light (`#F4F6F9` page, white cards, `#2F6BFF` accent).
+- **Seek bar with drag and A/B loop picking.** `IPSAudioSeekClass` (a self-drawn child control)
+  paints the track, the played part, the A..B region and both marks.  Dragging seeks the playing
+  audio (`ao_seek`).  With `循环点模式` enabled, the first click on the bar sets **A**, the second
+  sets **B** (they are re-ordered if needed), the values are written into the loop editors and the
+  list, and the third click starts a new A.  Works for PSPSND samples and PSPBGM tracks.
+- **Play / pause / resume.** Button 1002 is now a player button: it starts playback, then pauses or
+  resumes (`ao_pause()` / `ao_resume()`, new `ao_paused()`), and the 33 ms timer keeps the clock and
+  the bar in sync with `ao_position()`.
+- **BGM replacement from a WAV, encoded with Sony's `at3tool`.** ATRAC3+ has no free encoder, so a
+  picked `.wav` is resampled to the track rate (44100 Hz), converted to 16-bit stereo and encoded
+  with `at3tool -e [-loop S E]`; the loop points currently in the editors are passed straight to the
+  tool.  New `Psbgm::wav_to_audio16 / encode_from_wav / replace_from_wav / find_encoder`, plus an
+  `encoder=` key in the ini file and a file picker when the tool is missing.  See `docs/ENCODE.md`.
+- **CLI**: `bgmencode --wav … [--rate …] [--loop S E] [--at3tool …] -o out.at3` and
+  `bgmreplace --idx N --wav …` were added; both accept `--at3tool`.
+- Localisation: `播放 / 暂停 / 继续`, `循环点模式（在进度条上点 A，再点 B）`, A/B status lines and the
+  encoder string, in zh-Hans / en / ja (98 strings per table).
+- Tests: `test_core` still covers 2124 sections / 2923 samples / 0 problems, a byte-identical
+  rebuild and the relayout invariants; `bgm_test` covers 55 checks.  Screenshots regenerated for all
+  six language/format combinations.
+
 ## v0.8.0
 - **Loop playback.** A `遵循循环点播放` / `循环播放` checkbox makes the preview repeat the
   selected item between its loop points instead of playing it once.  Playback now runs on a
