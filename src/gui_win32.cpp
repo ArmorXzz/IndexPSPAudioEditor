@@ -480,6 +480,19 @@ void doOpen(HWND hwnd) {
 
 int selRow() { return ListView_GetNextItem(g_list, -1, LVNI_SELECTED); }
 
+// Writable scratch file next to the exe, falling back to the system temp dir
+// (the tool may live somewhere read-only, and GetTempPathW is not always
+// writable either).
+std::wstring scratch_path(const wchar_t* leaf) {
+    std::wstring dir = widen(exeDir());
+    if (dir.empty() || dir == L".") {
+        wchar_t tmp[MAX_PATH];
+        if (GetTempPathW(MAX_PATH, tmp) > 0) dir = tmp;
+    }
+    if (!dir.empty() && (dir.back() == L'\\' || dir.back() == L'/')) dir.pop_back();
+    return dir + L"\\" + leaf;
+}
+
 // Resolves the ATRAC3+ decoder: ini value first, then a search, then (when
 // interactive) a file picker whose choice is remembered in the ini file.
 std::string exeDir() {
@@ -529,11 +542,7 @@ void doPlay(HWND hwnd) {
     if (g_kind == KIND_BGM) {
         const ipsaudio::Psbgm::Decoder dec = ensureDecoder(hwnd, true);
         if (!dec.ok()) return;
-        wchar_t tmp[MAX_PATH];
-        GetTempPathW(MAX_PATH, tmp);
-        wchar_t wav[MAX_PATH];
-        swprintf(wav, MAX_PATH, L"%lsipsaudio_preview.wav", tmp);
-        g_playFile = wav;
+        g_playFile = scratch_path(L"ipsaudio_preview.wav");
         std::string err;
         const int idx = g_rows[r].first;
         if (!g_bg.decode_wav(idx, dec, narrow(g_playFile), &err)) {
@@ -1125,9 +1134,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             std::printf("preview: no decoder\n");
             return 3;
         }
-        wchar_t tmp[MAX_PATH];
-        GetTempPathW(MAX_PATH, tmp);
-        std::wstring wav = std::wstring(tmp) + L"ipsaudio_preview.wav";
+        std::wstring wav = scratch_path(L"ipsaudio_preview.wav");
         std::string err;
         if (!g_bg.decode_wav(previewTestIdx, dec, narrow(wav), &err)) {
             std::printf("preview: decode failed: %s\n", err.c_str());
@@ -1235,6 +1242,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         g_decoder = Psbgm::find_decoder(exeDir(), ipsaudio::pref_get(g_exePath.c_str(), "decoder"));
     }
             layout(hwnd);
+            applyKindLabels(hwnd);
             fillList();
         }
     }
