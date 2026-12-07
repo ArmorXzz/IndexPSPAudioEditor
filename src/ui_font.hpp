@@ -3,7 +3,7 @@
 #pragma once
 #include <windows.h>
 
-namespace ipsnd {
+namespace ipsaudio {
 
 // Loads the private font (if present next to the exe) and builds the face for the
 // current UI language.  Safe to call before any window exists.
@@ -23,4 +23,4 @@ int ui_font_height();     // pixel height of the base face (for layout maths)
 bool ui_font_oppo_loaded();
 const wchar_t* ui_font_face_name();
 
-}  // namespace ipsnd
+}  // namespace ipsaudio

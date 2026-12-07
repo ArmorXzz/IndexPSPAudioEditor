@@ -1,4 +1,4 @@
-// IndexPSPSNDEditor - C++ self tests (no framework).
+// IndexPSPAudioEditor - C++ self tests (no framework).
 #include <cmath>
 #include <cstdio>
 #include <cstring>
@@ -72,13 +72,13 @@ std::vector<uint8_t> make_fixture() {
 }  // namespace
 
 int main(int argc, char** argv) {
-    std::printf("IndexPSPSNDEditor C++ tests\n");
+    std::printf("IndexPSPAudioEditor C++ tests\n");
 
     // --- ADPCM -----------------------------------------------------
     {
         uint8_t frame[16] = {0x40, 0x00};  // shift 0, filter 4
         for (int i = 2; i < 16; ++i) frame[i] = (uint8_t)(i * 17);
-        auto pcm = ipsnd::Pspsnd::decode(frame, sizeof frame);
+        auto pcm = ipsaudio::Pspsnd::decode(frame, sizeof frame);
         check(pcm.size() == 28, "decode 28 samples per frame");
         check(pcm.size() == 28 && pcm[0] == (int16_t)((frame[2] & 0x0F) << 12), "first nibble low first");
     }
@@ -86,9 +86,9 @@ int main(int argc, char** argv) {
         std::vector<int16_t> pcm(28 * 40);
         for (size_t i = 0; i < pcm.size(); ++i)
             pcm[i] = (int16_t)(8000.0 * std::sin(2.0 * 3.14159265358979 * 440.0 * (double)i / 22050.0));
-        auto enc = ipsnd::Pspsnd::encode(pcm);
+        auto enc = ipsaudio::Pspsnd::encode(pcm);
         check(enc.size() == pcm.size() / 28 * 16 + 16, "encode size (audio frames + terminator)");
-        auto dec = ipsnd::Pspsnd::decode(enc.data(), enc.size());
+        auto dec = ipsaudio::Pspsnd::decode(enc.data(), enc.size());
         check(dec.size() == pcm.size(), "roundtrip length");
         long long sig = 0, err = 0;
         for (size_t i = 0; i < pcm.size(); ++i) {
@@ -104,7 +104,7 @@ int main(int argc, char** argv) {
     // --- WAV -------------------------------------------------------
     {
         std::vector<int16_t> pcm = {0, 100, -100, 32767, -32768};
-        auto w = ipsnd::Pspsnd::wav_bytes(pcm, 22050);
+        auto w = ipsaudio::Pspsnd::wav_bytes(pcm, 22050);
         check(w.size() == 44 + pcm.size() * 2, "wav size");
         FILE* f = std::fopen("t_pcm.wav", "wb");
         std::fwrite(w.data(), 1, w.size(), f);
@@ -112,7 +112,7 @@ int main(int argc, char** argv) {
         std::vector<int16_t> back;
         uint32_t rate = 0;
         std::string err;
-        check(ipsnd::Pspsnd::read_wav("t_pcm.wav", &back, &rate, &err), "read_wav");
+        check(ipsaudio::Pspsnd::read_wav("t_pcm.wav", &back, &rate, &err), "read_wav");
         check(rate == 22050, "wav rate");
         check(back == pcm, "wav roundtrip");
         std::remove("t_pcm.wav");
@@ -124,21 +124,21 @@ int main(int argc, char** argv) {
         FILE* f = std::fopen("t_pspsnd.bin", "wb");
         std::fwrite(img.data(), 1, img.size(), f);
         std::fclose(f);
-        ipsnd::Pspsnd ps;
+        ipsaudio::Pspsnd ps;
         std::string err;
         check(ps.load("t_pspsnd.bin", &err), "fixture load");
         check(ps.sections.size() == 2, "fixture sections");
         auto r = ps.check();
         check(r.ok(), "fixture check clean");
         check(r.samples == 2, "fixture sample count");
-        const ipsnd::Sample* s = ps.find(0, 0);
+        const ipsaudio::Sample* s = ps.find(0, 0);
         check(s && s->rate == 22050, "fixture sample rate");
         size_t n = 0;
         check(ps.extract_wav(0, 0, "t_out.wav", &n, &err), "fixture extract");
         check(n == 4 * 28, "fixture wav samples");
         check(ps.replace_silence(0, 0, &n, &err), "fixture replace silence");
         check(ps.save("t_mod.bin", &err), "fixture save");
-        ipsnd::Pspsnd back;
+        ipsaudio::Pspsnd back;
         check(back.load("t_mod.bin", &err) && back.check().ok(), "fixture re-read");
         std::remove("t_pspsnd.bin");
         std::remove("t_mod.bin");
@@ -149,13 +149,13 @@ int main(int argc, char** argv) {
     {
         auto img = make_fixture();
         write_file("t_r0.bin", img);
-        ipsnd::Pspsnd a;
+        ipsaudio::Pspsnd a;
         std::string err;
         check(a.load("t_r0.bin", &err), "rebuild: load fixture");
         std::vector<uint8_t> r1;
         check(a.rebuild(&r1, &err), "rebuild: first pass");
         write_file("t_r1.bin", r1);
-        ipsnd::Pspsnd b;
+        ipsaudio::Pspsnd b;
         check(b.load("t_r1.bin", &err), "rebuild: reload");
         check(b.check().ok(), "rebuild: check clean");
         std::vector<uint8_t> r2;
@@ -174,8 +174,8 @@ int main(int argc, char** argv) {
         check(cong, "rebuild: content_len % 64 == 0 and base % 16 == 0");
 
         // longer replacement: only the edited sample changes
-        const ipsnd::Sample* s0 = b.find(0, 0);
-        const ipsnd::Sample* s1 = b.find(1, 0);
+        const ipsaudio::Sample* s0 = b.find(0, 0);
+        const ipsaudio::Sample* s1 = b.find(1, 0);
         check(s0 && s1, "relayout: fixture samples present");
         if (!s0 || !s1) {
             std::remove("t_r0.bin");
@@ -183,10 +183,10 @@ int main(int argc, char** argv) {
             return g_fail ? 1 : 0;
         }
         auto fr0 = b.frames(*s0);
-        std::vector<int16_t> pcm0 = ipsnd::Pspsnd::decode(fr0.data(), fr0.size());
+        std::vector<int16_t> pcm0 = ipsaudio::Pspsnd::decode(fr0.data(), fr0.size());
         std::vector<int16_t> longPcm = pcm0;
         longPcm.insert(longPcm.end(), pcm0.begin(), pcm0.end());
-        auto wavLong = ipsnd::Pspsnd::wav_bytes(longPcm, s0->rate);
+        auto wavLong = ipsaudio::Pspsnd::wav_bytes(longPcm, s0->rate);
         write_file("t_long.wav", wavLong);
         auto keep1 = b.frames(*s1);
         size_t written = 0;
@@ -194,12 +194,12 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> r3;
         check(b.rebuild(&r3, &err), "relayout: rebuild");
         write_file("t_r3.bin", r3);
-        ipsnd::Pspsnd c;
+        ipsaudio::Pspsnd c;
         check(c.load("t_r3.bin", &err), "relayout: reload");
         check(c.check().ok(), "relayout: check clean");
-        const ipsnd::Sample* c1 = c.find(1, 0);
+        const ipsaudio::Sample* c1 = c.find(1, 0);
         check(c1 && c.frames(*c1) == keep1, "relayout: untouched sample bytes identical");
-        const ipsnd::Sample* c0 = c.find(0, 0);
+        const ipsaudio::Sample* c0 = c.find(0, 0);
         check(c0 && c0->size == s0->size * 2 + 16, "relayout: edited sample grew 2x");
 
         std::remove("t_r0.bin");
@@ -279,38 +279,38 @@ int main(int argc, char** argv) {
         std::vector<int16_t> pcm;
         uint32_t rate = 0;
         std::string err;
-        ipsnd::WavInfo wi;
-        check(ipsnd::Pspsnd::read_wav("t_w16.wav", &pcm, &rate, &err, &wi), "wav16 read");
+        ipsaudio::WavInfo wi;
+        check(ipsaudio::Pspsnd::read_wav("t_w16.wav", &pcm, &rate, &err, &wi), "wav16 read");
         check(rate == 32000 && wi.bits == 16 && wi.channels == 1, "wav16 info");
         check(pcm.size() == mono.size(), "wav16 frame count");
         std::remove("t_w16.wav");
 
         // 24-bit mono
         write_file("t_w24.wav", make_wav(22050, 1, 24, 1, mono));
-        check(ipsnd::Pspsnd::read_wav("t_w24.wav", &pcm, &rate, &err, &wi), "wav24 read");
+        check(ipsaudio::Pspsnd::read_wav("t_w24.wav", &pcm, &rate, &err, &wi), "wav24 read");
         check(wi.bits == 24 && pcm.size() == mono.size(), "wav24 info");
         std::remove("t_w24.wav");
 
         // 32-bit integer mono
         write_file("t_w32.wav", make_wav(22050, 1, 32, 1, mono));
-        check(ipsnd::Pspsnd::read_wav("t_w32.wav", &pcm, &rate, &err, &wi), "wav32 read");
+        check(ipsaudio::Pspsnd::read_wav("t_w32.wav", &pcm, &rate, &err, &wi), "wav32 read");
         check(wi.bits == 32 && pcm.size() == mono.size(), "wav32 info");
         std::remove("t_w32.wav");
 
         // 8-bit unsigned mono
         write_file("t_w8.wav", make_wav(22050, 1, 8, 1, mono));
-        check(ipsnd::Pspsnd::read_wav("t_w8.wav", &pcm, &rate, &err, &wi), "wav8 read");
+        check(ipsaudio::Pspsnd::read_wav("t_w8.wav", &pcm, &rate, &err, &wi), "wav8 read");
         check(wi.bits == 8 && pcm.size() == mono.size(), "wav8 info");
         std::remove("t_w8.wav");
 
         // 32-bit float mono and 64-bit float stereo
         write_file("t_wf32.wav", make_wav(48000, 1, 32, 3, mono));
-        check(ipsnd::Pspsnd::read_wav("t_wf32.wav", &pcm, &rate, &err, &wi), "wavf32 read");
+        check(ipsaudio::Pspsnd::read_wav("t_wf32.wav", &pcm, &rate, &err, &wi), "wavf32 read");
         check(wi.format == 3 && rate == 48000 && pcm.size() == mono.size(), "wavf32 info");
         std::remove("t_wf32.wav");
 
         write_file("t_wf64.wav", make_wav(48000, 1, 64, 3, mono));
-        check(ipsnd::Pspsnd::read_wav("t_wf64.wav", &pcm, &rate, &err, &wi), "wavf64 read");
+        check(ipsaudio::Pspsnd::read_wav("t_wf64.wav", &pcm, &rate, &err, &wi), "wavf64 read");
         check(wi.bits == 64 && pcm.size() == mono.size(), "wavf64 info");
         std::remove("t_wf64.wav");
 
@@ -321,7 +321,7 @@ int main(int argc, char** argv) {
             st.push_back(-0.5);
         }
         write_file("t_wst.wav", make_wav(44100, 2, 16, 1, st));
-        check(ipsnd::Pspsnd::read_wav("t_wst.wav", &pcm, &rate, &err, &wi), "wavstereo read");
+        check(ipsaudio::Pspsnd::read_wav("t_wst.wav", &pcm, &rate, &err, &wi), "wavstereo read");
         check(wi.channels == 2 && pcm.size() == 32, "wavstereo info");
         int maxabs = 0;
         for (int16_t v : pcm) maxabs = std::max(maxabs, std::abs((int)v));
@@ -340,11 +340,11 @@ int main(int argc, char** argv) {
         }
         write_file("t_wres.wav", make_wav(44100, 2, 16, 1, musicSt));
         write_file("t_fix2.bin", make_fixture());
-        ipsnd::Pspsnd ps;
+        ipsaudio::Pspsnd ps;
         check(ps.load("t_fix2.bin", &err), "stage: load fixture");
-        const ipsnd::Sample* s0 = ps.find(0, 0);
+        const ipsaudio::Sample* s0 = ps.find(0, 0);
         check(s0 && s0->rate == 22050, "stage: fixture rate");
-        ipsnd::StageInfo si;
+        ipsaudio::StageInfo si;
         size_t data_before = ps.data.size();
         auto data_copy = ps.data;
         check(ps.stage_wav(0, 0, "t_wres.wav", &si, &err), "stage: wav");
@@ -362,20 +362,20 @@ int main(int argc, char** argv) {
         std::vector<uint8_t> outb;
         check(ps.rebuild(&outb, &err), "stage: rebuild");
         write_file("t_stage.bin", outb);
-        ipsnd::Pspsnd rp;
+        ipsaudio::Pspsnd rp;
         check(rp.load("t_stage.bin", &err), "stage: reload");
-        const ipsnd::Sample* r0 = rp.find(0, 0);
+        const ipsaudio::Sample* r0 = rp.find(0, 0);
         check(r0 && r0->size == si.raw_bytes, "stage: encoded size written");
         check(rp.check().ok(), "stage: check clean");
 
         // --- deferred commit: two edits, one rebuild -------------------
-        ipsnd::Pspsnd dp;
+        ipsaudio::Pspsnd dp;
         check(dp.load("t_fix2.bin", &err), "defer: load");
         std::vector<int16_t> pa(600), pb(200);
         for (size_t i = 0; i < pa.size(); ++i) pa[i] = (int16_t)(std::sin((double)i * 0.07) * 7000.0);
         for (size_t i = 0; i < pb.size(); ++i) pb[i] = (int16_t)(std::sin((double)i * 0.11) * 3000.0);
-        write_file("t_d_a.wav", ipsnd::Pspsnd::wav_bytes(pa, 22050));
-        write_file("t_d_b.wav", ipsnd::Pspsnd::wav_bytes(pb, 22050));
+        write_file("t_d_a.wav", ipsaudio::Pspsnd::wav_bytes(pa, 22050));
+        write_file("t_d_b.wav", ipsaudio::Pspsnd::wav_bytes(pb, 22050));
         check(dp.stage_wav(0, 0, "t_d_a.wav", &si, &err), "defer: stage A");
         check(dp.stage_wav(1, 0, "t_d_b.wav", &si, &err), "defer: stage B");
         check(dp.pending() == 2, "defer: two pending");
@@ -387,7 +387,7 @@ int main(int argc, char** argv) {
         check(dp.check().ok(), "defer: committed file clean");
 
         // reverting a staged edit must leave the container untouched
-        ipsnd::Pspsnd vp;
+        ipsaudio::Pspsnd vp;
         check(vp.load("t_fix2.bin", &err), "revert: load");
         auto before = vp.data;
         check(vp.stage_wav(0, 0, "t_d_a.wav", &si, &err), "revert: stage");
@@ -408,11 +408,11 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < music.size(); ++i)
             music[i] = (int16_t)(5000.0 * std::sin((double)i * 0.02) +
                                  2500.0 * std::sin((double)i * 0.31));
-        auto fixed = ipsnd::Pspsnd::encode(music);
-        auto best = ipsnd::Pspsnd::encode_best(music);
+        auto fixed = ipsaudio::Pspsnd::encode(music);
+        auto best = ipsaudio::Pspsnd::encode_best(music);
         check(fixed.size() == best.size(), "encode_best: same frame count");
-        auto pf = ipsnd::Pspsnd::decode(fixed.data(), fixed.size());
-        auto pb2 = ipsnd::Pspsnd::decode(best.data(), best.size());
+        auto pf = ipsaudio::Pspsnd::decode(fixed.data(), fixed.size());
+        auto pb2 = ipsaudio::Pspsnd::decode(best.data(), best.size());
         double ef = 0.0, eb = 0.0, sig = 0.0;
         for (size_t i = 0; i < music.size() && i < pf.size() && i < pb2.size(); ++i) {
             ef += (double)(music[i] - pf[i]) * (music[i] - pf[i]);
@@ -431,10 +431,10 @@ int main(int argc, char** argv) {
         std::vector<int16_t> in(4410);
         for (size_t i = 0; i < in.size(); ++i)
             in[i] = (int16_t)(8000.0 * std::sin((double)i * 0.05));
-        auto down = ipsnd::Pspsnd::resample(in, 44100, 22050);
+        auto down = ipsaudio::Pspsnd::resample(in, 44100, 22050);
         check(down.size() == in.size() / 2 || down.size() == in.size() / 2 + 1,
               "resample: half the frames");
-        auto same = ipsnd::Pspsnd::resample(in, 22050, 22050);
+        auto same = ipsaudio::Pspsnd::resample(in, 22050, 22050);
         check(same == in, "resample: identity when rates match");
         // A 1 kHz tone must survive decimation (no aliasing blow-up) with sane amplitude.
         int peak = 0;
@@ -449,12 +449,12 @@ int main(int argc, char** argv) {
         std::vector<int16_t> pa(600), pb(200);
         for (size_t i = 0; i < pa.size(); ++i) pa[i] = (int16_t)(std::sin((double)i * 0.07) * 7000.0);
         for (size_t i = 0; i < pb.size(); ++i) pb[i] = (int16_t)(std::sin((double)i * 0.11) * 3000.0);
-        write_file("t_ord_a.wav", ipsnd::Pspsnd::wav_bytes(pa, 22050));
-        write_file("t_ord_b.wav", ipsnd::Pspsnd::wav_bytes(pb, 22050));
+        write_file("t_ord_a.wav", ipsaudio::Pspsnd::wav_bytes(pa, 22050));
+        write_file("t_ord_b.wav", ipsaudio::Pspsnd::wav_bytes(pb, 22050));
 
         std::vector<uint8_t> va, vb;
         for (int pass = 0; pass < 2; ++pass) {
-            ipsnd::Pspsnd p;
+            ipsaudio::Pspsnd p;
             check(p.load("t_fix.bin", &err), "order: load fixture");
             std::string e2;
             size_t w = 0;
@@ -495,19 +495,19 @@ int main(int argc, char** argv) {
     {
         std::vector<uint8_t> frames(64, 0);
         for (int i = 0; i < 4; ++i) frames[(size_t)i * 16 + 1] = 7;
-        auto blob = ipsnd::Pspsnd::wrap_vagp(frames.data(), frames.size(), 22050, "x", true);
+        auto blob = ipsaudio::Pspsnd::wrap_vagp(frames.data(), frames.size(), 22050, "x", true);
         check(blob.size() == 0x30 + frames.size(), "vagp size");
         check(!std::memcmp(blob.data(), "VAGp", 4), "vagp magic");
         std::vector<uint8_t> out;
         uint32_t rate = 0;
-        check(ipsnd::Pspsnd::unwrap_vag(blob, &out, &rate), "vagp unwrap");
+        check(ipsaudio::Pspsnd::unwrap_vag(blob, &out, &rate), "vagp unwrap");
         check(rate == 22050 && out.size() == frames.size(), "vagp payload");
         check(out[1] == 0, "vagp normalised flags");
     }
 
     // --- optional real file ---------------------------------------
     if (argc > 1) {
-        ipsnd::Pspsnd ps;
+        ipsaudio::Pspsnd ps;
         std::string err;
         if (!ps.load(argv[1], &err)) {
             std::printf("  FAIL real file: %s\n", err.c_str());
@@ -518,11 +518,11 @@ int main(int argc, char** argv) {
                         r.problems.size());
             check(r.ok(), "real file check clean");
             check(r.sections == 2124 && r.samples == 2923, "real file counts 2124/2923");
-            const ipsnd::Sample* s = ps.find(5, 1);
+            const ipsaudio::Sample* s = ps.find(5, 1);
             check(s && s->rate == 22045 && s->size == 38064, "real sample 5/1 layout");
             if (s) {
                 auto raw = ps.frames(*s);
-                auto pcm = ipsnd::Pspsnd::decode(raw.data(), raw.size());
+                auto pcm = ipsaudio::Pspsnd::decode(raw.data(), raw.size());
                 check(pcm.size() == 66612, "real sample 5/1 decodes 66612 samples");
                 size_t n = 0;
                 if (ps.extract_wav(5, 1, "t_real.wav", &n, &err)) {
@@ -539,7 +539,7 @@ int main(int argc, char** argv) {
                 check(false, "real rebuild");
             } else {
                 write_file("t_real_r.bin", r1);
-                ipsnd::Pspsnd rb;
+                ipsaudio::Pspsnd rb;
                 if (!rb.load("t_real_r.bin", &err)) {
                     check(false, "real rebuild reload");
                 } else {
@@ -549,7 +549,7 @@ int main(int argc, char** argv) {
                     size_t diff = 0, cmp = 0;
                     for (const auto& sec : ps.sections)
                         for (const auto& smp : sec.samples) {
-                            const ipsnd::Sample* o = rb.find(smp.seg, smp.index);
+                            const ipsaudio::Sample* o = rb.find(smp.seg, smp.index);
                             if (!o) {
                                 ++diff;
                                 continue;
@@ -561,13 +561,13 @@ int main(int argc, char** argv) {
                     check(diff == 0, "real rebuild keeps all samples byte-identical");
 
                     // 2x length replacement on 5/1 -> only that sample changes
-                    const ipsnd::Sample* t = rb.find(5, 1);
+                    const ipsaudio::Sample* t = rb.find(5, 1);
                     if (t) {
                         auto raw = rb.frames(*t);
-                        auto pcm = ipsnd::Pspsnd::decode(raw.data(), raw.size());
+                        auto pcm = ipsaudio::Pspsnd::decode(raw.data(), raw.size());
                         auto twice = pcm;
                         twice.insert(twice.end(), pcm.begin(), pcm.end());
-                        write_file("t_real_long.wav", ipsnd::Pspsnd::wav_bytes(twice, t->rate));
+                        write_file("t_real_long.wav", ipsaudio::Pspsnd::wav_bytes(twice, t->rate));
                         size_t w = 0;
                         if (!rb.replace_wav_relayout(5, 1, "t_real_long.wav", &w, &err)) {
                             check(false, "real relayout replace");
@@ -577,7 +577,7 @@ int main(int argc, char** argv) {
                                 check(false, "real relayout rebuild");
                             } else {
                                 write_file("t_real_mod.bin", r2);
-                                ipsnd::Pspsnd md;
+                                ipsaudio::Pspsnd md;
                                 if (!md.load("t_real_mod.bin", &err)) {
                                     check(false, "real relayout reload");
                                 } else {
@@ -585,7 +585,7 @@ int main(int argc, char** argv) {
                                     for (const auto& sec : ps.sections)
                                         for (const auto& smp : sec.samples) {
                                             if (smp.seg == 5 && smp.index == 1) continue;
-                                            const ipsnd::Sample* o = md.find(smp.seg, smp.index);
+                                            const ipsaudio::Sample* o = md.find(smp.seg, smp.index);
                                             if (!o || md.frames(*o) != ps.frames(smp)) ++bad;
                                             ++seen;
                                         }
@@ -593,7 +593,7 @@ int main(int argc, char** argv) {
                                         "  relayout: %zu other samples, %zu changed, new size %zu\n",
                                         seen, bad, r2.size());
                                     check(bad == 0, "real relayout only touches the edited sample");
-                                    const ipsnd::Sample* e = md.find(5, 1);
+                                    const ipsaudio::Sample* e = md.find(5, 1);
                                     check(e && e->size == t->size * 2 + 16, "real relayout sample grew 2x");
                                     check(md.check().ok(), "real relayout check clean");
                                 }
@@ -608,8 +608,8 @@ int main(int argc, char** argv) {
 
             // --- stage several WAVs, commit once (delayed index rebuild) ------
             {
-                const ipsnd::Sample* s51 = ps.find(5, 1);
-                const ipsnd::Sample* s470 = ps.find(47, 0);
+                const ipsaudio::Sample* s51 = ps.find(5, 1);
+                const ipsaudio::Sample* s470 = ps.find(47, 0);
                 check(s51 && s470, "stage: locate 5/1 and 47/0");
                 if (s51 && s470) {
                     auto before51 = ps.frames(*s51);
@@ -618,15 +618,15 @@ int main(int argc, char** argv) {
                     // afterwards; remember what has to survive the round-trip.
                     const uint32_t orig_rate = s51->rate;
                     const uint32_t orig_size = s51->size;
-                    const ipsnd::Sample* s00 = ps.find(0, 0);
+                    const ipsaudio::Sample* s00 = ps.find(0, 0);
                     std::vector<uint8_t> before00 = s00 ? ps.frames(*s00) : std::vector<uint8_t>();
-                    auto pcm51 = ipsnd::Pspsnd::decode(before51.data(), before51.size());
+                    auto pcm51 = ipsaudio::Pspsnd::decode(before51.data(), before51.size());
 
                     // 44.1 kHz stereo 16-bit source: exercises resample and downmix. Both
                     // channels carry the same signal so the 16-bit mono downmix stays
                     // bit-equivalent to the source and the SNR below measures the codec only
                     // (the averaging itself is covered by the synthetic down-mix test above).
-                    auto up = ipsnd::Pspsnd::resample(pcm51, s51->rate, 44100);
+                    auto up = ipsaudio::Pspsnd::resample(pcm51, s51->rate, 44100);
                     std::vector<int16_t> st(up.size() * 2);
                     for (size_t i = 0; i < up.size(); ++i) {
                         st[i * 2] = up[i];
@@ -654,10 +654,10 @@ int main(int argc, char** argv) {
                     for (size_t i = 0; i < st.size(); ++i) p16(44 + i * 2, (uint16_t)st[i]);
                     write_file("t_st51.wav", w);
 
-                    auto pcm470 = ipsnd::Pspsnd::decode(before470.data(), before470.size());
-                    write_file("t_st47.wav", ipsnd::Pspsnd::wav_bytes(pcm470, s470->rate));
+                    auto pcm470 = ipsaudio::Pspsnd::decode(before470.data(), before470.size());
+                    write_file("t_st47.wav", ipsaudio::Pspsnd::wav_bytes(pcm470, s470->rate));
 
-                    ipsnd::StageInfo si{};
+                    ipsaudio::StageInfo si{};
                     std::string e2;
                     check(ps.stage_wav(5, 1, "t_st51.wav", &si, &e2), "stage: 44.1k stereo -> 5/1");
                     check(si.src_rate == 44100 && si.src_channels == 2 && si.src_bits == 16 &&
@@ -674,7 +674,7 @@ int main(int argc, char** argv) {
                         // -> downmix -> 22.045 kHz -> PS-ADPCM -> decode.
                         auto it = ps.over.find({5, 1});
                         if (it != ps.over.end()) {
-                            auto back = ipsnd::Pspsnd::decode(it->second.data(), it->second.size());
+                            auto back = ipsaudio::Pspsnd::decode(it->second.data(), it->second.size());
                             size_t n = std::min(back.size(), pcm51.size());
                             double sig = 0.0, err = 0.0;
                             for (size_t i = 0; i < n; ++i) {
@@ -703,19 +703,19 @@ int main(int argc, char** argv) {
                     check(ps.commit("t_stage.bin", &bytes, &e2), "commit: write rebuilt file");
                     check(ps.pending() == 0 && !ps.staged(5, 1), "commit: pending cleared");
                     check(ps.sections.size() == 2124, "commit: reloaded container");
-                    const ipsnd::Sample* n51 = ps.find(5, 1);
+                    const ipsaudio::Sample* n51 = ps.find(5, 1);
                     check(n51 && n51->rate == orig_rate, "commit: sample keeps original rate");
                     (void)orig_size;
                     if (n51) {
                         auto raw = ps.frames(*n51);
-                        auto pcm = ipsnd::Pspsnd::decode(raw.data(), raw.size());
+                        auto pcm = ipsaudio::Pspsnd::decode(raw.data(), raw.size());
                         double want = (double)pcm51.size();
                         check(pcm.size() > want * 0.98 && pcm.size() < want * 1.02,
                               "commit: edited sample has original duration");
                     }
-                    const ipsnd::Sample* n470 = ps.find(47, 0);
+                    const ipsaudio::Sample* n470 = ps.find(47, 0);
                     check(n470 && ps.frames(*n470) != before470, "commit: staged 47/0 was rewritten");
-                    const ipsnd::Sample* n00 = ps.find(0, 0);
+                    const ipsaudio::Sample* n00 = ps.find(0, 0);
                     check(n00 && !before00.empty() && ps.frames(*n00) == before00,
                           "commit: untouched samples stay byte-identical");
                     check(ps.check().ok(), "commit: rebuilt container is clean");

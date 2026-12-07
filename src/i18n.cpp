@@ -6,12 +6,12 @@
 #include <cstring>
 #include <string>
 
-namespace ipsnd {
+namespace ipsaudio {
 namespace {
 
 // Column order: zh-Hans, en, ja.
 const wchar_t* kZh[] = {
-    L"打开 PSPSND…",
+    L"打开…",
     L"试听",
     L"停止",
     L"导出 WAV…",
@@ -61,6 +61,36 @@ const wchar_t* kZh[] = {
     L"确定放弃这 %d 处修改？",
     L"已放弃 %d 处修改",
     L"已载入 %zu 字节，可开始替换。",
+    L"备注",
+    L"保存备注",
+    L"选中一行后可在下方编辑备注（写在同名 .notes.txt 里，随文件一起带走）",
+    L"备注",
+    L"轨",
+    L"采样数",
+    L"循环起点",
+    L"循环体",
+    L"循环起点：",
+    L"循环终点：",
+    L"保存循环",
+    L"导出 AT3…",
+    L"导出 WAV…",
+    L"音效 (PSPSND)",
+    L"音乐 (PSPBGM)",
+    L"PSPSND 音效容器",
+    L"PSPBGM 音乐容器",
+    L"共 %d 轨",
+    L"循环点已保存：%d .. %d",
+    L"循环点无效：起点不得大于终点，且终点必须小于总采样数 %d",
+    L"备注已保存：%s",
+    L"已暂存：轨 %d  %zu → %zu 字节（原 %u）",
+    L"循环点设置失败",
+    L"音乐操作失败",
+    L"找不到 ffmpeg.exe（试听／导出 WAV 需要）：放到程序目录，或用 --ffmpeg 指定",
+    L"正在播放：轨 %d  %u Hz  %.2f 秒",
+    L"请先打开一个 PSPBGM.BIN",
+    L"AT3 / AT9",
+    L"共 %d 轨；选中一行后可编辑备注与循环点（循环点用音乐坐标，与 at3tool -loop 相同）",
+    L"替换 AT3…",
 };
 
 const wchar_t* kEn[] = {
@@ -114,10 +144,40 @@ const wchar_t* kEn[] = {
     L"Discard all %d staged edit(s)?",
     L"Discarded %d edit(s)",
     L"Loaded %zu bytes, ready to replace.",
+    L"Note",
+    L"Save note",
+    L"Select a row, then edit its note below (kept in a matching .notes.txt file)",
+    L"Note",
+    L"Track",
+    L"Samples",
+    L"Loop start",
+    L"Loop body",
+    L"Loop start:",
+    L"Loop end:",
+    L"Save loop",
+    L"Export AT3...",
+    L"Export WAV...",
+    L"Sound (PSPSND)",
+    L"Music (PSPBGM)",
+    L"PSPSND sound container",
+    L"PSPBGM music container",
+    L"%d tracks",
+    L"Loop point saved: %d .. %d",
+    L"Invalid loop: start must not exceed end, and end must stay below %d samples",
+    L"Note saved: %s",
+    L"Staged: track %d  %zu -> %zu bytes (was %u)",
+    L"Could not set the loop point",
+    L"Music operation failed",
+    L"ffmpeg.exe not found (needed for preview / WAV export): put it next to the exe or pass --ffmpeg",
+    L"Playing: track %d  %u Hz  %.2f s",
+    L"Open a PSPBGM.BIN first",
+    L"AT3 / AT9",
+    L"%d tracks; select one to edit its note and loop points (music coordinates, same as at3tool -loop)",
+    L"Replace AT3...",
 };
 
 const wchar_t* kJa[] = {
-    L"PSPSND を開く…",
+    L"開く…",
     L"試聴",
     L"停止",
     L"WAV 書出…",
@@ -167,6 +227,36 @@ const wchar_t* kJa[] = {
     L"保留中の %d 件の編集を破棄しますか？",
     L"%d 件の編集を破棄しました",
     L"%zu バイトを読み込みました。置換を開始できます。",
+    L"メモ",
+    L"メモを保存",
+    L"行を選んでから下の欄でメモを編集できます（同名の .notes.txt に保存されます）",
+    L"メモ",
+    L"トラック",
+    L"サンプル数",
+    L"ループ開始",
+    L"ループ本体",
+    L"ループ開始：",
+    L"ループ終了：",
+    L"ループを保存",
+    L"AT3 書出…",
+    L"WAV 書出…",
+    L"効果音 (PSPSND)",
+    L"音楽 (PSPBGM)",
+    L"PSPSND 効果音コンテナ",
+    L"PSPBGM 音楽コンテナ",
+    L"全 %d トラック",
+    L"ループ位置を保存しました：%d .. %d",
+    L"ループ位置が不正です：開始は終了以下、終了は全サンプル数 %d 未満である必要があります",
+    L"メモを保存しました：%s",
+    L"ステージ済み：トラック %d  %zu → %zu バイト（元 %u）",
+    L"ループ位置を設定できません",
+    L"音楽の操作に失敗しました",
+    L"ffmpeg.exe が見つかりません（試聴／WAV 書出に必要）：exe と同じ場所に置くか --ffmpeg で指定してください",
+    L"再生中：トラック %d  %u Hz  %.2f 秒",
+    L"先に PSPBGM.BIN を開いてください",
+    L"AT3 / AT9",
+    L"全 %d トラック。行を選ぶとメモとループ位置を編集できます（ループは at3tool -loop と同じ音楽座標）",
+    L"AT3 差し替え…",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");
@@ -179,7 +269,7 @@ std::string ini_path(const char* exePath) {
     std::string p = exePath ? exePath : "";
     size_t slash = p.find_last_of("\\/");
     if (slash != std::string::npos) p.erase(slash + 1);
-    p += "IndexPSPSNDEditor.ini";
+    p += "IndexPSPAudioEditor.ini";
     return p;
 }
 
@@ -259,4 +349,4 @@ void save_pref(const char* exePath) {
     fclose(f);
 }
 
-}  // namespace ipsnd
+}  // namespace ipsaudio

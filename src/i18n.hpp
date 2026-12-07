@@ -1,7 +1,7 @@
 // Minimal runtime localisation table (zh-Hans / en / ja) with English fallback.
 #pragma once
 
-namespace ipsnd {
+namespace ipsaudio {
 
 enum Lang { LANG_ZH = 0, LANG_EN = 1, LANG_JA = 2 };
 
@@ -57,6 +57,37 @@ enum StrId {
     S_CONFIRM_DISCARD,
     S_ST_DISCARDED,
     S_ST_READY,
+    // v0.6.0: notes, PSPBGM tracks, loop editing
+    S_NOTE,
+    S_NOTE_SAVE,
+    S_NOTE_HINT,
+    S_COL_NOTE,
+    S_COL_TRACK,
+    S_COL_SAMPLES,
+    S_COL_LOOP_START,
+    S_COL_LOOP_BODY,
+    S_LOOP_START,
+    S_LOOP_END,
+    S_LOOP_SAVE,
+    S_EXPORT_AT3,
+    S_EXPORT_WAV,
+    S_PAGE_SND,
+    S_PAGE_BGM,
+    S_KIND_PSPSND,
+    S_KIND_PSPBGM,
+    S_ST_TRACKS,
+    S_ST_LOOP_SAVED,
+    S_ST_LOOP_BAD,
+    S_ST_NOTE_SAVED,
+    S_ST_BGM_STAGED,
+    S_TITLE_LOOPFAIL,
+    S_TITLE_BGMFAIL,
+    S_ERR_NOFFMPEG,
+    S_ST_BGM_PLAYING,
+    S_ERR_PICK_BGM,
+    S_FILTER_AT3,
+    S_NOTE_HINT_BGM,
+    S_REPLACE_AT3,
     S_COUNT
 };
 
@@ -65,7 +96,7 @@ const wchar_t* T(StrId id);
 Lang get_lang();
 void set_lang(Lang lang);
 Lang detect_lang();                       // from the Windows UI language
-void load_pref(const char* exePath);      // IndexPSPSNDEditor.ini next to the exe
+void load_pref(const char* exePath);      // IndexPSPAudioEditor.ini next to the exe
 void save_pref(const char* exePath);
 
-}  // namespace ipsnd
+}  // namespace ipsaudio

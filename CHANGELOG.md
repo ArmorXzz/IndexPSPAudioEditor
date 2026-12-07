@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.6.0
+- Renamed to **IndexPSPAudioEditor** (was IndexPSPSNDEditor): the editor now handles two container
+  formats, so the name no longer says "PSPSND" only.
+- **PSPBGM support** (`src/bgm.{hpp,cpp}`): parse the 40-member table, list per-track sample rate,
+  duration, sample count and loop points; `bgmcheck`, `bgmlist`, `bgmextract`, `bgmwav`, `bgmloop`,
+  `bgmreplace`, `bgmrebuild` in the CLI.
+- **Loop-point editing**: the GUI edits loop start/end in *music* coordinates and writes them into
+  the RIFF `smpl` chunk with `smpl = music + fact[1]`, so the game's infinite
+  `sceAtracSetLoopNum(-1)` loops the new region without touching the EBOOT.
+- **AT3 replacement**: staged like PSPSND edits (validated RIFF/WAVE + ATRAC3plus GUID + `fact`),
+  written with one container rebuild. Unedited rebuilds are byte-identical to the original.
+- **Notes (备注)**: every PSPSND sample and every PSPBGM track can have a custom name, stored in a
+  UTF-8 sidecar (`<file>.notes.txt`) next to the data file. CLI `notes`, `note-set`, `note-get`;
+  GUI note box with save-on-row-change.
+- GUI: the window now opens either container by content and switches its columns, buttons and
+  editors (8 columns for PSPSND, 9 for PSPBGM), plus an "Export WAV" button and loop editors for
+  music, and `--uiprobe` for headless UI verification.
+- PSPBGM preview / WAV export decode ATRAC3plus through `ffmpeg.exe` (next to the exe or `--ffmpeg`).
+- Tests: `tests/bgm_test.cpp` — 55 checks including byte-identical repack, loop-edit diff, AT3
+  replacement and notes round-trip.
+- Docs: README sections for PSPBGM, notes and the ffmpeg requirement; `docs/img/gui_{snd,bgm}_*.png`.
+
 ## v0.5.0
 - GUI fonts: OPPO Sans 4.0 for Simplified Chinese and English (bundled unmodified in `fonts/`,
   loaded privately at runtime), Japanese system font (Yu Gothic UI / Meiryo UI / MS Gothic) for
@@ -22,7 +44,7 @@
 ## v0.4.0
 - GUI: runtime localisation (zh-Hans / en / ja). Language is detected from the Windows UI
   language on first run (unknown languages fall back to English), switchable from the toolbar,
-  persisted in IndexPSPSNDEditor.ini next to the executable.
+  persisted in IndexPSPAudioEditor.ini next to the executable.
 - All user-visible strings (buttons, columns, filters, dialogs, status lines) come from
   src/i18n.cpp; adding a language is one more table.
 - Screenshots for the three languages in docs/img/gui_{zh,en,ja}.png.
@@ -56,12 +78,12 @@
   fixes exporting/replacing into a non-ASCII directory.
 
 ## v0.3.2
-- **Run log**: every session appends to `IndexPSPSNDEditor.log` next to the exe (falls back to
+- **Run log**: every session appends to `IndexPSPAudioEditor.log` next to the exe (falls back to
   `%TEMP%`). The loader records file size, the first 32 bytes, the container header, and for each
   section `start/end/pphd/pptn/ppva/clen/last/audio_base/samples`, plus every rejection reason and
   the `PPHD`/`PPVA` sniff offsets. GUI failure dialogs now show the log path, and a new **日志**
   button opens it.
-- **`diag` command** (CLI): `indexpspsnd <file> diag` prints the same report to stdout, so it can be
+- **`diag` command** (CLI): `indexpspaudio <file> diag` prints the same report to stdout, so it can be
   pasted into an issue without opening the GUI.
 
 ## v0.3.1

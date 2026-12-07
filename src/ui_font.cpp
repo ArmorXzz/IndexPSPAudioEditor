@@ -5,7 +5,7 @@
 #include "i18n.hpp"
 #include "log.hpp"
 
-namespace ipsnd {
+namespace ipsaudio {
 namespace {
 
 HFONT g_font = nullptr;
@@ -146,4 +146,4 @@ int ui_font_height() { return g_height > 0 ? g_height : 16; }
 bool ui_font_oppo_loaded() { return g_oppo; }
 const wchar_t* ui_font_face_name() { return g_face; }
 
-}  // namespace ipsnd
+}  // namespace ipsaudio

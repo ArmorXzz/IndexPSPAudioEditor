@@ -9,7 +9,7 @@
 #include <windows.h>
 #endif
 
-namespace ipsnd {
+namespace ipsaudio {
 namespace {
 std::string g_path;
 std::FILE* g_fp = nullptr;
@@ -36,8 +36,8 @@ const std::string& log_path() { return g_path; }
 void log_init(const char* argv0) {
     if (g_fp) return;
     std::string dir = argv0 ? dir_of(argv0) : std::string();
-    std::string cand = dir.empty() ? std::string("IndexPSPSNDEditor.log")
-                                   : dir + "\\IndexPSPSNDEditor.log";
+    std::string cand = dir.empty() ? std::string("IndexPSPAudioEditor.log")
+                                   : dir + "\\IndexPSPAudioEditor.log";
     std::FILE* f = std::fopen(cand.c_str(), "ab");
 #if defined(_WIN32)
     if (!f) {
@@ -46,7 +46,7 @@ void log_init(const char* argv0) {
         if (n > 0 && n < MAX_PATH) {
             cand.assign(tmp, tmp + n);
             if (!cand.empty() && cand.back() != '\\') cand.push_back('\\');
-            cand += "IndexPSPSNDEditor.log";
+            cand += "IndexPSPAudioEditor.log";
             f = std::fopen(cand.c_str(), "ab");
         }
     }
@@ -86,4 +86,4 @@ std::string hex_dump(const void* data, size_t n, size_t max) {
     return s;
 }
 
-}  // namespace ipsnd
+}  // namespace ipsaudio

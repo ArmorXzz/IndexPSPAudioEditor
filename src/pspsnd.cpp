@@ -1,4 +1,4 @@
-// IndexPSPSNDEditor - core implementation (pure C++17).
+// IndexPSPAudioEditor - core implementation (pure C++17).
 #include "pspsnd.hpp"
 
 #include "log.hpp"
@@ -15,7 +15,7 @@
 #include <windows.h>
 #endif
 
-namespace ipsnd {
+namespace ipsaudio {
 namespace {
 
 const int16_t kCoef[5][2] = {{0, 0}, {60, 0}, {115, -52}, {98, -55}, {122, -60}};
@@ -866,7 +866,7 @@ std::vector<std::pair<uint32_t, size_t>> Pspsnd::rate_stats() const {
     return std::vector<std::pair<uint32_t, size_t>>(m.begin(), m.end());
 }
 
-}  // namespace ipsnd
+}  // namespace ipsaudio
 
 // ---------------------------------------------------------------------------
 static inline void put32(std::vector<uint8_t>& v, size_t off, uint32_t x) {
@@ -877,7 +877,7 @@ static inline void put32(std::vector<uint8_t>& v, size_t off, uint32_t x) {
     v[off + 3] = (uint8_t)((x >> 24) & 0xFF);
 }
 
-namespace ipsnd {
+namespace ipsaudio {
 static inline void put32(std::vector<uint8_t>& v, size_t off, uint32_t x) {
     if (v.size() < off + 4) v.resize(off + 4, 0);
     v[off] = (uint8_t)(x & 0xFF);
@@ -1169,4 +1169,4 @@ std::string diag_report(const std::string& path) {
     return o.str();
 }
 
-}  // namespace ipsnd
+}  // namespace ipsaudio

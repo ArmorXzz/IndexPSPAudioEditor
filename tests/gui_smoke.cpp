@@ -1,5 +1,5 @@
-// IndexPSPSNDEditor - GUI smoke harness: open a file headlessly, screenshot the window, quit.
-// Build: g++ -std=c++17 -O2 -municode -DIPSND_GUI -DIPSND_SMOKE -o build\gui_smoke.exe ^
+// IndexPSPAudioEditor - GUI smoke harness: open a file headlessly, screenshot the window, quit.
+// Build: g++ -std=c++17 -O2 -municode -DIPSAUDIO_GUI -DIPSND_SMOKE -o build\gui_smoke.exe ^
 //            src/gui_win32.cpp src/pspsnd.cpp -lcomctl32 -lole32 -lcomdlg32 -lgdi32
 #ifdef _WIN32
 #ifndef UNICODE
@@ -24,7 +24,7 @@ namespace {
 
 HWND g_list = nullptr;
 HWND g_status = nullptr;
-ipsnd::Pspsnd g_ps;
+ipsaudio::Pspsnd g_ps;
 std::vector<std::pair<int, int>> g_rows;
 
 void set_status(const std::wstring& t) { SetWindowTextW(g_status, t.c_str()); }
@@ -139,9 +139,9 @@ int wmain(int argc, wchar_t** argv) {
     wc.hInstance = GetModuleHandleW(nullptr);
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-    wc.lpszClassName = L"IndexPSPSNDEditorSmoke";
+    wc.lpszClassName = L"IndexPSPAudioEditorSmoke";
     RegisterClassExW(&wc);
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"IndexPSPSNDEditor — PSPSND", WS_OVERLAPPEDWINDOW, 60,
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"IndexPSPAudioEditor — PSPSND", WS_OVERLAPPEDWINDOW, 60,
                                 40, 900, 600, nullptr, nullptr, wc.hInstance, nullptr);
     ShowWindow(hwnd, SW_SHOW);
     UpdateWindow(hwnd);
@@ -157,7 +157,7 @@ int wmain(int argc, wchar_t** argv) {
             return 1;
         }
         rebuild_list();
-        ipsnd::Report r = g_ps.check();
+        ipsaudio::Report r = g_ps.check();
         wchar_t b[256];
         std::swprintf(b, 256, L"PSPSND.BIN   段 %zu  样本 %zu  问题 %zu", r.sections, r.samples,
                       r.problems.size());

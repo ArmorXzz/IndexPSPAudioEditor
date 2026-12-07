@@ -4,29 +4,29 @@ rem Build the Windows release archive (binaries + required fonts + docs).
 rem Run build_mingw.bat first, then this script.
 cd /d "%~dp0"
 
-if not exist build\indexpspsnd.exe (
-  echo [error] build\indexpspsnd.exe not found. Run build_mingw.bat first.
+if not exist build\indexpspaudio.exe (
+  echo [error] build\indexpspaudio.exe not found. Run build_mingw.bat first.
   exit /b 1
 )
-if not exist build\indexpspsnd-gui.exe (
-  echo [error] build\indexpspsnd-gui.exe not found. Run build_mingw.bat first.
+if not exist build\indexpspaudio-gui.exe (
+  echo [error] build\indexpspaudio-gui.exe not found. Run build_mingw.bat first.
   exit /b 1
 )
 if not exist "build\fonts\OPPO Sans 4.0.ttf" (
   echo [warn] build\fonts\OPPO Sans 4.0.ttf missing - the archive will fall back to system fonts.
 )
 
-set "REL=v0.5.0"
-set "NAME=IndexPSPSNDEditor_%REL%_win64"
+set "REL=v0.6.0"
+set "NAME=IndexPSPAudioEditor_%REL%_win64"
 if exist "dist\%NAME%" rd /s /q "dist\%NAME%"
 mkdir "dist\%NAME%"
 mkdir "dist\%NAME%\fonts"
 
-copy /y build\indexpspsnd.exe      "dist\%NAME%\" >nul
-copy /y build\indexpspsnd-gui.exe  "dist\%NAME%\" >nul
-copy /y README.md                  "dist\%NAME%\" >nul
-copy /y CHANGELOG.md               "dist\%NAME%\" >nul
-copy /y LICENSE                    "dist\%NAME%\" >nul
+copy /y build\indexpspaudio.exe      "dist\%NAME%\" >nul
+copy /y build\indexpspaudio-gui.exe  "dist\%NAME%\" >nul
+copy /y README.md                    "dist\%NAME%\" >nul
+copy /y CHANGELOG.md                 "dist\%NAME%\" >nul
+copy /y LICENSE                      "dist\%NAME%\" >nul
 if exist "build\fonts\OPPO Sans 4.0.ttf" copy /y "build\fonts\OPPO Sans 4.0.ttf" "dist\%NAME%\fonts\" >nul
 copy /y "fonts\OPPO Sans 4.0 License Notice.txt" "dist\%NAME%\fonts\" >nul
 copy /y "fonts\README.md"                        "dist\%NAME%\fonts\" >nul

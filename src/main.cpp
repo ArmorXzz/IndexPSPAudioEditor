@@ -1,19 +1,29 @@
-// IndexPSPSNDEditor - command line front end (pure C++17).
+// IndexPSPAudioEditor - command line front end (pure C++17).
 #include <cstdio>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
 
-#include "pspsnd.hpp"
+#include "bgm.hpp"
 #include "log.hpp"
+#include "notes.hpp"
+#include "pspsnd.hpp"
+
+#ifdef _WIN32
+#ifndef WIN32_LEAN_AND_MEAN
+#define WIN32_LEAN_AND_MEAN
+#endif
+#include <windows.h>
+#endif
 
 namespace {
 
 void usage(const char* prog) {
     std::printf(
-        "IndexPSPSNDEditor (C++ build)\n"
+        "IndexPSPAudioEditor (C++ build)\n"
         "usage: %s <file> <command> [options]\n\n"
-        "commands:\n"
+        "PSPSND commands:\n"
         "  check                            structural report (JSON)\n"
         "  list [--seg N]                   list sections / samples\n"
         "  dump --seg N --idx N -o OUT.wav  export sample as WAV\n"
@@ -21,10 +31,26 @@ void usage(const char* prog) {
         "                                   replace sample; rebuilds the index when the\n"
         "                                   new data differs in length (--same = in place,\n"
         "                                   --relayout = always rebuild)\n"
-        "  rebuild -o OUT.BIN                canonical relayout of the whole file\n"
+        "  rebuild -o OUT.BIN               canonical relayout of the whole file\n"
         "  vag  --seg N --idx N -o OUT.vag  wrap sample as VAGp\n"
         "  unwrap IN.vag -o OUT.raw         strip VAGp header\n"
         "  diag                             print what the loader saw (also appended to the log)\n"
+        "\nPSPBGM commands:\n"
+        "  bgmcheck                         structural report of all tracks\n"
+        "  bgmlist [--json]                 track table (rate, length, loop points)\n"
+        "  bgmextract --idx N -o OUT.at3    export the track's RIFF/WAVE image\n"
+        "  bgmwav --idx N -o OUT.wav [--ffmpeg PATH]\n"
+        "                                   decode a track to WAV via ffmpeg\n"
+        "  bgmloop --idx N --start S --end E -o OUT.BIN\n"
+        "                                   set loop points (music samples, 0 based)\n"
+        "  bgmreplace --idx N --at3 IN.at3 -o OUT.BIN\n"
+        "                                   replace a track with an at3tool output\n"
+        "  bgmrebuild -o OUT.BIN            rewrite the container unchanged\n"
+        "\nShared:\n"
+        "  info                             show what the file was detected as\n"
+        "  notes                            list stored labels\n"
+        "  note-set <pspsnd A [B] | bgm A> <text>\n"
+        "  note-get <pspsnd A [B] | bgm A>\n"
         "  gui                              open the Win32 GUI (if built)\n",
         prog);
 }
@@ -56,41 +82,294 @@ int fail(const std::string& msg) {
     return 1;
 }
 
-}  // namespace
+bool write_all(const std::string& path, const std::vector<std::uint8_t>& data) {
+#ifdef _WIN32
+    std::wstring w = ipsaudio::utf8_to_wide(path);
+    FILE* f = _wfopen(w.c_str(), L"wb");
+#else
+    FILE* f = std::fopen(path.c_str(), "wb");
+#endif
+    if (!f) return false;
+    const bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size();
+    std::fclose(f);
+    return ok;
+}
 
-int main(int argc, char** argv) {
-    ipsnd::log_init(argc ? argv[0] : "indexpspsnd");
-    if (argc < 3) {
-        usage(argc ? argv[0] : "indexpspsnd");
-        return 2;
-    }
-    {
-        std::string a1 = argv[1], a2 = (argc > 2) ? argv[2] : "";
-        bool a1_is_cmd = (a1 == "check" || a1 == "list" || a1 == "dump" ||
-                          a1 == "repl" || a1 == "vag" || a1 == "rebuild" || a1 == "diag");
-        if (a1_is_cmd && argc > 2) { char* t = argv[1]; argv[1] = argv[2]; argv[2] = t; }
-    }
-    std::string file = argv[1];
-    std::string cmd = argv[2];
+// Reads the first bytes of a file to decide which container it is.
+enum class Kind { Unknown, Pspsnd, Psbgm };
 
-    if (cmd == "diag") {
-        std::printf("%s", ipsnd::diag_report(file).c_str());
+Kind sniff(const std::string& path) {
+    std::vector<std::uint8_t> head(0x2000, 0);
+    std::size_t got = 0;
+#ifdef _WIN32
+    std::wstring w = ipsaudio::utf8_to_wide(path);
+    FILE* f = _wfopen(w.c_str(), L"rb");
+    if (!f) {
+        const int n = MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, nullptr, 0);
+        if (n > 0) {
+            w.assign(static_cast<std::size_t>(n), L'\0');
+            MultiByteToWideChar(CP_ACP, 0, path.c_str(), -1, &w[0], n);
+            f = _wfopen(w.c_str(), L"rb");
+        }
+    }
+#else
+    FILE* f = std::fopen(path.c_str(), "rb");
+#endif
+    if (!f) return Kind::Unknown;
+    got = std::fread(head.data(), 1, head.size(), f);
+    std::fclose(f);
+    head.resize(got);
+    if (ipsaudio::Psbgm::looks_like(head.data(), head.size())) return Kind::Psbgm;
+    if (got >= 0x18) {
+        const std::uint32_t chunk = head[4] | (head[5] << 8) | (head[6] << 16) | (head[7] << 24u);
+        if (chunk == 2048 || got >= 0x14) return Kind::Pspsnd;
+    }
+    return Kind::Unknown;
+}
+
+// note-set / note-get share the "kind a [b] text" argument layout.
+bool parse_note_args(int argc, char** argv, int first, std::string* kind, int* a, int* b,
+                     std::string* text) {
+    if (first + 2 > argc) return false;
+    *kind = argv[first];
+    *a = std::atoi(argv[first + 1]);
+    int next = first + 2;
+    *b = -1;
+    if (next < argc) {
+        char* end = nullptr;
+        const long v = std::strtol(argv[next], &end, 10);
+        if (end && *end == '\0' && end != argv[next]) {
+            *b = static_cast<int>(v);
+            ++next;
+        }
+    }
+    if (text) {
+        text->clear();
+        for (int i = next; i < argc; ++i) {
+            if (i > next) *text += ' ';
+            *text += argv[i];
+        }
+    }
+    return *kind == "pspsnd" || *kind == "bgm";
+}
+
+int run_bgm(const std::string& file, const std::string& cmd, int argc, char** argv) {
+    ipsaudio::Psbgm bgm;
+    std::string err;
+    if (!bgm.load(file, &err)) return fail(err);
+
+    if (cmd == "info") {
+        std::printf("file      %s\nkind      PSPBGM container\nsize      %zu bytes\ntracks    %zu\n",
+                    file.c_str(), bgm.bytes().size(), bgm.count());
         return 0;
     }
 
+    if (cmd == "bgmcheck") {
+        const std::string rep = bgm.check();
+        std::printf("%s", rep.empty() ? "ok\n" : rep.c_str());
+        return rep.empty() ? 0 : 3;
+    }
+
+    if (cmd == "bgmlist") {
+        const bool json = has(argc, argv, "--json");
+        if (json) std::printf("[\n");
+        for (const auto& t : bgm.tracks()) {
+            const std::wstring note = ipsaudio::Notes().get("bgm", t.index);
+            (void)note;
+            if (json) {
+                std::printf(
+                    "%s  {\"index\":%d,\"off\":%zu,\"cap\":%zu,\"size\":%zu,\"rate\":%u,"
+                    "\"samples\":%u,\"bias\":%u,\"has_loop\":%s,\"loop_start\":%u,"
+                    "\"loop_end\":%u,\"duration\":%.3f}",
+                    t.index ? "," : "", t.index, t.off, t.cap, t.size, t.rate, t.total_samples,
+                    t.bias, t.has_smpl ? "true" : "false", t.music_loop_start(),
+                    t.music_loop_end(), t.duration());
+            } else {
+                std::printf("track %-2d @0x%-8zX %6zu B  %5u Hz  %7.3fs", t.index, t.off, t.size,
+                            t.rate, t.duration());
+                if (t.has_smpl) {
+                    std::printf("  loop %u..%u (%.3fs intro, %.3fs body)", t.music_loop_start(),
+                                t.music_loop_end(), t.intro_seconds(), t.loop_seconds());
+                } else {
+                    std::printf("  (no loop)");
+                }
+                std::printf("\n");
+            }
+        }
+        if (json) std::printf("]\n");
+        return 0;
+    }
+
+    if (cmd == "bgmextract" || cmd == "bgmwav") {
+        int idx = -1;
+        std::string out;
+        if (!opt_int(argc, argv, "--idx", &idx) || !opt(argc, argv, "-o", &out)) {
+            usage(argv[0]);
+            return 2;
+        }
+        if (cmd == "bgmextract") {
+            if (!bgm.extract(idx, out, &err)) return fail(err);
+            const ipsaudio::BgmTrack* t = bgm.track(idx);
+            std::printf("wrote %s  %zu bytes  %u Hz%s\n", out.c_str(), t->size, t->rate,
+                        t->atrac3plus ? "  ATRAC3plus" : "");
+            return 0;
+        }
+        std::string ff;
+        if (!opt(argc, argv, "--ffmpeg", &ff)) {
+            std::string exe = argc ? argv[0] : "indexpspaudio";
+            const std::size_t p = exe.find_last_of("\\/");
+            exe = p == std::string::npos ? std::string(".") : exe.substr(0, p);
+            ff = ipsaudio::Psbgm::find_ffmpeg(exe);
+        }
+        if (ff.empty()) return fail("ffmpeg not found (pass --ffmpeg PATH)");
+        if (!bgm.decode_wav(idx, ff, out, &err)) return fail(err);
+        std::printf("wrote %s (decoded with %s)\n", out.c_str(), ff.c_str());
+        return 0;
+    }
+
+    if (cmd == "bgmloop") {
+        int idx = -1, start = -1, end = -1;
+        std::string out;
+        if (!opt_int(argc, argv, "--idx", &idx) || !opt_int(argc, argv, "--start", &start) ||
+            !opt_int(argc, argv, "--end", &end) || !opt(argc, argv, "-o", &out)) {
+            usage(argv[0]);
+            return 2;
+        }
+        if (!bgm.set_loop(idx, static_cast<std::uint32_t>(start), static_cast<std::uint32_t>(end),
+                          &err))
+            return fail(err);
+        if (!bgm.commit(out, &err)) return fail(err);
+        const ipsaudio::BgmTrack* t = bgm.track(idx);
+        std::printf("wrote %s  loop %u..%u (%.3fs intro, %.3fs body)\n", out.c_str(),
+                    t->music_loop_start(), t->music_loop_end(), t->intro_seconds(),
+                    t->loop_seconds());
+        return 0;
+    }
+
+    if (cmd == "bgmreplace") {
+        int idx = -1;
+        std::string at3, out;
+        if (!opt_int(argc, argv, "--idx", &idx) || !opt(argc, argv, "--at3", &at3) ||
+            !opt(argc, argv, "-o", &out)) {
+            usage(argv[0]);
+            return 2;
+        }
+        if (!bgm.replace(idx, at3, &err)) return fail(err);
+        if (!bgm.commit(out, &err)) return fail(err);
+        std::printf("wrote %s  track %d <- %s  %zu bytes\n", out.c_str(), idx, at3.c_str(),
+                    bgm.track(idx)->size);
+        return 0;
+    }
+
+    if (cmd == "bgmrebuild") {
+        std::string out;
+        if (!opt(argc, argv, "-o", &out)) {
+            usage(argv[0]);
+            return 2;
+        }
+        const std::vector<std::uint8_t> nb = bgm.rebuild();
+        if (nb.empty()) return fail("nothing to write");
+        if (!write_all(out, nb)) return fail("cannot write " + out);
+        std::printf("wrote %s  %zu bytes  tracks %zu\n", out.c_str(), nb.size(), bgm.count());
+        return 0;
+    }
+
+    usage(argv[0]);
+    return 2;
+}
+
+}  // namespace
+
+int main(int argc, char** argv) {
+    ipsaudio::log_init(argc ? argv[0] : "indexpspaudio");
+    if (argc < 3) {
+        usage(argc ? argv[0] : "indexpspaudio");
+        return 2;
+    }
+    {
+        // Allow "file command" as well as "command file" for the read-only verbs.
+        const std::string a1 = argv[1];
+        const bool a1_is_cmd =
+            (a1 == "check" || a1 == "list" || a1 == "dump" || a1 == "repl" || a1 == "vag" ||
+             a1 == "rebuild" || a1 == "diag" || a1 == "info" || a1 == "bgmcheck" ||
+             a1 == "bgmlist" || a1 == "bgmextract" || a1 == "bgmwav" || a1 == "bgmloop" ||
+             a1 == "bgmreplace" || a1 == "bgmrebuild" || a1 == "notes" || a1 == "note-set" ||
+             a1 == "note-get");
+        if (a1_is_cmd && argc > 2) {
+            char* t = argv[1];
+            argv[1] = argv[2];
+            argv[2] = t;
+        }
+    }
+    const std::string file = argv[1];
+    const std::string cmd = argv[2];
+
     if (cmd == "gui") {
-        std::fprintf(stderr, "gui: this build has no Win32 GUI (build with -DIPSND_GUI=ON)\n");
+        std::fprintf(stderr, "gui: this build has no Win32 GUI (build with the GUI target)\n");
         return 2;
     }
 
-    ipsnd::Pspsnd ps;
+    // Labels work for both container types and do not need the file to parse.
+    if (cmd == "notes" || cmd == "note-set" || cmd == "note-get") {
+        ipsaudio::Notes notes;
+        notes.load(file);
+        if (cmd == "notes") {
+            std::printf("%zu label(s) in %s\n", notes.size(),
+                        ipsaudio::Notes::path_for(file).c_str());
+            for (const auto& e : notes.entries()) {
+                std::printf("  %s %d", e.kind.c_str(), e.index);
+                if (e.sub >= 0) std::printf(" #%d", e.sub);
+                std::printf("  %s\n", ipsaudio::wide_to_utf8(e.label).c_str());
+            }
+            return 0;
+        }
+        std::string kind;
+        int a = -1, b = -1;
+        std::string text;
+        if (!parse_note_args(argc, argv, 3, &kind, &a, &b, cmd == "note-set" ? &text : nullptr)) {
+            usage(argv[0]);
+            return 2;
+        }
+        if (cmd == "note-get") {
+            const std::wstring v = notes.get(kind.c_str(), a, b);
+            std::printf("%s\n", ipsaudio::wide_to_utf8(v).c_str());
+            return 0;
+        }
+        notes.set(kind.c_str(), a, b, ipsaudio::utf8_to_wide(text));
+        std::string err;
+        if (!notes.save(file, &err)) return fail(err);
+        std::printf("saved %s\n", ipsaudio::Notes::path_for(file).c_str());
+        return 0;
+    }
+
+    const Kind kind = sniff(file);
+    if (kind == Kind::Psbgm) return run_bgm(file, cmd, argc, argv);
+    if (kind == Kind::Unknown) return fail("cannot identify '" + file + "'");
+
+    if (cmd == "info") {
+        ipsaudio::Pspsnd probe;
+        std::string e;
+        const bool ok = probe.load(file, &e);
+        std::printf("file      %s\nkind      %s\nsize      %zu bytes\nloaded    %s\n",
+                    file.c_str(), probe.raw ? "PSPSND (raw section)" : "PSPSND container",
+                    probe.data.size(), ok ? "yes" : ("no: " + e).c_str());
+        return 0;
+    }
+
+    if (cmd == "diag") {
+        std::printf("%s", ipsaudio::diag_report(file).c_str());
+        return 0;
+    }
+
+    ipsaudio::Pspsnd ps;
     std::string err;
     if (!ps.load(file, &err)) return fail(err);
 
     if (cmd == "check") {
-        ipsnd::Report r = ps.check();
+        ipsaudio::Report r = ps.check();
         std::printf("%s\n", r.to_json().c_str());
-        for (auto& kv : ps.rate_stats()) std::printf("  rate %u Hz : %zu samples\n", kv.first, kv.second);
+        for (auto& kv : ps.rate_stats())
+            std::printf("  rate %u Hz : %zu samples\n", kv.first, kv.second);
         return r.ok() ? 0 : 3;
     }
 
@@ -101,11 +380,13 @@ int main(int argc, char** argv) {
             if (want >= 0 && sec.index != want) continue;
             std::printf("section %d @0x%zX  samples %zu  audio 0x%zX..0x%zX\n", sec.index, sec.start,
                         sec.samples.size(), sec.audio_base,
-                        sec.samples.empty() ? sec.audio_base
-                                            : sec.samples.back().abs_off + sec.samples.back().size);
+                        sec.samples.empty()
+                            ? sec.audio_base
+                            : sec.samples.back().abs_off + sec.samples.back().size);
             for (const auto& s : sec.samples) {
-                double dur = (double)s.size / 16.0 * 28.0 / (s.rate ? s.rate : 1);
-                std::printf("  #%-2d off=%-7u rate=%-6u size=%-7u %.2fs\n", s.index, s.off, s.rate, s.size, dur);
+                const double dur = (double)s.size / 16.0 * 28.0 / (s.rate ? s.rate : 1);
+                std::printf("  #%-2d off=%-7u rate=%-6u size=%-7u %.2fs\n", s.index, s.off, s.rate,
+                            s.size, dur);
             }
         }
         return 0;
@@ -119,9 +400,10 @@ int main(int argc, char** argv) {
             usage(argv[0]);
             return 2;
         }
-        size_t n = 0;
+        std::size_t n = 0;
         if (!ps.extract_wav(seg, idx, out, &n, &err)) return fail(err);
-        std::printf("wrote %s  %zu samples  %u Hz\n", out.c_str(), n, ps.find(seg, idx)->rate);
+        std::printf("wrote %s  %zu samples  %u Hz\n", out.c_str(), n,
+                    ps.find(seg, idx)->rate);
         return 0;
     }
 
@@ -133,11 +415,11 @@ int main(int argc, char** argv) {
             usage(argv[0]);
             return 2;
         }
-        bool silence = has(argc, argv, "--silence");
-        bool force_same = has(argc, argv, "--same");
-        bool force_relayout = has(argc, argv, "--relayout");
+        const bool silence = has(argc, argv, "--silence");
+        const bool force_same = has(argc, argv, "--same");
+        const bool force_relayout = has(argc, argv, "--relayout");
         bool do_rebuild = false;
-        size_t n = 0;
+        std::size_t n = 0;
         if (force_same) {
             if (silence) {
                 if (!ps.replace_silence(seg, idx, &n, &err)) return fail(err);
@@ -150,9 +432,8 @@ int main(int argc, char** argv) {
             }
             if (!ps.save(out, &err)) return fail(err);
         } else {
-            // default: shorter/longer samples rebuild the container index
             if (silence) {
-                const ipsnd::Sample* sp = ps.find(seg, idx);
+                const ipsaudio::Sample* sp = ps.find(seg, idx);
                 if (!sp) return fail("sample not found");
                 std::vector<uint8_t> zeros(sp->size, 0);
                 ps.over[{seg, idx}] = zeros;
@@ -167,14 +448,17 @@ int main(int argc, char** argv) {
                 } else {
                     bool rebuilt = false;
                     if (!ps.replace_wav_auto(seg, idx, wav, &n, &rebuilt, &err)) return fail(err);
-                    if (!rebuilt) {  // identical size: plain in-place write
+                    if (!rebuilt) {
                         if (!ps.save(out, &err)) return fail(err);
-                        ipsnd::Pspsnd back0;
+                        ipsaudio::Pspsnd back0;
                         std::string e0;
-                        if (!back0.load(out, &e0)) return fail("written file does not re-parse: " + e0);
-                        ipsnd::Report r0 = back0.check();
-                        std::printf("wrote %s  %zu bytes (in place)  check: sections %zu samples %zu problems %zu\n",
-                                    out.c_str(), n, r0.sections, r0.samples, r0.problems.size());
+                        if (!back0.load(out, &e0))
+                            return fail("written file does not re-parse: " + e0);
+                        ipsaudio::Report r0 = back0.check();
+                        std::printf(
+                            "wrote %s  %zu bytes (in place)  check: sections %zu samples %zu "
+                            "problems %zu\n",
+                            out.c_str(), n, r0.sections, r0.samples, r0.problems.size());
                         return r0.ok() ? 0 : 3;
                     }
                 }
@@ -184,17 +468,14 @@ int main(int argc, char** argv) {
         if (do_rebuild) {
             std::vector<uint8_t> nb;
             if (!ps.rebuild(&nb, &err)) return fail(err);
-            std::FILE* f = std::fopen(out.c_str(), "wb");
-            if (!f) return fail("cannot write " + out);
-            std::fwrite(nb.data(), 1, nb.size(), f);
-            std::fclose(f);
+            if (!write_all(out, nb)) return fail("cannot write " + out);
         }
-        ipsnd::Pspsnd back;
+        ipsaudio::Pspsnd back;
         std::string e2;
         if (!back.load(out, &e2)) return fail("written file does not re-parse: " + e2);
-        ipsnd::Report r = back.check();
-        std::printf("wrote %s  %zu bytes  check: sections %zu samples %zu problems %zu\n", out.c_str(), n,
-                    r.sections, r.samples, r.problems.size());
+        ipsaudio::Report r = back.check();
+        std::printf("wrote %s  %zu bytes  check: sections %zu samples %zu problems %zu\n",
+                    out.c_str(), n, r.sections, r.samples, r.problems.size());
         return r.ok() ? 0 : 3;
     }
 
@@ -206,16 +487,13 @@ int main(int argc, char** argv) {
         }
         std::vector<uint8_t> nb;
         if (!ps.rebuild(&nb, &err)) return fail(err);
-        std::FILE* f = std::fopen(out.c_str(), "wb");
-        if (!f) return fail("cannot write " + out);
-        std::fwrite(nb.data(), 1, nb.size(), f);
-        std::fclose(f);
-        ipsnd::Pspsnd back;
+        if (!write_all(out, nb)) return fail("cannot write " + out);
+        ipsaudio::Pspsnd back;
         std::string e2;
         if (!back.load(out, &e2)) return fail("written file does not re-parse: " + e2);
-        ipsnd::Report r = back.check();
-        std::printf("wrote %s  %zu bytes  check: sections %zu samples %zu problems %zu\n", out.c_str(),
-                    nb.size(), r.sections, r.samples, r.problems.size());
+        ipsaudio::Report r = back.check();
+        std::printf("wrote %s  %zu bytes  check: sections %zu samples %zu problems %zu\n",
+                    out.c_str(), nb.size(), r.sections, r.samples, r.problems.size());
         return r.ok() ? 0 : 3;
     }
 
@@ -227,15 +505,13 @@ int main(int argc, char** argv) {
             usage(argv[0]);
             return 2;
         }
-        const ipsnd::Sample* s = ps.find(seg, idx);
+        const ipsaudio::Sample* s = ps.find(seg, idx);
         if (!s) return fail("sample not found");
         auto raw = ps.frames(*s);
-        auto blob = ipsnd::Pspsnd::wrap_vagp(raw.data(), raw.size(), s->rate,
-                                             "seg" + std::to_string(seg) + "_" + std::to_string(idx));
-        FILE* f = std::fopen(out.c_str(), "wb");
-        if (!f) return fail("cannot write " + out);
-        std::fwrite(blob.data(), 1, blob.size(), f);
-        std::fclose(f);
+        auto blob = ipsaudio::Pspsnd::wrap_vagp(
+            raw.data(), raw.size(), s->rate,
+            "seg" + std::to_string(seg) + "_" + std::to_string(idx));
+        if (!write_all(out, blob)) return fail("cannot write " + out);
         std::printf("wrote %s  %zu bytes  %u Hz  frames=%zu\n", out.c_str(), blob.size(), s->rate,
                     raw.size() / 16);
         return 0;

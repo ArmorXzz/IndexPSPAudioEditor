@@ -1,10 +1,14 @@
-// IndexPSPSNDEditor - classic Win32 GUI (PSPSND viewer/editor) with runtime i18n.
+// IndexPSPAudioEditor - classic Win32 GUI for PSPSND (sound effects) and PSPBGM (music).
 //
-// Editing model: replacing a sample never touches the container immediately.  The WAV
-// is converted (mono 16-bit, resampled to the original rate) and encoded to PS-ADPCM,
-// and the raw bytes are staged in memory.  A single "Apply and save" then rewrites the
-// whole file and rebuilds the container index once, so no earlier edit can be broken by
-// a later one and no partially-updated file is ever left on disk.
+// Editing model for both containers: an edit never touches the container on disk
+// immediately.  PSPSND replacements are converted (mono 16-bit, resampled to the
+// original rate) and encoded to PS-ADPCM; PSPBGM loop points and track images are
+// patched in memory.  A single "Apply and save" then rewrites the whole file and
+// rebuilds the container index once, so no earlier edit can be broken by a later
+// one and no partially-updated file is ever left on disk.
+//
+// Notes (user labels) live in a sidecar "<data>.notes.txt" next to the container,
+// so they travel with the file and stay editable in any text editor.
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -19,165 +23,392 @@
 #include <string>
 #include <vector>
 
+#include "bgm.hpp"
 #include "i18n.hpp"
 #include "log.hpp"
+#include "notes.hpp"
 #include "pspsnd.hpp"
 #include "ui_font.hpp"
 
-using ipsnd::Lang;
-using ipsnd::Pspsnd;
-using ipsnd::Sample;
-using ipsnd::S_COL_BYTES;
-using ipsnd::S_COL_DUR;
-using ipsnd::S_COL_IDX;
-using ipsnd::S_COL_ORD;
-using ipsnd::S_COL_RATE;
-using ipsnd::S_COL_SEG;
-using ipsnd::S_COL_STATE;
-using ipsnd::T;
-using ipsnd::log_init;
-using ipsnd::log_path;
-using ipsnd::logf;
+using ipsaudio::Lang;
+using ipsaudio::Notes;
+using ipsaudio::Psbgm;
+using ipsaudio::Pspsnd;
+using ipsaudio::Sample;
+using ipsaudio::T;
+using ipsaudio::log_path;
+using ipsaudio::logf;
 
 namespace {
+
+enum Kind { KIND_NONE = 0, KIND_SND = 1, KIND_BGM = 2 };
 
 HWND g_hwnd = nullptr;
 HWND g_list = nullptr;
 HWND g_status = nullptr;
 HWND g_hint = nullptr;
 HWND g_langBox = nullptr;
+HWND g_noteEdit = nullptr;
+HWND g_loopStartEdit = nullptr;
+HWND g_loopEndEdit = nullptr;
+HWND g_noteLabel = nullptr;
+HWND g_loopStartLabel = nullptr;
+HWND g_loopEndLabel = nullptr;
+
+Kind g_kind = KIND_NONE;
 Pspsnd g_ps;
-std::vector<std::pair<int, int>> g_rows;  // (seg, index)
+Psbgm g_bg;
+Notes g_notes;
+std::vector<std::pair<int, int>> g_rows;  // (segment|track, sample index or -1)
 std::vector<char> g_playBuf;              // must stay alive while playing
+std::wstring g_playFile;                  // BGM preview file, deleted on exit
 std::string g_exePath;
+std::string g_ffmpeg;
+
+// The note currently shown in the edit box, so a selection change knows what to
+// write back (and whether anything has to be written at all).
+std::string g_selKind;
+int g_selA = -1;
+int g_selB = -1;
+std::wstring g_selNote;
 
 const int kLangComboId = 1009;
-const int kNumCols = 7;
-const int kColWidths[kNumCols] = {52, 58, 50, 92, 86, 76, 40};
+const int kNumColsMax = 9;
+int g_numCols = 0;
 
-std::wstring widen(const std::string& s) {
-    if (s.empty()) return L"";
-    int n = MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), nullptr, 0);
-    std::wstring w((size_t)n, L'\0');
-    MultiByteToWideChar(CP_UTF8, 0, s.c_str(), (int)s.size(), &w[0], n);
-    return w;
-}
-std::string narrow(const std::wstring& w) {
-    if (w.empty()) return "";
-    int n = WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
-    std::string s((size_t)n, '\0');
-    WideCharToMultiByte(CP_UTF8, 0, w.c_str(), (int)w.size(), &s[0], n, nullptr, nullptr);
-    return s;
-}
+int ids[] = {1001, 1002, 1003, 1004, 1012, 1005, 1010, 1011, 1008};
+
+std::wstring widen(const std::string& s) { return ipsaudio::utf8_to_wide(s); }
+std::string narrow(const std::wstring& w) { return ipsaudio::wide_to_utf8(w); }
 
 void setStatus(const wchar_t* text) { SetWindowTextW(g_status, text); }
 
-// "All files\0*.*\0PSPSND\0*.BIN;...\0\0"
+size_t pendingCount();
+void applyKindLabels(HWND hwnd);
+
+// "All files\0*.*\0...\0\0"
 const wchar_t* filter_all() {
-    static wchar_t buf[512];
-    swprintf(buf, 512, L"%ls\0*.*\0%ls\0*.BIN;*.PSPSND;*.SND;*.bin\0\0", T(ipsnd::S_FILTER_ALL),
-             T(ipsnd::S_FILTER_PSPSND));
+    static wchar_t buf[640];
+    swprintf(buf, 640,
+             L"%ls\0*.BIN;*.PSPSND;*.SND;*.bin\0%ls\0*.wav\0%ls\0*.at3;*.at9\0%ls\0*.*\0\0",
+             T(ipsaudio::S_FILTER_ALL), T(ipsaudio::S_FILTER_WAV), T(ipsaudio::S_FILTER_AT3),
+             T(ipsaudio::S_FILTER_BIN));
     return buf;
 }
 const wchar_t* filter_wav() {
     static wchar_t buf[128];
-    swprintf(buf, 128, L"%ls\0*.wav\0\0", T(ipsnd::S_FILTER_WAV));
+    swprintf(buf, 128, L"%ls\0*.wav\0\0", T(ipsaudio::S_FILTER_WAV));
     return buf;
 }
 const wchar_t* filter_bin() {
     static wchar_t buf[192];
-    swprintf(buf, 192, L"%ls\0*.BIN\0\0", T(ipsnd::S_FILTER_BIN));
+    swprintf(buf, 192, L"%ls\0*.BIN\0\0", T(ipsaudio::S_FILTER_BIN));
+    return buf;
+}
+const wchar_t* filter_at3() {
+    static wchar_t buf[160];
+    swprintf(buf, 160, L"%ls\0*.at3;*.at9;*.wav\0\0", T(ipsaudio::S_FILTER_AT3));
     return buf;
 }
 
-void setColumnText(int i, const wchar_t* text, int width) {
-    LVCOLUMNW c{};
-    c.mask = LVCF_TEXT | LVCF_WIDTH;
-    c.pszText = (LPWSTR)text;
-    c.cx = width;
-    SendMessageW(g_list, LVM_SETCOLUMNW, (WPARAM)i, (LPARAM)&c);
+// Which container is this file?  Content sniffing only, the extension is ignored.
+Kind sniff(const std::string& path) {
+    std::vector<std::uint8_t> head;
+    FILE* f = _wfopen(widen(path).c_str(), L"rb");
+    if (!f) return KIND_NONE;
+    head.resize(0x3000);
+    const size_t got = fread(head.data(), 1, head.size(), f);
+    fclose(f);
+    head.resize(got);
+    if (Psbgm::looks_like(head.data(), head.size())) return KIND_BGM;
+    if (head.size() >= 0x14) {
+        std::uint32_t chunk = 0, shift = 0;
+        memcpy(&chunk, head.data() + 4, 4);
+        memcpy(&shift, head.data() + 12, 4);
+        if (chunk == 2048 && (shift == 15 || shift == 18)) return KIND_SND;
+    }
+    return KIND_NONE;
 }
 
+void rebuildColumns() {
+    while (ListView_DeleteColumn(g_list, 0)) {
+    }
+    if (g_kind == KIND_BGM) {
+        const wchar_t* names[] = {T(ipsaudio::S_COL_ORD),  T(ipsaudio::S_COL_TRACK),
+                                  T(ipsaudio::S_COL_RATE), T(ipsaudio::S_COL_DUR),
+                                  T(ipsaudio::S_COL_SAMPLES), T(ipsaudio::S_COL_LOOP_START),
+                                  T(ipsaudio::S_COL_LOOP_BODY), T(ipsaudio::S_COL_NOTE),
+                                  T(ipsaudio::S_COL_STATE)};
+        const int widths[] = {52, 140, 88, 84, 100, 104, 96, 200, 40};
+        g_numCols = 9;
+        for (int i = 0; i < g_numCols; ++i) {
+            LVCOLUMNW c{};
+            c.mask = LVCF_TEXT | LVCF_WIDTH;
+            c.pszText = (LPWSTR)names[i];
+            c.cx = widths[i];
+            ListView_InsertColumn(g_list, i, &c);
+        }
+        return;
+    }
+    const wchar_t* names[] = {T(ipsaudio::S_COL_ORD),  T(ipsaudio::S_COL_SEG),  T(ipsaudio::S_COL_IDX),
+                              T(ipsaudio::S_COL_RATE), T(ipsaudio::S_COL_BYTES), T(ipsaudio::S_COL_DUR),
+                              T(ipsaudio::S_COL_NOTE), T(ipsaudio::S_COL_STATE)};
+    const int widths[] = {52, 58, 50, 92, 86, 76, 200, 40};
+    g_numCols = 8;
+    for (int i = 0; i < g_numCols; ++i) {
+        LVCOLUMNW c{};
+        c.mask = LVCF_TEXT | LVCF_WIDTH;
+        c.pszText = (LPWSTR)names[i];
+        c.cx = widths[i];
+        ListView_InsertColumn(g_list, i, &c);
+    }
+}
+
+// Writes whatever is in the note box back to the sidecar for the previously
+// selected row.  Called before the selection changes and before anything is
+// applied, so no typed text is ever lost.
+void flushNote() {
+    if (g_selKind.empty() || g_selA < 0) return;
+    wchar_t buf[1024] = L"";
+    GetWindowTextW(g_noteEdit, buf, 1024);
+    if (std::wstring(buf) == g_selNote) return;
+    if (buf[0]) {
+        g_notes.set(g_selKind.c_str(), g_selA, g_selB, buf);
+    } else {
+        g_notes.erase(g_selKind.c_str(), g_selA, g_selB);
+    }
+    g_selNote = buf;
+    std::string err;
+    if (!g_notes.save(g_selKind == "bgm" ? g_bg.path() : g_ps.path, &err)) {
+        logf("notes: save failed: %s", err.c_str());
+    }
+}
+
+void selectRow(int row) {
+    const int cur = ListView_GetNextItem(g_list, -1, LVNI_SELECTED);
+    if (cur == row) return;
+    // Only one row selected at a time: clear then set.
+    if (cur >= 0) {
+        ListView_SetItemState(g_list, cur, 0, LVIS_SELECTED | LVIS_FOCUSED);
+    }
+    if (row >= 0 && row < (int)g_rows.size()) {
+        ListView_SetItemState(g_list, row, LVIS_SELECTED | LVIS_FOCUSED,
+                              LVIS_SELECTED | LVIS_FOCUSED);
+        ListView_EnsureVisible(g_list, row, FALSE);
+    }
+}
+
+void updateEditors(bool forceRow) {
+    flushNote();
+    g_selKind.clear();
+    g_selA = g_selB = -1;
+    g_selNote.clear();
+    const int row = ListView_GetNextItem(g_list, -1, LVNI_SELECTED);
+    const bool has = row >= 0 && row < (int)g_rows.size();
+    if (has) {
+        const int a = g_rows[row].first, b = g_rows[row].second;
+        g_selKind = (g_kind == KIND_BGM) ? "bgm" : "pspsnd";
+        g_selA = a;
+        g_selB = b;
+        g_selNote = g_notes.get(g_selKind.c_str(), a, b);
+        SetWindowTextW(g_noteEdit, g_selNote.c_str());
+    } else {
+        SetWindowTextW(g_noteEdit, L"");
+    }
+    if (g_kind == KIND_BGM) {
+        const ipsaudio::BgmTrack* t = has ? g_bg.track(g_rows[row].first) : nullptr;
+        wchar_t s[32] = L"", e[32] = L"";
+        if (t && t->has_smpl) {
+            swprintf(s, 32, L"%u", t->music_loop_start());
+            swprintf(e, 32, L"%u", t->music_loop_end());
+        }
+        const BOOL on = (t && t->has_smpl) ? TRUE : FALSE;
+        EnableWindow(g_loopStartEdit, on);
+        EnableWindow(g_loopEndEdit, on);
+        EnableWindow(GetDlgItem(g_hwnd, 1025), on);
+        SetWindowTextW(g_loopStartEdit, s);
+        SetWindowTextW(g_loopEndEdit, e);
+    }
+    (void)forceRow;
+}
 
 void fillList() {
+    flushNote();
     ListView_DeleteAllItems(g_list);
     g_rows.clear();
-    if (g_ps.sections.empty()) {
-        setStatus(T(ipsnd::S_NOFILE));
+    g_selKind.clear();
+    g_selA = g_selB = -1;
+    g_selNote.clear();
+    rebuildColumns();
+
+    if (g_kind == KIND_NONE) {
+        setStatus(T(ipsaudio::S_NOFILE));
+        SetWindowTextW(g_hint, L"");
         return;
     }
     SendMessageW(g_list, WM_SETREDRAW, FALSE, 0);
-    int row = 0;
-    for (const auto& sec : g_ps.sections) {
-        for (const auto& s : sec.samples) {
-            bool st = g_ps.staged(s.seg, s.index);
+
+    if (g_kind == KIND_SND) {
+        int row = 0;
+        for (const auto& sec : g_ps.sections) {
+            for (const auto& s : sec.samples) {
+                const bool st = g_ps.staged(s.seg, s.index);
+                std::wstring ord = std::to_wstring(row + 1);
+                if (st) ord = L"*" + ord;
+                std::wstring seg = std::to_wstring(s.seg);
+                std::wstring idx = std::to_wstring(s.index);
+                std::wstring rate = std::to_wstring(s.rate);
+                std::wstring bytes = std::to_wstring(s.size);
+                double dur = s.rate ? (s.size / 16.0) * 28.0 / s.rate : 0.0;
+                wchar_t dbuf[32];
+                swprintf(dbuf, 32, L"%.2f", dur);
+                std::wstring note = g_notes.get("pspsnd", s.seg, s.index);
+                LVITEMW it{};
+                it.mask = LVIF_TEXT;
+                it.iItem = row;
+                it.pszText = &ord[0];
+                int i = (int)SendMessageW(g_list, LVM_INSERTITEMW, 0, (LPARAM)&it);
+                ListView_SetItemText(g_list, i, 1, &seg[0]);
+                ListView_SetItemText(g_list, i, 2, &idx[0]);
+                ListView_SetItemText(g_list, i, 3, &rate[0]);
+                ListView_SetItemText(g_list, i, 4, &bytes[0]);
+                ListView_SetItemText(g_list, i, 5, dbuf);
+                ListView_SetItemText(g_list, i, 6, note.empty() ? (LPWSTR)L"" : &note[0]);
+                if (st) ListView_SetItemText(g_list, i, 7, (LPWSTR)T(ipsaudio::S_ST_MARK));
+                g_rows.emplace_back(s.seg, s.index);
+                ++row;
+            }
+        }
+    } else {
+        const auto& tracks = g_bg.tracks();
+        for (size_t row = 0; row < tracks.size(); ++row) {
+            const ipsaudio::BgmTrack& t = tracks[row];
+            const bool st = g_bg.staged(t.index);
             std::wstring ord = std::to_wstring(row + 1);
             if (st) ord = L"*" + ord;
-            std::wstring seg = std::to_wstring(s.seg);
-            std::wstring idx = std::to_wstring(s.index);
-            std::wstring rate = std::to_wstring(s.rate);
-            std::wstring bytes = std::to_wstring(s.size);
-            double dur = s.rate ? (s.size / 16.0) * 28.0 / s.rate : 0.0;
-            wchar_t dbuf[32];
-            swprintf(dbuf, 32, L"%.2f", dur);
+            std::wstring trk = std::to_wstring(t.index);
+            std::wstring rate = std::to_wstring(t.rate);
+            wchar_t dur[32], lstart[32], lbody[32], samples[32];
+            swprintf(dur, 32, L"%.2f", t.duration());
+            swprintf(samples, 32, L"%u", t.total_samples);
+            if (t.has_smpl) {
+                swprintf(lstart, 32, L"%u", t.music_loop_start());
+                swprintf(lbody, 32, L"%.2f", t.loop_seconds());
+            } else {
+                wcscpy(lstart, L"-");
+                wcscpy(lbody, L"-");
+            }
+            std::wstring note = g_notes.get("bgm", t.index, -1);
             LVITEMW it{};
             it.mask = LVIF_TEXT;
-            it.iItem = row;
+            it.iItem = (int)row;
             it.pszText = &ord[0];
             int i = (int)SendMessageW(g_list, LVM_INSERTITEMW, 0, (LPARAM)&it);
-            ListView_SetItemText(g_list, i, 1, &seg[0]);
-            ListView_SetItemText(g_list, i, 2, &idx[0]);
-            ListView_SetItemText(g_list, i, 3, &rate[0]);
-            ListView_SetItemText(g_list, i, 4, &bytes[0]);
-            ListView_SetItemText(g_list, i, 5, dbuf);
-            if (st) ListView_SetItemText(g_list, i, 6, (LPWSTR)T(ipsnd::S_ST_MARK));
-            g_rows.emplace_back(s.seg, s.index);
-            ++row;
+            ListView_SetItemText(g_list, i, 1, &trk[0]);
+            ListView_SetItemText(g_list, i, 2, &rate[0]);
+            ListView_SetItemText(g_list, i, 3, dur);
+            ListView_SetItemText(g_list, i, 4, samples);
+            ListView_SetItemText(g_list, i, 5, lstart);
+            ListView_SetItemText(g_list, i, 6, lbody);
+            ListView_SetItemText(g_list, i, 7, note.empty() ? (LPWSTR)L"" : &note[0]);
+            if (st) ListView_SetItemText(g_list, i, 8, (LPWSTR)T(ipsaudio::S_ST_MARK));
+            g_rows.emplace_back(t.index, -1);
         }
     }
     SendMessageW(g_list, WM_SETREDRAW, TRUE, 0);
 
-    wchar_t hint[600];
-    swprintf(hint, 600, T(ipsnd::S_ST_HINT), widen(g_ps.path).c_str(),
-             g_ps.raw ? T(ipsnd::S_ST_HINT_RAW) : L"", (int)g_ps.sections.size(), (int)g_rows.size());
+    wchar_t hint[700];
+    if (g_kind == KIND_BGM) {
+        swprintf(hint, 700, T(ipsaudio::S_NOTE_HINT_BGM), (int)g_bg.count());
+    } else {
+        swprintf(hint, 700, T(ipsaudio::S_NOTE_HINT), widen(g_ps.path).c_str());
+    }
     SetWindowTextW(g_hint, hint);
-    auto rep = g_ps.check();
+
+    const size_t pend = pendingCount();
     wchar_t st[300];
-    swprintf(st, 300, T(ipsnd::S_ST_MAIN), (int)rep.sections, (int)rep.samples,
-             (int)rep.problems.size());
-    if (g_ps.pending()) {
+    if (g_kind == KIND_BGM) {
+        swprintf(st, 300, T(ipsaudio::S_ST_TRACKS), (int)g_bg.count());
+    } else {
+        auto rep = g_ps.check();
+        swprintf(st, 300, T(ipsaudio::S_ST_MAIN), (int)rep.sections, (int)rep.samples,
+                 (int)rep.problems.size());
+    }
+    if (pend) {
         wchar_t extra[256];
-        swprintf(extra, 256, T(ipsnd::S_ST_STAGED), (int)g_ps.pending());
+        swprintf(extra, 256, T(ipsaudio::S_ST_STAGED), (int)pend);
         std::wstring both = std::wstring(st) + L"    " + extra;
         setStatus(both.c_str());
     } else {
         setStatus(st);
     }
+    updateEditors(true);
 }
 
-int rowHeight() { return ipsnd::ui_font_height() + 10; }
+size_t pendingCount() {
+    if (g_kind == KIND_BGM) return g_bg.pending();
+    if (g_kind == KIND_SND) return g_ps.pending();
+    return 0;
+}
+
+int rowHeight() { return ipsaudio::ui_font_height() + 10; }
 
 void layout(HWND hwnd) {
     RECT rc;
     GetClientRect(hwnd, &rc);
     const int pad = 10, gap = 4;
     const int btnH = rowHeight() + 8;
-    const int btnW = 112;
+    const int btnW = 104;
     int bx = pad;
-    for (HWND b : {GetDlgItem(hwnd, 1001), GetDlgItem(hwnd, 1002), GetDlgItem(hwnd, 1003),
-                   GetDlgItem(hwnd, 1004), GetDlgItem(hwnd, 1005), GetDlgItem(hwnd, 1010),
-                   GetDlgItem(hwnd, 1011), GetDlgItem(hwnd, 1008)}) {
-        if (!b) continue;
+    for (int id : ids) {
+        HWND b = GetDlgItem(hwnd, id);
+        if (!b || !IsWindowVisible(b)) continue;
         MoveWindow(b, bx, pad, btnW, btnH, TRUE);
         bx += btnW + gap;
     }
-    MoveWindow(g_langBox, rc.right - pad - 124, pad + 3, 124, 220, TRUE);
+    MoveWindow(g_langBox, rc.right - pad - 118, pad + 3, 118, 220, TRUE);
     int row2 = pad + btnH + 6;
     MoveWindow(g_hint, pad, row2 + 2, rc.right - 2 * pad, rowHeight(), TRUE);
-    int top = row2 + rowHeight() + 8;
+
+    int row3 = row2 + rowHeight() + 6;
+    const int editH = rowHeight() + 6;
+    int x = pad;
+    MoveWindow(g_noteLabel, x, row3 + 4, 44, rowHeight(), TRUE);
+    x += 46;
+    int noteW = rc.right - pad - x - 104;
+    if (g_kind == KIND_BGM) noteW = 300;
+    MoveWindow(g_noteEdit, x, row3, noteW, editH, TRUE);
+    x += noteW + gap;
+    if (g_kind == KIND_BGM) {
+        MoveWindow(g_loopStartLabel, x, row3 + 4, 76, rowHeight(), TRUE);
+        x += 78;
+        MoveWindow(g_loopStartEdit, x, row3, 88, editH, TRUE);
+        x += 88 + gap;
+        MoveWindow(g_loopEndLabel, x, row3 + 4, 76, rowHeight(), TRUE);
+        x += 78;
+        MoveWindow(g_loopEndEdit, x, row3, 88, editH, TRUE);
+        x += 88 + gap;
+        HWND saveLoop = GetDlgItem(hwnd, 1025);
+        MoveWindow(saveLoop, x, row3, 96, editH, TRUE);
+        x += 96 + gap;
+    }
+    HWND saveNote = GetDlgItem(hwnd, 1021);
+    MoveWindow(saveNote, rc.right - pad - 100, row3, 100, editH, TRUE);
+
+    int top = row3 + editH + 8;
     int statusH = rowHeight() + 8;
     MoveWindow(g_list, pad, top, rc.right - 2 * pad, rc.bottom - top - statusH - 2, TRUE);
     MoveWindow(g_status, 0, rc.bottom - statusH, rc.right, statusH, TRUE);
+}
+
+void closeCurrent() {
+    flushNote();
+    PlaySoundW(nullptr, nullptr, 0);
+    g_ps.clear_pending();
+    g_bg.clear_pending();
+    g_notes = Notes();
+    g_kind = KIND_NONE;
+    g_rows.clear();
 }
 
 void doOpen(HWND hwnd) {
@@ -189,43 +420,99 @@ void doOpen(HWND hwnd) {
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH;
     if (!GetOpenFileNameW(&ofn)) return;
-    if (g_ps.pending()) {
+    if (pendingCount()) {
         wchar_t q[256];
-        swprintf(q, 256, T(ipsnd::S_CONFIRM_DISCARD), (int)g_ps.pending());
-        if (MessageBoxW(hwnd, q, T(ipsnd::S_TITLE_CONFIRM), MB_ICONWARNING | MB_YESNO) != IDYES)
+        swprintf(q, 256, T(ipsaudio::S_CONFIRM_DISCARD), (int)pendingCount());
+        if (MessageBoxW(hwnd, q, T(ipsaudio::S_TITLE_CONFIRM), MB_ICONWARNING | MB_YESNO) != IDYES)
             return;
     }
+    closeCurrent();
+    std::string path = narrow(file);
+    Kind kind = sniff(path);
     std::string err;
-    logf("gui: open request '%s'", narrow(file).c_str());
-    if (!g_ps.load(narrow(file), &err)) {
-        std::wstring msg = widen(err) + T(ipsnd::S_LABEL_LOG) + widen(log_path());
+    logf("gui: open request '%s' (sniffed kind=%d)", path.c_str(), (int)kind);
+    if (kind == KIND_BGM) {
+        if (!g_bg.load(path, &err)) kind = KIND_NONE;
+    } else if (kind == KIND_SND) {
+        if (!g_ps.load(path, &err)) kind = KIND_NONE;
+    } else {
+        // Unknown header: try both parsers, they both have raw fallbacks.
+        if (g_bg.load(path, &err)) {
+            kind = KIND_BGM;
+        } else if (g_ps.load(path, &err)) {
+            kind = KIND_SND;
+        }
+    }
+    if (kind == KIND_NONE) {
+        std::wstring msg = widen(err) + T(ipsaudio::S_LABEL_LOG) + widen(ipsaudio::log_path());
         logf("gui: open failed: %s", err.c_str());
-        MessageBoxW(hwnd, msg.c_str(), T(ipsnd::S_TITLE_OPENFAIL), MB_ICONERROR);
+        MessageBoxW(hwnd, msg.c_str(), T(ipsaudio::S_TITLE_OPENFAIL), MB_ICONERROR);
         return;
     }
-    g_ps.clear_pending();
-    size_t n = 0;
-    for (auto& s : g_ps.sections) n += s.samples.size();
-    logf("gui: opened, sections=%zu samples=%zu raw=%d", g_ps.sections.size(), n, (int)g_ps.raw);
+    g_kind = kind;
+    g_notes.load(kind == KIND_BGM ? g_bg.path() : g_ps.path);
+    logf("gui: opened kind=%d notes=%zu", (int)kind, g_notes.size());
+
+    const BOOL bgm = (g_kind == KIND_BGM);
+    ShowWindow(GetDlgItem(hwnd, 1012), bgm ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_loopStartLabel, bgm ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_loopStartEdit, bgm ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_loopEndLabel, bgm ? SW_SHOW : SW_HIDE);
+    ShowWindow(g_loopEndEdit, bgm ? SW_SHOW : SW_HIDE);
+    ShowWindow(GetDlgItem(hwnd, 1025), bgm ? SW_SHOW : SW_HIDE);
+    if (bgm && g_ffmpeg.empty()) g_ffmpeg = Psbgm::find_ffmpeg(g_exePath);
+    ipsaudio::ui_font_apply(hwnd);
+    applyKindLabels(hwnd);
+    layout(hwnd);
     fillList();
-    wchar_t st[256];
-    swprintf(st, 256, T(ipsnd::S_ST_READY), g_ps.data.size());
+
+    wchar_t st[300];
+    if (bgm) {
+        swprintf(st, 300, T(ipsaudio::S_ST_TRACKS), (int)g_bg.count());
+    } else {
+        swprintf(st, 300, T(ipsaudio::S_ST_READY), g_ps.data.size());
+    }
     setStatus(st);
 }
 
 int selRow() { return ListView_GetNextItem(g_list, -1, LVNI_SELECTED); }
 
 void doPlay(HWND hwnd) {
-    int r = selRow();
+    flushNote();
+    const int r = selRow();
     if (r < 0 || r >= (int)g_rows.size()) {
-        MessageBoxW(hwnd, T(ipsnd::S_SELECT_FIRST), T(ipsnd::S_TIP), MB_ICONINFORMATION);
+        MessageBoxW(hwnd, T(ipsaudio::S_SELECT_FIRST), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
+        return;
+    }
+    if (g_kind == KIND_BGM) {
+        if (g_ffmpeg.empty()) {
+            MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOFFMPEG), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
+            return;
+        }
+        wchar_t tmp[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        wchar_t wav[MAX_PATH];
+        swprintf(wav, MAX_PATH, L"%lsipsaudio_preview.wav", tmp);
+        g_playFile = wav;
+        std::string err;
+        const int idx = g_rows[r].first;
+        if (!g_bg.decode_wav(idx, g_ffmpeg, narrow(g_playFile), &err)) {
+            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
+            return;
+        }
+        PlaySoundW(g_playFile.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+        const ipsaudio::BgmTrack* t = g_bg.track(idx);
+        wchar_t st[256];
+        swprintf(st, 256, T(ipsaudio::S_ST_BGM_PLAYING), idx, t ? t->rate : 0,
+                 t ? t->duration() : 0.0);
+        setStatus(st);
         return;
     }
     const Sample* s = g_ps.find(g_rows[r].first, g_rows[r].second);
     if (!s) return;
     std::vector<uint8_t> frames;
     if (g_ps.staged(s->seg, s->index)) {
-        frames = g_ps.over[{s->seg, s->index}];   // preview what is staged, not the old audio
+        frames = g_ps.over[{s->seg, s->index}];  // preview what is staged, not the old audio
     } else {
         frames = g_ps.frames(*s);
     }
@@ -234,7 +521,7 @@ void doPlay(HWND hwnd) {
     g_playBuf.assign(wav.begin(), wav.end());
     PlaySoundW((LPCWSTR)g_playBuf.data(), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     wchar_t st[256];
-    swprintf(st, 256, T(ipsnd::S_ST_PLAYING), s->seg, s->index, s->rate,
+    swprintf(st, 256, T(ipsaudio::S_ST_PLAYING), s->seg, s->index, s->rate,
              s->rate ? (double)pcm.size() / s->rate : 0.0);
     setStatus(st);
 }
@@ -242,9 +529,31 @@ void doPlay(HWND hwnd) {
 void doStop() { PlaySoundW(nullptr, nullptr, 0); }
 
 void doExport(HWND hwnd) {
-    int r = selRow();
+    flushNote();
+    const int r = selRow();
     if (r < 0 || r >= (int)g_rows.size()) {
-        MessageBoxW(hwnd, T(ipsnd::S_SELECT_FIRST), T(ipsnd::S_TIP), MB_ICONINFORMATION);
+        MessageBoxW(hwnd, T(ipsaudio::S_SELECT_FIRST), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
+        return;
+    }
+    std::string err;
+    if (g_kind == KIND_BGM) {
+        wchar_t file[MAX_PATH];
+        swprintf(file, MAX_PATH, L"track_%03d.at3", g_rows[r].first);
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = filter_at3();
+        ofn.lpstrFile = file;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.lpstrDefExt = L"at3";
+        if (!GetSaveFileNameW(&ofn)) return;
+        if (!g_bg.extract(g_rows[r].first, narrow(file), &err)) {
+            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_EXPORTFAIL), MB_ICONERROR);
+            return;
+        }
+        wchar_t st[512];
+        swprintf(st, 512, L"%ls  %s", T(ipsaudio::S_EXPORT), file);
+        setStatus(st);
         return;
     }
     const Sample* sp = g_ps.find(g_rows[r].first, g_rows[r].second);
@@ -258,22 +567,82 @@ void doExport(HWND hwnd) {
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"wav";
     if (!GetSaveFileNameW(&ofn)) return;
-    std::string err;
     size_t ns = 0;
     if (!g_ps.extract_wav(g_rows[r].first, g_rows[r].second, narrow(file), &ns, &err)) {
-        MessageBoxW(hwnd, widen(err).c_str(), T(ipsnd::S_TITLE_EXPORTFAIL), MB_ICONERROR);
+        MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_EXPORTFAIL), MB_ICONERROR);
         return;
     }
     wchar_t st[512];
-    swprintf(st, 512, T(ipsnd::S_ST_EXPORTED), ns, file);
+    swprintf(st, 512, T(ipsaudio::S_ST_EXPORTED), ns, file);
     setStatus(st);
 }
 
-// Stage one replacement: WAV -> mono 16-bit -> original rate -> PS-ADPCM, kept in memory.
-void doReplace(HWND hwnd) {
-    int r = selRow();
+// PSPBGM: decode the selected track to a WAV file (needs ffmpeg, no ATRAC3+
+// decoder ships with the editor).
+void doExportWav(HWND hwnd) {
+    flushNote();
+    const int r = selRow();
     if (r < 0 || r >= (int)g_rows.size()) {
-        MessageBoxW(hwnd, T(ipsnd::S_SELECT_FIRST), T(ipsnd::S_TIP), MB_ICONINFORMATION);
+        MessageBoxW(hwnd, T(ipsaudio::S_SELECT_FIRST), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
+        return;
+    }
+    if (g_ffmpeg.empty()) g_ffmpeg = Psbgm::find_ffmpeg(g_exePath);
+    if (g_ffmpeg.empty()) {
+        MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOFFMPEG), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
+        return;
+    }
+    wchar_t file[MAX_PATH];
+    swprintf(file, MAX_PATH, L"track_%03d.wav", g_rows[r].first);
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter_wav();
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrDefExt = L"wav";
+    if (!GetSaveFileNameW(&ofn)) return;
+    std::string err;
+    if (!g_bg.decode_wav(g_rows[r].first, g_ffmpeg, narrow(file), &err)) {
+        MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_EXPORTFAIL), MB_ICONERROR);
+        return;
+    }
+    wchar_t st[512];
+    swprintf(st, 512, L"%ls  %s", T(ipsaudio::S_EXPORT_WAV), file);
+    setStatus(st);
+}
+
+// PSPSND: stage one replacement (WAV -> mono 16-bit -> original rate -> PS-ADPCM).
+// PSPBGM: stage one complete ATRAC3+ track.
+void doReplace(HWND hwnd) {
+    flushNote();
+    const int r = selRow();
+    if (r < 0 || r >= (int)g_rows.size()) {
+        MessageBoxW(hwnd, T(ipsaudio::S_SELECT_FIRST), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
+        return;
+    }
+    std::string err;
+    if (g_kind == KIND_BGM) {
+        wchar_t file[MAX_PATH] = L"";
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = filter_at3();
+        ofn.lpstrFile = file;
+        ofn.nMaxFile = MAX_PATH;
+        if (!GetOpenFileNameW(&ofn)) return;
+        const int idx = g_rows[r].first;
+        const ipsaudio::BgmTrack* before = g_bg.track(idx);
+        const size_t old_size = before ? before->size : 0;
+        if (!g_bg.replace(idx, narrow(file), &err)) {
+            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
+            return;
+        }
+        fillList();
+        const ipsaudio::BgmTrack* after = g_bg.track(idx);
+        wchar_t st[600];
+        swprintf(st, 600, T(ipsaudio::S_ST_BGM_STAGED), idx, old_size, after ? after->size : (size_t)0,
+                 (unsigned)old_size);
+        setStatus(st);
         return;
     }
     wchar_t file[MAX_PATH] = L"";
@@ -284,28 +653,75 @@ void doReplace(HWND hwnd) {
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH;
     if (!GetOpenFileNameW(&ofn)) return;
-    std::string err;
-    ipsnd::StageInfo si;
+    ipsaudio::StageInfo si;
     if (!g_ps.stage_wav(g_rows[r].first, g_rows[r].second, narrow(file), &si, &err)) {
-        MessageBoxW(hwnd, widen(err).c_str(), T(ipsnd::S_TITLE_REPLACEFAIL), MB_ICONERROR);
+        MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
         return;
     }
     fillList();
     wchar_t st[700];
-    swprintf(st, 700, T(ipsnd::S_ST_STAGED_ONE), g_rows[r].first, g_rows[r].second, si.src_rate,
+    swprintf(st, 700, T(ipsaudio::S_ST_STAGED_ONE), g_rows[r].first, g_rows[r].second, si.src_rate,
              si.src_channels, si.src_bits, si.dst_rate, si.src_frames, si.dst_frames, si.raw_bytes,
              si.old_bytes);
     setStatus(st);
 }
 
-// Everything staged so far is written in one pass: rebuild index -> write -> reload.
-void doApply(HWND hwnd) {
-    if (g_ps.sections.empty()) return;
-    if (!g_ps.pending()) {
-        MessageBoxW(hwnd, T(ipsnd::S_ERR_NOPENDING), T(ipsnd::S_TIP), MB_ICONINFORMATION);
+void doSaveNote(HWND hwnd) {
+    flushNote();
+    wchar_t st[600];
+    if (g_selA < 0) {
+        MessageBoxW(hwnd, T(ipsaudio::S_SELECT_FIRST), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
         return;
     }
-    wchar_t file[MAX_PATH] = L"PSPSND_mod.BIN";
+    std::wstring text = g_notes.get(g_selKind.c_str(), g_selA, g_selB);
+    swprintf(st, 600, T(ipsaudio::S_ST_NOTE_SAVED), text.empty() ? L"" : text.c_str());
+    fillList();
+    setStatus(st);
+}
+
+void doSaveLoop(HWND hwnd) {
+    flushNote();
+    const int r = selRow();
+    if (r < 0 || r >= (int)g_rows.size() || g_kind != KIND_BGM) return;
+    const int idx = g_rows[r].first;
+    const ipsaudio::BgmTrack* t = g_bg.track(idx);
+    if (!t || !t->has_smpl) {
+        MessageBoxW(hwnd, T(ipsaudio::S_TITLE_LOOPFAIL), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
+        return;
+    }
+    wchar_t sbuf[32] = L"", ebuf[32] = L"";
+    GetWindowTextW(g_loopStartEdit, sbuf, 32);
+    GetWindowTextW(g_loopEndEdit, ebuf, 32);
+    const long long s = _wtoi64(sbuf);
+    const long long e = _wtoi64(ebuf);
+    std::string err;
+    if (s < 0 || e < 0 || s > e || e >= (long long)t->total_samples) {
+        wchar_t msg[400];
+        swprintf(msg, 400, T(ipsaudio::S_ST_LOOP_BAD), (int)t->total_samples);
+        MessageBoxW(hwnd, msg, T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
+        return;
+    }
+    if (!g_bg.set_loop(idx, (std::uint32_t)s, (std::uint32_t)e, &err)) {
+        MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
+        return;
+    }
+    fillList();
+    wchar_t st[300];
+    swprintf(st, 300, T(ipsaudio::S_ST_LOOP_SAVED), (int)s, (int)e);
+    setStatus(st);
+}
+
+// Everything staged so far is written in one pass: rebuild index -> write -> reload.
+void doApply(HWND hwnd) {
+    flushNote();
+    if (g_kind == KIND_NONE) return;
+    if (!pendingCount()) {
+        MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOPENDING), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
+        return;
+    }
+    const bool bgm = (g_kind == KIND_BGM);
+    wchar_t file[MAX_PATH] = L"";
+    wcscpy(file, bgm ? L"PSPBGM_mod.BIN" : L"PSPSND_mod.BIN");
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
@@ -314,34 +730,45 @@ void doApply(HWND hwnd) {
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"BIN";
     if (!GetSaveFileNameW(&ofn)) return;
-    size_t n = g_ps.pending();
-    size_t bytes = 0;
+    const size_t n = pendingCount();
     std::string err;
     PlaySoundW(nullptr, nullptr, 0);
-    if (!g_ps.commit(narrow(file), &bytes, &err)) {
-        MessageBoxW(hwnd, widen(err).c_str(), T(ipsnd::S_TITLE_APPLYFAIL), MB_ICONERROR);
+    bool ok = false;
+    size_t bytes = 0;
+    if (bgm) {
+        ok = g_bg.commit(narrow(file), &err);
+        bytes = g_bg.bytes().size();
+    } else {
+        ok = g_ps.commit(narrow(file), &bytes, &err);
+    }
+    if (!ok) {
+        MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_APPLYFAIL), MB_ICONERROR);
         fillList();
         return;
     }
+    // Labels belong to the file that was just written.
+    g_notes.save(narrow(file));
     fillList();
     wchar_t st[600];
-    swprintf(st, 600, T(ipsnd::S_ST_APPLIED), (int)n, file, bytes);
+    swprintf(st, 600, T(ipsaudio::S_ST_APPLIED), (int)n, file, bytes);
     setStatus(st);
 }
 
 void doRevert(HWND hwnd) {
-    size_t n = g_ps.pending();
+    flushNote();
+    const size_t n = pendingCount();
     if (!n) {
-        MessageBoxW(hwnd, T(ipsnd::S_ERR_NOPENDING), T(ipsnd::S_TIP), MB_ICONINFORMATION);
+        MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOPENDING), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
         return;
     }
     wchar_t q[256];
-    swprintf(q, 256, T(ipsnd::S_CONFIRM_DISCARD), (int)n);
-    if (MessageBoxW(hwnd, q, T(ipsnd::S_TITLE_CONFIRM), MB_ICONWARNING | MB_YESNO) != IDYES) return;
+    swprintf(q, 256, T(ipsaudio::S_CONFIRM_DISCARD), (int)n);
+    if (MessageBoxW(hwnd, q, T(ipsaudio::S_TITLE_CONFIRM), MB_ICONWARNING | MB_YESNO) != IDYES) return;
     g_ps.clear_pending();
+    g_bg.clear_pending();
     fillList();
     wchar_t st[256];
-    swprintf(st, 256, T(ipsnd::S_ST_DISCARDED), (int)n);
+    swprintf(st, 256, T(ipsaudio::S_ST_DISCARDED), (int)n);
     setStatus(st);
 }
 
@@ -350,27 +777,37 @@ HWND makeButton(HWND hwnd, int id, const wchar_t* text) {
                            hwnd, (HMENU)(INT_PTR)id, nullptr, nullptr);
 }
 
+HWND makeEdit(HWND hwnd, int id) {
+    return CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                           WS_CHILD | WS_VISIBLE | ES_AUTOHSCROLL | ES_LEFT, 0, 0, 0, 0, hwnd,
+                           (HMENU)(INT_PTR)id, nullptr, nullptr);
+}
+
+void applyKindLabels(HWND hwnd) {
+    const bool bgm = (g_kind == KIND_BGM);
+    SetWindowTextW(GetDlgItem(hwnd, 1001), T(ipsaudio::S_OPEN));
+    SetWindowTextW(GetDlgItem(hwnd, 1004), T(bgm ? ipsaudio::S_EXPORT_AT3 : ipsaudio::S_EXPORT));
+    SetWindowTextW(GetDlgItem(hwnd, 1005), T(bgm ? ipsaudio::S_REPLACE_AT3 : ipsaudio::S_REPLACE));
+}
+
 void applyLang(HWND hwnd) {
-    ipsnd::ui_font_refresh();
-    SetWindowTextW(GetDlgItem(hwnd, 1001), T(ipsnd::S_OPEN));
-    SetWindowTextW(GetDlgItem(hwnd, 1002), T(ipsnd::S_PLAY));
-    SetWindowTextW(GetDlgItem(hwnd, 1003), T(ipsnd::S_STOP));
-    SetWindowTextW(GetDlgItem(hwnd, 1004), T(ipsnd::S_EXPORT));
-    SetWindowTextW(GetDlgItem(hwnd, 1005), T(ipsnd::S_REPLACE));
-    SetWindowTextW(GetDlgItem(hwnd, 1010), T(ipsnd::S_APPLY));
-    SetWindowTextW(GetDlgItem(hwnd, 1011), T(ipsnd::S_REVERT));
-    SetWindowTextW(GetDlgItem(hwnd, 1008), T(ipsnd::S_LOG));
-    setColumnText(0, T(S_COL_ORD), kColWidths[0]);
-    setColumnText(1, T(S_COL_SEG), kColWidths[1]);
-    setColumnText(2, T(S_COL_IDX), kColWidths[2]);
-    setColumnText(3, T(S_COL_RATE), kColWidths[3]);
-    setColumnText(4, T(S_COL_BYTES), kColWidths[4]);
-    setColumnText(5, T(S_COL_DUR), kColWidths[5]);
-    setColumnText(6, T(S_COL_STATE), kColWidths[6]);
-    ipsnd::ui_font_apply(hwnd);
+    ipsaudio::ui_font_refresh();
+    applyKindLabels(hwnd);
+    SetWindowTextW(GetDlgItem(hwnd, 1002), T(ipsaudio::S_PLAY));
+    SetWindowTextW(GetDlgItem(hwnd, 1003), T(ipsaudio::S_STOP));
+    SetWindowTextW(GetDlgItem(hwnd, 1012), T(ipsaudio::S_EXPORT_WAV));
+    SetWindowTextW(GetDlgItem(hwnd, 1010), T(ipsaudio::S_APPLY));
+    SetWindowTextW(GetDlgItem(hwnd, 1011), T(ipsaudio::S_REVERT));
+    SetWindowTextW(GetDlgItem(hwnd, 1008), T(ipsaudio::S_LOG));
+    SetWindowTextW(GetDlgItem(hwnd, 1021), T(ipsaudio::S_NOTE_SAVE));
+    SetWindowTextW(GetDlgItem(hwnd, 1025), T(ipsaudio::S_LOOP_SAVE));
+    SetWindowTextW(g_noteLabel, T(ipsaudio::S_NOTE));
+    SetWindowTextW(g_loopStartLabel, T(ipsaudio::S_LOOP_START));
+    SetWindowTextW(g_loopEndLabel, T(ipsaudio::S_LOOP_END));
+    ipsaudio::ui_font_apply(hwnd);
     layout(hwnd);
-    if (g_ps.sections.empty()) {
-        setStatus(T(ipsnd::S_NOFILE));
+    if (g_kind == KIND_NONE) {
+        setStatus(T(ipsaudio::S_NOFILE));
     } else {
         fillList();
     }
@@ -380,48 +817,66 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
             g_hwnd = hwnd;
-            makeButton(hwnd, 1001, T(ipsnd::S_OPEN));
-            makeButton(hwnd, 1002, T(ipsnd::S_PLAY));
-            makeButton(hwnd, 1003, T(ipsnd::S_STOP));
-            makeButton(hwnd, 1004, T(ipsnd::S_EXPORT));
-            makeButton(hwnd, 1005, T(ipsnd::S_REPLACE));
-            makeButton(hwnd, 1010, T(ipsnd::S_APPLY));
-            makeButton(hwnd, 1011, T(ipsnd::S_REVERT));
-            makeButton(hwnd, 1008, T(ipsnd::S_LOG));
+            makeButton(hwnd, 1001, T(ipsaudio::S_OPEN));
+            makeButton(hwnd, 1002, T(ipsaudio::S_PLAY));
+            makeButton(hwnd, 1003, T(ipsaudio::S_STOP));
+            makeButton(hwnd, 1004, T(ipsaudio::S_EXPORT));
+            makeButton(hwnd, 1012, T(ipsaudio::S_EXPORT_WAV));
+            makeButton(hwnd, 1005, T(ipsaudio::S_REPLACE));
+            makeButton(hwnd, 1010, T(ipsaudio::S_APPLY));
+            makeButton(hwnd, 1011, T(ipsaudio::S_REVERT));
+            makeButton(hwnd, 1008, T(ipsaudio::S_LOG));
+            ShowWindow(GetDlgItem(hwnd, 1012), SW_HIDE);
             g_langBox = CreateWindowExW(0, L"COMBOBOX", L"",
                                         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0,
                                         0, hwnd, (HMENU)(INT_PTR)kLangComboId, nullptr, nullptr);
             SendMessageW(g_langBox, CB_ADDSTRING, 0, (LPARAM)L"简体中文");
             SendMessageW(g_langBox, CB_ADDSTRING, 0, (LPARAM)L"English");
             SendMessageW(g_langBox, CB_ADDSTRING, 0, (LPARAM)L"日本語");
-            SendMessageW(g_langBox, CB_SETCURSEL, (WPARAM)ipsnd::get_lang(), 0);
+            SendMessageW(g_langBox, CB_SETCURSEL, (WPARAM)ipsaudio::get_lang(), 0);
+
             g_hint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
                                      hwnd, nullptr, nullptr, nullptr);
+            g_noteLabel = CreateWindowExW(0, L"STATIC", T(ipsaudio::S_NOTE), WS_CHILD | WS_VISIBLE,
+                                          0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
+            g_noteEdit = makeEdit(hwnd, 1020);
+            makeButton(hwnd, 1021, T(ipsaudio::S_NOTE_SAVE));
+            g_loopStartLabel =
+                CreateWindowExW(0, L"STATIC", T(ipsaudio::S_LOOP_START), WS_CHILD, 0, 0, 0, 0, hwnd,
+                                nullptr, nullptr, nullptr);
+            g_loopEndLabel =
+                CreateWindowExW(0, L"STATIC", T(ipsaudio::S_LOOP_END), WS_CHILD, 0, 0, 0, 0, hwnd,
+                                nullptr, nullptr, nullptr);
+            g_loopStartEdit = makeEdit(hwnd, 1023);
+            g_loopEndEdit = makeEdit(hwnd, 1024);
+            makeButton(hwnd, 1025, T(ipsaudio::S_LOOP_SAVE));
+            ShowWindow(g_loopStartLabel, SW_HIDE);
+            ShowWindow(g_loopEndLabel, SW_HIDE);
+            ShowWindow(g_loopStartEdit, SW_HIDE);
+            ShowWindow(g_loopEndEdit, SW_HIDE);
+            ShowWindow(GetDlgItem(hwnd, 1025), SW_HIDE);
+            // Digits only in the loop fields.
+            for (int id : {1023, 1024}) {
+                SendMessageW(GetDlgItem(hwnd, id), EM_SETLIMITTEXT, 12, 0);
+            }
+            SendMessageW(g_noteEdit, EM_SETLIMITTEXT, 512, 0);
+
             g_list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
                                      WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL, 0, 0, 0, 0,
                                      hwnd, nullptr, nullptr, nullptr);
             ListView_SetExtendedListViewStyle(
                 g_list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
-            const wchar_t* cols[kNumCols] = {T(S_COL_ORD),  T(S_COL_SEG),   T(S_COL_IDX),
-                                             T(S_COL_RATE), T(S_COL_BYTES), T(S_COL_DUR),
-                                             T(S_COL_STATE)};
-            for (int i = 0; i < kNumCols; ++i) {
-                LVCOLUMNW c{};
-                c.mask = LVCF_TEXT | LVCF_WIDTH;
-                c.pszText = (LPWSTR)cols[i];
-                c.cx = kColWidths[i];
-                ListView_InsertColumn(g_list, i, &c);
-            }
-            g_status = CreateWindowExW(0, STATUSCLASSNAMEW, T(ipsnd::S_NOFILE), WS_CHILD | WS_VISIBLE,
+            rebuildColumns();
+            g_status = CreateWindowExW(0, STATUSCLASSNAMEW, T(ipsaudio::S_NOFILE), WS_CHILD | WS_VISIBLE,
                                        0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
-            ipsnd::ui_font_apply(hwnd);
+            ipsaudio::ui_font_apply(hwnd);
             layout(hwnd);
             return 0;
         }
         case WM_GETMINMAXINFO: {
             auto* mm = (MINMAXINFO*)lp;
             mm->ptMinTrackSize.x = 1120;
-            mm->ptMinTrackSize.y = 420;
+            mm->ptMinTrackSize.y = 460;
             return 0;
         }
         case WM_SIZE:
@@ -431,8 +886,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             if (LOWORD(wp) == kLangComboId && HIWORD(wp) == CBN_SELCHANGE) {
                 LRESULT sel = SendMessageW(g_langBox, CB_GETCURSEL, 0, 0);
                 if (sel >= 0 && sel <= 2) {
-                    ipsnd::set_lang((Lang)sel);
-                    ipsnd::save_pref(g_exePath.c_str());
+                    ipsaudio::set_lang((Lang)sel);
+                    ipsaudio::save_pref(g_exePath.c_str());
                     logf("gui: language -> %d", (int)sel);
                     applyLang(hwnd);
                 }
@@ -443,11 +898,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case 1002: doPlay(hwnd); break;
                 case 1003: doStop(); break;
                 case 1004: doExport(hwnd); break;
+                case 1012: doExportWav(hwnd); break;
                 case 1005: doReplace(hwnd); break;
                 case 1010: doApply(hwnd); break;
                 case 1011: doRevert(hwnd); break;
+                case 1021: doSaveNote(hwnd); break;
+                case 1025: doSaveLoop(hwnd); break;
                 case 1008: {
-                    std::wstring lp2 = widen(log_path());
+                    std::wstring lp2 = widen(ipsaudio::log_path());
                     logf("gui: user opened the log");
                     ShellExecuteW(nullptr, L"open", lp2.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                     break;
@@ -456,15 +914,73 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         case WM_NOTIFY: {
             auto* nm = (LPNMHDR)lp;
+            if (nm->idFrom == 0 && nm->code == LVN_ITEMCHANGED) {
+                auto* nv = (LPNMLISTVIEW)lp;
+                if ((nv->uChanged & LVIF_STATE) && (nv->uNewState & LVIS_SELECTED)) {
+                    updateEditors(false);
+                }
+                return 0;
+            }
             if (nm->idFrom == 0 && nm->code == NM_DBLCLK) doPlay(hwnd);
             return 0;
         }
         case WM_DESTROY:
+            flushNote();
             PlaySoundW(nullptr, nullptr, 0);
+            if (!g_playFile.empty()) DeleteFileW(g_playFile.c_str());
             PostQuitMessage(0);
             return 0;
     }
     return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+
+// Prints the live UI state (columns, first rows, editors) so the layout can be
+// verified without looking at a screenshot.  Everything is converted to UTF-8 by
+// hand: MSVCRT printf does not print wide CJK text under the default C locale.
+void dumpUi(const wchar_t* file) {
+    auto u8 = [](const wchar_t* w) { return ipsaudio::wide_to_utf8(w ? std::wstring(w) : std::wstring()); };
+    const char* kind = "?";
+    if (g_kind == KIND_SND) kind = "PSPSND";
+    if (g_kind == KIND_BGM) kind = "PSPBGM";
+    std::printf("file   %s\nkind   %s\nrows   %d\n", u8(file).c_str(), kind, (int)g_rows.size());
+    for (int i = 0; i < g_numCols; ++i) {
+        LVCOLUMNW c{};
+        wchar_t hdr[128] = L"";
+        c.mask = LVCF_TEXT;
+        c.pszText = hdr;
+        c.cchTextMax = 128;
+        SendMessageW(g_list, LVM_GETCOLUMNW, (WPARAM)i, (LPARAM)&c);
+        std::printf("col%-2d  %-16s w=%d\n", i, u8(hdr).c_str(),
+                    (int)SendMessageW(g_list, LVM_GETCOLUMNWIDTH, i, 0));
+    }
+    for (int r = 0; r < 4 && r < (int)g_rows.size(); ++r) {
+        std::string line;
+        for (int i = 0; i < g_numCols; ++i) {
+            wchar_t buf[256] = L"";
+            ListView_GetItemText(g_list, r, i, buf, 256);
+            line += u8(buf);
+            line += " | ";
+        }
+        std::printf("row%-2d  %s\n", r, line.c_str());
+    }
+    wchar_t note[512] = L"", ls[32] = L"", le[32] = L"";
+    GetWindowTextW(g_noteEdit, note, 512);
+    GetWindowTextW(g_loopStartEdit, ls, 32);
+    GetWindowTextW(g_loopEndEdit, le, 32);
+    std::printf("note   [%s] vis=%d\n", u8(note).c_str(), (int)IsWindowVisible(g_noteEdit));
+    std::printf("loop   [%s .. %s] vis=%d enabled=%d\n", u8(ls).c_str(), u8(le).c_str(),
+                (int)IsWindowVisible(g_loopStartEdit), (int)IsWindowEnabled(g_loopStartEdit));
+    const wchar_t* btns[] = {L"open", L"play", L"stop", L"export", L"exportwav", L"replace",
+                             L"apply", L"revert", L"log", L"notesave", L"loopsave"};
+    const int idsB[] = {1001, 1002, 1003, 1004, 1012, 1005, 1010, 1011, 1008, 1021, 1025};
+    for (int i = 0; i < 11; ++i) {
+        wchar_t t[128] = L"";
+        HWND b = GetDlgItem(g_hwnd, idsB[i]);
+        if (b) GetWindowTextW(b, t, 128);
+        std::printf("btn %-10s [%s] vis=%d\n", btns[i], u8(t).c_str(),
+                    b ? (int)IsWindowVisible(b) : -1);
+    }
 }
 
 bool saveShot(HWND hwnd, const wchar_t* path) {
@@ -512,11 +1028,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         char exe[MAX_PATH] = {0};
         GetModuleFileNameA(nullptr, exe, MAX_PATH);
         g_exePath = exe;
-        log_init(exe);
-        ipsnd::load_pref(exe);
-        ipsnd::ui_font_init(exe);
+        ipsaudio::log_init(exe);
+        ipsaudio::load_pref(exe);
+        ipsaudio::ui_font_init(exe);
         logf("gui: start, argv=%ls", GetCommandLineW());
-        logf("gui: language=%d face=%ls", (int)ipsnd::get_lang(), ipsnd::ui_font_face_name());
+        logf("gui: language=%d face=%ls", (int)ipsaudio::get_lang(), ipsaudio::ui_font_face_name());
     }
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES};
     InitCommonControlsEx(&icc);
@@ -527,11 +1043,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         for (int i = 0; i < argc; ++i) args.push_back(argv[i]);
         LocalFree(argv);
     }
+    for (size_t i = 1; i + 1 < args.size(); ++i) {
+        if (args[i] == L"--ffmpeg") g_ffmpeg = narrow(args[i + 1]);
+    }
     std::wstring shotPath;
     std::wstring openPath;
     bool fontcheck = false;
+    bool uiProbe = false;
     for (size_t i = 1; i < args.size(); ++i) {
         if (args[i] == L"--fontcheck") fontcheck = true;
+        if (args[i] == L"--uiprobe") uiProbe = true;
     }
     if (fontcheck) {
         // Prints which face each language actually gets and how it measures, so the
@@ -547,9 +1068,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         };
         const wchar_t* probe = L"魔法禁书目录 Test 0123 テスト";
         for (int li = 0; li < 3; ++li) {
-            ipsnd::set_lang((Lang)li);
-            ipsnd::ui_font_refresh();
-            HFONT f = ipsnd::ui_font();
+            ipsaudio::set_lang((Lang)li);
+            ipsaudio::ui_font_refresh();
+            HFONT f = ipsaudio::ui_font();
             int w = f ? measure(f, probe) : -1;
             HDC dc = CreateCompatibleDC(nullptr);
             HGDIOBJ old = f ? SelectObject(dc, f) : nullptr;
@@ -558,15 +1079,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             if (f) SelectObject(dc, old);
             DeleteDC(dc);
             std::printf("lang=%d face=%ls height=%d width=%d oppo=%d\n", li, got,
-                        ipsnd::ui_font_height(), w, (int)ipsnd::ui_font_oppo_loaded());
+                        ipsaudio::ui_font_height(), w, (int)ipsaudio::ui_font_oppo_loaded());
         }
         return 0;
     }
     if (args.size() >= 3 && args[1] == L"--shot") {
         shotPath = args[2];
         if (args.size() >= 4) openPath = args[3];
-    } else if (args.size() >= 2) {
+    } else if (args.size() >= 2 && args[1][0] != L'-') {
         openPath = args[1];
+    }
+    for (size_t i = 1; i + 1 < args.size(); ++i) {
+        if (args[i] == L"--uiprobe") openPath = args[i + 1];
     }
 
     WNDCLASSEXW wc{};
@@ -575,23 +1099,58 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.hInstance = inst;
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
-    wc.lpszClassName = L"IndexPSPSNDEditorWnd";
+    wc.lpszClassName = L"IndexPSPAudioEditorWnd";
     wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
     RegisterClassExW(&wc);
 
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"IndexPSPSNDEditor", WS_OVERLAPPEDWINDOW,
-                                60, 50, 1200, 680, nullptr, nullptr, inst, nullptr);
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"IndexPSPAudioEditor", WS_OVERLAPPEDWINDOW,
+                                60, 50, 1240, 700, nullptr, nullptr, inst, nullptr);
     ShowWindow(hwnd, shotPath.empty() ? show : SW_SHOWNORMAL);
     UpdateWindow(hwnd);
 
     if (!openPath.empty()) {
+        std::string path = narrow(openPath);
+        Kind kind = sniff(path);
         std::string err;
-        if (g_ps.load(narrow(openPath), &err)) fillList();
+        if (kind == KIND_BGM) {
+            if (!g_bg.load(path, &err)) kind = KIND_NONE;
+        } else if (kind == KIND_SND) {
+            if (!g_ps.load(path, &err)) kind = KIND_NONE;
+        } else {
+            if (g_bg.load(path, &err)) {
+                kind = KIND_BGM;
+            } else if (g_ps.load(path, &err)) {
+                kind = KIND_SND;
+            }
+        }
+        if (kind != KIND_NONE) {
+            g_kind = kind;
+            g_notes.load(kind == KIND_BGM ? g_bg.path() : g_ps.path);
+            const BOOL bgm = (g_kind == KIND_BGM);
+            for (int id : {1012, 1023, 1024, 1025}) {
+                ShowWindow(GetDlgItem(hwnd, id), bgm ? SW_SHOW : SW_HIDE);
+            }
+            ShowWindow(g_loopStartLabel, bgm ? SW_SHOW : SW_HIDE);
+            ShowWindow(g_loopEndLabel, bgm ? SW_SHOW : SW_HIDE);
+            if (bgm && g_ffmpeg.empty()) g_ffmpeg = Psbgm::find_ffmpeg(g_exePath);
+            layout(hwnd);
+            fillList();
+        }
     }
-
+    if (uiProbe) {
+        if (!g_rows.empty()) selectRow(0);
+        UpdateWindow(hwnd);
+        dumpUi(openPath.empty() ? L"" : openPath.c_str());
+        DestroyWindow(hwnd);
+        return 0;
+    }
     if (!shotPath.empty()) {
+        // Select the first row so the note editor shows real content in the shot.
+        if (!g_rows.empty()) selectRow(0);
+        UpdateWindow(hwnd);
         RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
         Sleep(250);
+        if (uiProbe) dumpUi(openPath.empty() ? L"" : openPath.c_str());
         saveShot(hwnd, shotPath.c_str());
         DestroyWindow(hwnd);
         return 0;

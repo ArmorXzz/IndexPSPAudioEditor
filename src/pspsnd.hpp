@@ -1,4 +1,4 @@
-// IndexPSPSNDEditor - PSPSND (PSP SOUND) container, pure C++17, no dependencies.
+// IndexPSPAudioEditor - PSPSND (PSP SOUND) container, pure C++17, no dependencies.
 #pragma once
 #include <cstdint>
 #include <cstddef>
@@ -7,7 +7,7 @@
 #include <map>
 #include <utility>
 
-namespace ipsnd {
+namespace ipsaudio {
 
 struct Sample {
     int seg = 0;
@@ -129,4 +129,4 @@ public:
 // Also appended to the run log, so a user can send either one.
 std::string diag_report(const std::string& path);
 
-}  // namespace ipsnd
+}  // namespace ipsaudio

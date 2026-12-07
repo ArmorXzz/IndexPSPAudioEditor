@@ -1,9 +1,11 @@
-# IndexPSPSNDEditor
+# IndexPSPAudioEditor
 
-PSPSND (`PSP SOUND`) inspector / editor for *Toaru Majutsu no Index PSP*.
+Audio inspector / editor for *Toaru Majutsu no Index PSP*: **PSPSND** (`PSP SOUND`) sound effects
+and voices, plus **PSPBGM** background music (ATRAC3plus inside RIFF, with loop points).
 Single `.exe`, no runtime dependencies.
 
-![GUI](docs/img/gui_zh.png)
+![PSPSND](docs/img/gui_snd_zh.png)
+![PSPBGM](docs/img/gui_bgm_zh.png)
 
 ## Features
 
@@ -24,8 +26,38 @@ Single `.exe`, no runtime dependencies.
 - Save the modified container
 - `VAGp` wrap/unwrap for cross-checking in MFAudio / PSound
 - `check` validates every section and sample (past-end detection, content-length/audio-base invariants)
-- Runtime language switch: 简体中文 / English / 日本語, persisted in `IndexPSPSNDEditor.ini`
-- Detailed run log next to the exe (`IndexPSPSNDEditor.log`), plus a `diag` command
+- Runtime language switch: 简体中文 / English / 日本語, persisted in `IndexPSPAudioEditor.ini`
+- Detailed run log next to the exe (`IndexPSPAudioEditor.log`), plus a `diag` command
+
+### PSPBGM (background music)
+
+The same window opens `PSPBGM.BIN` — recognised by content as well — and switches to a music view:
+
+- 40 tracks, each a complete RIFF/WAVE ATRAC3plus file; per-track sample rate, duration, sample
+  count, loop start and loop length are listed
+- **Loop points can be edited** (`循环起点` / `循环终点`, in *music* coordinates, i.e. the same numbers
+  `at3tool -loop S E` takes). The editor writes them into the RIFF `smpl` chunk through
+  `loop = music + fact[1]`, so the game's `sceAtracSetLoopNum(-1)` keeps working and loops the new
+  region — no EBOOT change needed
+- **Preview** decodes the track with `ffmpeg.exe` (put it next to the exe or pass `--ffmpeg`), then
+  plays the WAV; *Export AT3* writes the raw member, *Export WAV* writes a decoded WAV
+- **Replace** an AT3/AT9 member (it is validated: RIFF/WAVE + ATRAC3plus GUID + `fact` + `data`),
+  staged like PSPSND edits and written with a single rebuild of the container table
+- The container is rebuilt with the original layout rules, so **an unedited file re-packs
+  byte-identically** (`bgmrebuild` / `check` prove it)
+
+### Notes (备注)
+
+Every row — a PSPSND sample or a PSPBGM track — can carry a custom name. Notes are stored in a
+sidecar file next to the data file (`PSPSND.BIN.notes.txt`, UTF-8, tab separated), so they travel
+with the container and stay editable in a text editor. Notes are only written when changed.
+
+## Requirements
+
+- No runtime dependencies for PSPSND editing.
+- **`ffmpeg.exe`** is required for PSPBGM *preview* and *Export WAV* (ATRAC3plus decoding). Put it
+  next to the exe, or pass `--ffmpeg <path>`. AT3 replacement, loop editing and container rebuild
+  work without it.
 
 ## Fonts
 
@@ -44,7 +76,7 @@ See `fonts/OPPO Sans 4.0 License Notice.txt`.
 ## Build
 
 ```bat
-:: MinGW-w64 (w64devkit) — produces build\indexpspsnd.exe and build\indexpspsnd-gui.exe
+:: MinGW-w64 (w64devkit) — produces build\indexpspaudio.exe and build\indexpspaudio-gui.exe
 build_mingw.bat
 
 :: or MSVC
@@ -59,18 +91,32 @@ ctest --test-dir build -C Release
 ## CLI
 
 ```
-indexpspsnd check  PSPSND.BIN
-indexpspsnd list   PSPSND.BIN
-indexpspsnd dump   PSPSND.BIN --seg 5 --idx 1 -o out.wav
-indexpspsnd repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav -o mod.BIN   :: rebuilds if length differs
-indexpspsnd repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav --same -o mod.BIN   :: in place only
-indexpspsnd repl   PSPSND.BIN --seg 5 --idx 1 --silence -o mod.BIN
-indexpspsnd rebuild PSPSND.BIN -o canon.BIN       :: canonical relayout, no edits
-indexpspsnd vag    PSPSND.BIN --seg 5 --idx 1 -o sample.vag
-indexpspsnd diag   PSPSND.BIN                     :: diagnostics for a file that will not open
+indexpspaudio check  PSPSND.BIN
+indexpspaudio list   PSPSND.BIN
+indexpspaudio dump   PSPSND.BIN --seg 5 --idx 1 -o out.wav
+indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav -o mod.BIN   :: rebuilds if length differs
+indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav --same -o mod.BIN   :: in place only
+indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --silence -o mod.BIN
+indexpspaudio rebuild PSPSND.BIN -o canon.BIN       :: canonical relayout, no edits
+indexpspaudio vag    PSPSND.BIN --seg 5 --idx 1 -o sample.vag
+indexpspaudio diag   PSPSND.BIN                     :: diagnostics for a file that will not open
+
+indexpspaudio info       PSPBGM.BIN                 :: container kind + track count
+indexpspaudio bgmlist    PSPBGM.BIN [--json]        :: per-track rate / samples / loop points
+indexpspaudio bgmcheck   PSPBGM.BIN
+indexpspaudio bgmextract PSPBGM.BIN --idx 15 -o t15.at3
+indexpspaudio bgmwav     PSPBGM.BIN --idx 15 -o t15.wav [--ffmpeg ffmpeg.exe]
+indexpspaudio bgmloop    PSPBGM.BIN --idx 15 --start 26473 --end 202871 -o mod.BIN
+indexpspaudio bgmreplace PSPBGM.BIN --idx 15 --at3 new.at3 -o mod.BIN
+indexpspaudio bgmrebuild PSPBGM.BIN -o canon.BIN
+
+indexpspaudio notes      PSPSND.BIN               :: list notes for a container
+indexpspaudio note-set   PSPSND.BIN 5 1 "menu click"
+indexpspaudio note-get   PSPSND.BIN 5 1
+indexpspaudio note-set   PSPBGM.BIN 15 "battle theme"
 ```
 
-GUI: run `indexpspsnd-gui.exe`. *Replace* stages the WAV, *Apply and save* writes the rebuilt
+GUI: run `indexpspaudio-gui.exe`. *Replace* stages the WAV/AT3, *Apply and save* writes the rebuilt
 container once; *Discard edits* drops everything staged.
 
 ## Verified numbers
@@ -86,6 +132,11 @@ container once; *Discard edits* drops everything staged.
 | staged edits | 44.1 kHz stereo WAV → same rate as target, original duration ±2% |
 | real-audio import | 44.1 kHz stereo → 22.045 kHz PS-ADPCM, **14.0 dB** SNR vs source |
 | encode→decode round-trip SNR | 21.2 dB fixed predictor, **46.9 dB** with per-frame search |
+| real `PSPBGM.BIN` | 22,953,984 bytes, **40 tracks**, `bgmcheck` clean |
+| PSPBGM re-pack | unedited rebuild is **byte-identical** to the original |
+| PSPBGM loop edit | diffs only the 2 loop fields; neighbours and size untouched |
+| PSPBGM AT3 replace | identical image → byte-identical output |
+| core + BGM tests | `test_core` all green, `bgm_test` **55 checks / 0 failed** |
 
 ## Format notes
 
@@ -104,6 +155,23 @@ container once; *Discard edits* drops everything staged.
 - A terminator frame `00 07` + 14 × `0x77` follows the audio of a sample; it is never decoded
   (it would be full-scale noise) and is regenerated on write
 
+### PSPBGM format notes
+
+- Header `0x14` bytes LE: `count / chunk(2048) / scale(16) / shift(18) / mask(0x3FFFF)`;
+  `member_off = (entry >> 18) * 2048`, `member_cap = (entry & 0x3FFFF) * 16`
+- Each member is a complete RIFF/WAVE file: `fmt ` (52 B, `0xFFFE` extensible, GUID
+  `{E923AABF-CB58-4471-A119-FFFA01E4CE62}` = ATRAC3plus, block align 744 = 2048 samples) →
+  `fact` → `smpl` → `data`
+- `fact` = `(total_samples, bias)`; `smpl` loop is **(start, end) inclusive** in *decoded* coordinates:
+  `start = music_start + bias`, `end = music_end + bias`. Hence
+  **`music = smpl − fact[1]`** — the bias is inserted by the Sony encoder and varies per encode
+  (2048…4042 on this game), so it must be subtracted when reading and added when writing
+- 11 / 14 / 16 have no `smpl` (play once); the rest loop. Tracks 15/29/30/35–39 are the same BGM,
+  12 ≡ 13 and 25 ≡ 34
+- Layout rule (exact for all 40 tracks): first slot at `align2048(0x14 + 4*(count+1))`, next slot at
+  `align2048(off + align16(riff_size+8))`, file length `align2048(last off + cap)` — this is what
+  makes an unedited rebuild byte-identical
+
 ## Known limitations
 
 1. Sections 2 and 4 contain records whose `off + size` slightly passes the section end; they are filtered
@@ -113,9 +181,13 @@ container once; *Discard edits* drops everything staged.
 4. `check` counts a sample as a *record*, so the GUI row count equals the record count
 5. Re-encoding is lossy: every pass over the same sample degrades it slightly, so keep the original
    `PSPSND.BIN` around and re-edit from it rather than editing an edited file
+6. PSPBGM preview / WAV export need `ffmpeg.exe`; the AT3 codec itself has no decoder in this tool
+7. `fact[1]` (the loop bias) is produced inside the Sony encoder; the editor only reads it and
+   applies `music = smpl − bias`. A replaced AT3 brings its own bias with it
 
 An earlier Python prototype lives on the `python-legacy` branch (not used by the editor).
 
 ## Credits
 
-Format cross-checked against `MFAudio.exe` (UPX-unpacked; decoder at `0x402110`) and `PSound.exe`.
+Format cross-checked against `MFAudio.exe` (UPX-unpacked; decoder at `0x402110`), `PSound.exe`, and
+`at3tool.exe` (SCEI ATRAC3plus Codec Tool 2.0.0.0) for the ATRAC3plus loop/bias behaviour.
