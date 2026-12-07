@@ -1,6 +1,8 @@
 // Minimal runtime localisation table (zh-Hans / en / ja) with English fallback.
 #pragma once
 
+#include <string>
+
 namespace ipsaudio {
 
 enum Lang { LANG_ZH = 0, LANG_EN = 1, LANG_JA = 2 };
@@ -88,6 +90,10 @@ enum StrId {
     S_FILTER_AT3,
     S_NOTE_HINT_BGM,
     S_REPLACE_AT3,
+    S_ST_PLAYFAIL,
+    S_TITLE_DECODER,
+    S_PICK_DECODER,
+    S_DECODER_SAVED,
     S_COUNT
 };
 
@@ -98,5 +104,8 @@ void set_lang(Lang lang);
 Lang detect_lang();                       // from the Windows UI language
 void load_pref(const char* exePath);      // IndexPSPAudioEditor.ini next to the exe
 void save_pref(const char* exePath);
+// Extra keys in the same ini file (for example "decoder").
+std::string pref_get(const char* exePath, const char* key);
+void pref_set(const char* exePath, const char* key, const std::string& value);
 
 }  // namespace ipsaudio
