@@ -63,7 +63,8 @@ std::vector<std::pair<int, int>> g_rows;  // (segment|track, sample index or -1)
 std::vector<char> g_playBuf;              // must stay alive while playing
 std::wstring g_playFile;                  // BGM preview file, deleted on exit
 std::string g_exePath;
-std::string g_ffmpeg;
+std::string exeDir();   // directory of the executable (for tool lookup)
+ipsaudio::Psbgm::Decoder g_decoder;   // ATRAC3+ backend (ffmpeg or at3tool)
 
 // The note currently shown in the edit box, so a selection change knows what to
 // write back (and whether anything has to be written at all).
@@ -460,7 +461,9 @@ void doOpen(HWND hwnd) {
     ShowWindow(g_loopEndLabel, bgm ? SW_SHOW : SW_HIDE);
     ShowWindow(g_loopEndEdit, bgm ? SW_SHOW : SW_HIDE);
     ShowWindow(GetDlgItem(hwnd, 1025), bgm ? SW_SHOW : SW_HIDE);
-    if (bgm && g_ffmpeg.empty()) g_ffmpeg = Psbgm::find_ffmpeg(g_exePath);
+    if (bgm && !g_decoder.ok()) {
+        g_decoder = Psbgm::find_decoder(exeDir(), ipsaudio::pref_get(g_exePath.c_str(), "decoder"));
+    }
     ipsaudio::ui_font_apply(hwnd);
     applyKindLabels(hwnd);
     layout(hwnd);
@@ -477,6 +480,45 @@ void doOpen(HWND hwnd) {
 
 int selRow() { return ListView_GetNextItem(g_list, -1, LVNI_SELECTED); }
 
+// Resolves the ATRAC3+ decoder: ini value first, then a search, then (when
+// interactive) a file picker whose choice is remembered in the ini file.
+std::string exeDir() {
+    const std::size_t p = g_exePath.find_last_of("\\/");
+    return p == std::string::npos ? std::string(".") : g_exePath.substr(0, p);
+}
+
+ipsaudio::Psbgm::Decoder ensureDecoder(HWND hwnd, bool interactive) {
+    if (g_decoder.ok()) return g_decoder;
+    const std::string pref = ipsaudio::pref_get(g_exePath.c_str(), "decoder");
+    g_decoder = ipsaudio::Psbgm::find_decoder(exeDir(), pref);
+    if (g_decoder.ok() || !interactive) {
+        if (g_decoder.ok()) logf("decoder: %s", g_decoder.path.c_str());
+        return g_decoder;
+    }
+    if (MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOFFMPEG), T(ipsaudio::S_TITLE_DECODER),
+                    MB_ICONQUESTION | MB_OKCANCEL) != IDOK) {
+        return g_decoder;
+    }
+    wchar_t file[MAX_PATH] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = L"Decoder (*.exe)\0*.exe\0All files (*.*)\0*.*\0\0";
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = T(ipsaudio::S_PICK_DECODER);
+    ofn.Flags = OFN_FILEMUSTEXIST | OFN_PATHMUSTEXIST;
+    if (!GetOpenFileNameW(&ofn)) return g_decoder;
+    g_decoder.path = narrow(file);
+    g_decoder.kind = ipsaudio::Psbgm::kind_of(g_decoder.path);
+    ipsaudio::pref_set(g_exePath.c_str(), "decoder", g_decoder.path);
+    logf("decoder: user picked %s", g_decoder.path.c_str());
+    wchar_t st[512];
+    swprintf(st, 512, T(ipsaudio::S_DECODER_SAVED), file);
+    setStatus(st);
+    return g_decoder;
+}
+
 void doPlay(HWND hwnd) {
     flushNote();
     const int r = selRow();
@@ -485,10 +527,8 @@ void doPlay(HWND hwnd) {
         return;
     }
     if (g_kind == KIND_BGM) {
-        if (g_ffmpeg.empty()) {
-            MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOFFMPEG), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
-            return;
-        }
+        const ipsaudio::Psbgm::Decoder dec = ensureDecoder(hwnd, true);
+        if (!dec.ok()) return;
         wchar_t tmp[MAX_PATH];
         GetTempPathW(MAX_PATH, tmp);
         wchar_t wav[MAX_PATH];
@@ -496,11 +536,15 @@ void doPlay(HWND hwnd) {
         g_playFile = wav;
         std::string err;
         const int idx = g_rows[r].first;
-        if (!g_bg.decode_wav(idx, g_ffmpeg, narrow(g_playFile), &err)) {
+        if (!g_bg.decode_wav(idx, dec, narrow(g_playFile), &err)) {
             MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
             return;
         }
-        PlaySoundW(g_playFile.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+        if (!PlaySoundW(g_playFile.c_str(), nullptr,
+                        SND_FILENAME | SND_ASYNC | SND_NODEFAULT)) {
+            setStatus(T(ipsaudio::S_ST_PLAYFAIL));
+            return;
+        }
         const ipsaudio::BgmTrack* t = g_bg.track(idx);
         wchar_t st[256];
         swprintf(st, 256, T(ipsaudio::S_ST_BGM_PLAYING), idx, t ? t->rate : 0,
@@ -519,7 +563,11 @@ void doPlay(HWND hwnd) {
     auto pcm = Pspsnd::decode(frames.data(), frames.size());
     auto wav = Pspsnd::wav_bytes(pcm, s->rate);
     g_playBuf.assign(wav.begin(), wav.end());
-    PlaySoundW((LPCWSTR)g_playBuf.data(), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
+    if (!PlaySoundW((LPCWSTR)g_playBuf.data(), nullptr,
+                     SND_MEMORY | SND_ASYNC | SND_NODEFAULT)) {
+        setStatus(T(ipsaudio::S_ST_PLAYFAIL));
+        return;
+    }
     wchar_t st[256];
     swprintf(st, 256, T(ipsaudio::S_ST_PLAYING), s->seg, s->index, s->rate,
              s->rate ? (double)pcm.size() / s->rate : 0.0);
@@ -586,11 +634,8 @@ void doExportWav(HWND hwnd) {
         MessageBoxW(hwnd, T(ipsaudio::S_SELECT_FIRST), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
         return;
     }
-    if (g_ffmpeg.empty()) g_ffmpeg = Psbgm::find_ffmpeg(g_exePath);
-    if (g_ffmpeg.empty()) {
-        MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOFFMPEG), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
-        return;
-    }
+    const ipsaudio::Psbgm::Decoder dec = ensureDecoder(hwnd, true);
+    if (!dec.ok()) return;
     wchar_t file[MAX_PATH];
     swprintf(file, MAX_PATH, L"track_%03d.wav", g_rows[r].first);
     OPENFILENAMEW ofn{};
@@ -602,7 +647,7 @@ void doExportWav(HWND hwnd) {
     ofn.lpstrDefExt = L"wav";
     if (!GetSaveFileNameW(&ofn)) return;
     std::string err;
-    if (!g_bg.decode_wav(g_rows[r].first, g_ffmpeg, narrow(file), &err)) {
+    if (!g_bg.decode_wav(g_rows[r].first, dec, narrow(file), &err)) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_EXPORTFAIL), MB_ICONERROR);
         return;
     }
@@ -1044,15 +1089,69 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         LocalFree(argv);
     }
     for (size_t i = 1; i + 1 < args.size(); ++i) {
-        if (args[i] == L"--ffmpeg") g_ffmpeg = narrow(args[i + 1]);
+        if (args[i] == L"--decoder" || args[i] == L"--ffmpeg") {
+            g_decoder.path = narrow(args[i + 1]);
+            g_decoder.kind = ipsaudio::Psbgm::kind_of(g_decoder.path);
+        }
     }
     std::wstring shotPath;
     std::wstring openPath;
     bool fontcheck = false;
     bool uiProbe = false;
+    const std::wstring previewTestFile =
+        (args.size() >= 3 && args[1] == L"--previewtest") ? args[2] : std::wstring();
+    const int previewTestIdx = (args.size() >= 4 && args[1] == L"--previewtest")
+                                   ? _wtoi(args[3].c_str())
+                                   : -1;
+    std::string g_err;
     for (size_t i = 1; i < args.size(); ++i) {
         if (args[i] == L"--fontcheck") fontcheck = true;
         if (args[i] == L"--uiprobe") uiProbe = true;
+    }
+    if (!previewTestFile.empty() && previewTestIdx >= 0) {
+        // Headless check of the "listen" pipeline: same code path as the
+        // Preview button (sniff -> decoder -> decode -> PlaySound).
+        const std::string file = narrow(previewTestFile);
+        if (sniff(file) != KIND_BGM) {
+            std::printf("preview: not a PSPBGM file\n");
+            return 2;
+        }
+        if (!g_bg.load(file, &g_err)) {
+            std::printf("preview: load failed: %s\n", g_err.c_str());
+            return 2;
+        }
+        const auto dec = ensureDecoder(nullptr, false);
+        if (!dec.ok()) {
+            std::printf("preview: no decoder\n");
+            return 3;
+        }
+        wchar_t tmp[MAX_PATH];
+        GetTempPathW(MAX_PATH, tmp);
+        std::wstring wav = std::wstring(tmp) + L"ipsaudio_preview.wav";
+        std::string err;
+        if (!g_bg.decode_wav(previewTestIdx, dec, narrow(wav), &err)) {
+            std::printf("preview: decode failed: %s\n", err.c_str());
+            return 4;
+        }
+        const int frames = [&] {
+            FILE* f = _wfopen(wav.c_str(), L"rb");
+            if (!f) return 0;
+            unsigned char h[44] = {0};
+            const size_t got = fread(h, 1, 44, f);
+            fclose(f);
+            if (got < 44) return 0;
+            const unsigned size = (unsigned)h[40] | ((unsigned)h[41] << 8) | ((unsigned)h[42] << 16) |
+                                  ((unsigned)h[43] << 24);
+            const unsigned ch = (unsigned)h[22] | ((unsigned)h[23] << 8);
+            return (int)(size / (2 * (ch ? ch : 1)));
+        }();
+        const BOOL started = PlaySoundW(wav.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
+        std::printf("preview: decoder=%s frames=%d PlaySound=%s\n", dec.path.c_str(), frames,
+                    started ? "ok" : "failed");
+        Sleep(600);
+        PlaySoundW(nullptr, nullptr, 0);
+        DeleteFileW(wav.c_str());
+        return started ? 0 : 5;
     }
     if (fontcheck) {
         // Prints which face each language actually gets and how it measures, so the
@@ -1132,7 +1231,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             }
             ShowWindow(g_loopStartLabel, bgm ? SW_SHOW : SW_HIDE);
             ShowWindow(g_loopEndLabel, bgm ? SW_SHOW : SW_HIDE);
-            if (bgm && g_ffmpeg.empty()) g_ffmpeg = Psbgm::find_ffmpeg(g_exePath);
+            if (bgm && !g_decoder.ok()) {
+        g_decoder = Psbgm::find_decoder(exeDir(), ipsaudio::pref_get(g_exePath.c_str(), "decoder"));
+    }
             layout(hwnd);
             fillList();
         }
