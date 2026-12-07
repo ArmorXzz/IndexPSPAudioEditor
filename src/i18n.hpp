@@ -99,6 +99,10 @@ enum StrId {
     S_LOOP_HINT,
     S_ST_LOOP_TIME,
     S_LOOP_INFO,  // intro/body summary
+    S_LOOP_PLAY,        // BGM: follow the track's loop points while previewing
+    S_LOOP_PLAY_SND,    // PSPSND: repeat between the sample's loop markers
+    S_LOOP_INFO_SND,    // PSPSND: "no loop points" info line
+    S_ST_LOOP_CLEARED,  // PSPSND: loop markers removed
     S_COUNT
 };
 
