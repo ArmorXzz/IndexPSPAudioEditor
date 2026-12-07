@@ -43,6 +43,20 @@ enum StrId {
     S_ST_SAVED,
     S_NOFILE,
     S_LANG_NAME,
+    // v0.5.0: deferred editing (stage several replacements, rebuild the index once)
+    S_APPLY,
+    S_REVERT,
+    S_COL_STATE,
+    S_ST_MARK,
+    S_TITLE_APPLYFAIL,
+    S_ERR_NOPENDING,
+    S_ST_STAGED_ONE,
+    S_ST_STAGED,
+    S_ST_APPLIED,
+    S_TITLE_CONFIRM,
+    S_CONFIRM_DISCARD,
+    S_ST_DISCARDED,
+    S_ST_READY,
     S_COUNT
 };
 
