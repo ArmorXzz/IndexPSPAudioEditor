@@ -24,6 +24,7 @@
 #include <vector>
 
 #include "bgm.hpp"
+#include "embedded.hpp"
 #include "i18n.hpp"
 #include "log.hpp"
 #include "notes.hpp"
@@ -53,6 +54,7 @@ HWND g_loopStartEdit = nullptr;
 HWND g_loopEndEdit = nullptr;
 HWND g_noteLabel = nullptr;
 HWND g_loopStartLabel = nullptr;
+HWND g_loopInfo = nullptr;
 HWND g_loopEndLabel = nullptr;
 
 Kind g_kind = KIND_NONE;
@@ -131,16 +133,60 @@ Kind sniff(const std::string& path) {
     return KIND_NONE;
 }
 
+// Loop points are stored as sample indices; the UI shows them as m:ss.mmm and
+// accepts samples, plain seconds, or m:ss.mmm on input.
+std::wstring fmt_time(std::uint32_t samples, std::uint32_t rate) {
+    if (rate == 0) return L"-";
+    const std::uint32_t total_ms =
+        (std::uint32_t)(((std::uint64_t)samples * 1000ull + rate / 2) / rate);
+    wchar_t buf[32];
+    swprintf(buf, 32, L"%u:%02u.%03u", total_ms / 60000u, (total_ms / 1000u) % 60u,
+             total_ms % 1000u);
+    return buf;
+}
+
+// Accepts "12345" (samples), "1.714" (seconds) or "0:01.714" (m:ss.mmm).
+bool parse_span(const std::wstring& text, std::uint32_t rate, std::uint32_t* out) {
+    std::wstring t = text;
+    while (!t.empty() && (t.front() == L' ' || t.front() == L'\t')) t.erase(t.begin());
+    while (!t.empty() && (t.back() == L' ' || t.back() == L'\t')) t.pop_back();
+    if (t.empty() || rate == 0) return false;
+    double sec = 0.0;
+    if (t.find(L':') != std::wstring::npos) {
+        std::wstring a = t.substr(0, t.find(L':'));
+        std::wstring b = t.substr(t.find(L':') + 1);
+        wchar_t* e = nullptr;
+        const double mins = wcstod(a.c_str(), &e);
+        if (e == a.c_str()) return false;
+        const double secs = wcstod(b.c_str(), &e);
+        if (e == b.c_str()) return false;
+        sec = mins * 60.0 + secs;
+    } else if (t.find(L'.') != std::wstring::npos) {
+        wchar_t* e = nullptr;
+        sec = wcstod(t.c_str(), &e);
+        if (e == t.c_str()) return false;
+    } else {
+        wchar_t* e = nullptr;
+        const long long v = wcstoll(t.c_str(), &e, 10);
+        if (e == t.c_str() || v < 0) return false;
+        *out = (std::uint32_t)v;
+        return true;
+    }
+    if (sec < 0.0) return false;
+    *out = (std::uint32_t)(sec * rate + 0.5);
+    return true;
+}
+
 void rebuildColumns() {
     while (ListView_DeleteColumn(g_list, 0)) {
     }
     if (g_kind == KIND_BGM) {
-        const wchar_t* names[] = {T(ipsaudio::S_COL_ORD),  T(ipsaudio::S_COL_TRACK),
-                                  T(ipsaudio::S_COL_RATE), T(ipsaudio::S_COL_DUR),
-                                  T(ipsaudio::S_COL_SAMPLES), T(ipsaudio::S_COL_LOOP_START),
+        const wchar_t* names[] = {T(ipsaudio::S_COL_ORD),      T(ipsaudio::S_COL_TRACK),
+                                  T(ipsaudio::S_COL_RATE),     T(ipsaudio::S_COL_DUR),
+                                  T(ipsaudio::S_COL_LOOP_START), T(ipsaudio::S_COL_LOOP_END),
                                   T(ipsaudio::S_COL_LOOP_BODY), T(ipsaudio::S_COL_NOTE),
                                   T(ipsaudio::S_COL_STATE)};
-        const int widths[] = {52, 140, 88, 84, 100, 104, 96, 200, 40};
+        const int widths[] = {52, 150, 78, 96, 112, 112, 100, 190, 40};
         g_numCols = 9;
         for (int i = 0; i < g_numCols; ++i) {
             LVCOLUMNW c{};
@@ -220,12 +266,29 @@ void updateEditors(bool forceRow) {
         const ipsaudio::BgmTrack* t = has ? g_bg.track(g_rows[row].first) : nullptr;
         wchar_t s[32] = L"", e[32] = L"";
         if (t && t->has_smpl) {
-            swprintf(s, 32, L"%u", t->music_loop_start());
-            swprintf(e, 32, L"%u", t->music_loop_end());
+            const std::wstring cs = fmt_time(t->music_loop_start(), t->rate);
+            const std::wstring ce = fmt_time(t->music_loop_end(), t->rate);
+            wcscpy(s, cs.c_str());
+            wcscpy(e, ce.c_str());
         }
         const BOOL on = (t && t->has_smpl) ? TRUE : FALSE;
         EnableWindow(g_loopStartEdit, on);
         EnableWindow(g_loopEndEdit, on);
+        if (g_loopInfo) {
+            if (t && t->has_smpl) {
+                const std::wstring intro = fmt_time(t->music_loop_start(), t->rate);
+                const std::uint32_t body = t->music_loop_end() - t->music_loop_start() + 1;
+                const std::wstring bodys = fmt_time(body, t->rate);
+                wchar_t info[400];
+                swprintf(info, 400, T(ipsaudio::S_LOOP_INFO), intro.c_str(),
+                         (unsigned)t->music_loop_start(), bodys.c_str(), (unsigned)body);
+                SetWindowTextW(g_loopInfo, info);
+                ShowWindow(g_loopInfo, SW_SHOW);
+            } else {
+                SetWindowTextW(g_loopInfo, L"");
+                ShowWindow(g_loopInfo, SW_HIDE);
+            }
+        }
         EnableWindow(GetDlgItem(g_hwnd, 1025), on);
         SetWindowTextW(g_loopStartEdit, s);
         SetWindowTextW(g_loopEndEdit, e);
@@ -289,15 +352,15 @@ void fillList() {
             if (st) ord = L"*" + ord;
             std::wstring trk = std::to_wstring(t.index);
             std::wstring rate = std::to_wstring(t.rate);
-            wchar_t dur[32], lstart[32], lbody[32], samples[32];
-            swprintf(dur, 32, L"%.2f", t.duration());
-            swprintf(samples, 32, L"%u", t.total_samples);
+            std::wstring dur = fmt_time(t.total_samples, t.rate);
+            std::wstring intro = L"-", lstart = L"-", lend = L"-", lbody = L"-";
             if (t.has_smpl) {
-                swprintf(lstart, 32, L"%u", t.music_loop_start());
-                swprintf(lbody, 32, L"%.2f", t.loop_seconds());
-            } else {
-                wcscpy(lstart, L"-");
-                wcscpy(lbody, L"-");
+                intro = fmt_time(t.music_loop_start(), t.rate);
+                lstart = fmt_time(t.music_loop_start(), t.rate);
+                lend = fmt_time(t.music_loop_end(), t.rate);
+                wchar_t b[32];
+                swprintf(b, 32, L"%.3f", t.loop_seconds());
+                lbody = b;
             }
             std::wstring note = g_notes.get("bgm", t.index, -1);
             LVITEMW it{};
@@ -307,10 +370,10 @@ void fillList() {
             int i = (int)SendMessageW(g_list, LVM_INSERTITEMW, 0, (LPARAM)&it);
             ListView_SetItemText(g_list, i, 1, &trk[0]);
             ListView_SetItemText(g_list, i, 2, &rate[0]);
-            ListView_SetItemText(g_list, i, 3, dur);
-            ListView_SetItemText(g_list, i, 4, samples);
-            ListView_SetItemText(g_list, i, 5, lstart);
-            ListView_SetItemText(g_list, i, 6, lbody);
+            ListView_SetItemText(g_list, i, 3, &dur[0]);
+            ListView_SetItemText(g_list, i, 4, &lstart[0]);
+            ListView_SetItemText(g_list, i, 5, &lend[0]);
+            ListView_SetItemText(g_list, i, 6, &lbody[0]);
             ListView_SetItemText(g_list, i, 7, note.empty() ? (LPWSTR)L"" : &note[0]);
             if (st) ListView_SetItemText(g_list, i, 8, (LPWSTR)T(ipsaudio::S_ST_MARK));
             g_rows.emplace_back(t.index, -1);
@@ -369,7 +432,13 @@ void layout(HWND hwnd) {
     }
     MoveWindow(g_langBox, rc.right - pad - 118, pad + 3, 118, 220, TRUE);
     int row2 = pad + btnH + 6;
-    MoveWindow(g_hint, pad, row2 + 2, rc.right - 2 * pad, rowHeight(), TRUE);
+    if (g_kind == KIND_BGM) {
+        const int infoW = 470;
+        MoveWindow(g_hint, pad, row2 + 2, rc.right - 2 * pad - infoW - gap, rowHeight(), TRUE);
+        MoveWindow(g_loopInfo, rc.right - pad - infoW, row2 + 2, infoW, rowHeight(), TRUE);
+    } else {
+        MoveWindow(g_hint, pad, row2 + 2, rc.right - 2 * pad, rowHeight(), TRUE);
+    }
 
     int row3 = row2 + rowHeight() + 6;
     const int editH = rowHeight() + 6;
@@ -500,8 +569,36 @@ std::string exeDir() {
     return p == std::string::npos ? std::string(".") : g_exePath.substr(0, p);
 }
 
-ipsaudio::Psbgm::Decoder ensureDecoder(HWND hwnd, bool interactive) {
+ipsaudio::// The editor ships its own decoder, so preview never needs an external tool.
+Psbgm::Decoder ensureEmbeddedDecoder() {
+    static std::wstring cached;
+    std::string err;
+    std::wstring path;
+    if (!cached.empty() && GetFileAttributesW(cached.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        path = cached;
+    } else {
+        path = ipsaudio::extract_embedded_decoder(widen(exeDir()), &err);
+        if (!path.empty()) cached = path;
+    }
+    Psbgm::Decoder d;
+    if (!path.empty()) {
+        d.path = narrow(path);
+        d.kind = ipsaudio::Psbgm::DecoderKind::Embedded;
+    } else {
+        logf("embedded decoder unavailable: %s", err.c_str());
+    }
+    return d;
+}
+
+Psbgm::Decoder ensureDecoder(HWND hwnd, bool interactive) {
     if (g_decoder.ok()) return g_decoder;
+    // Built-in decoder first: the editor carries its own ATRAC3+ decoder, so a
+    // fresh install previews audio with nothing else installed.
+    g_decoder = ensureEmbeddedDecoder();
+    if (g_decoder.ok()) {
+        logf("decoder: embedded %s", g_decoder.path.c_str());
+        return g_decoder;
+    }
     const std::string pref = ipsaudio::pref_get(g_exePath.c_str(), "decoder");
     g_decoder = ipsaudio::Psbgm::find_decoder(exeDir(), pref);
     if (g_decoder.ok() || !interactive) {
@@ -746,8 +843,13 @@ void doSaveLoop(HWND hwnd) {
     wchar_t sbuf[32] = L"", ebuf[32] = L"";
     GetWindowTextW(g_loopStartEdit, sbuf, 32);
     GetWindowTextW(g_loopEndEdit, ebuf, 32);
-    const long long s = _wtoi64(sbuf);
-    const long long e = _wtoi64(ebuf);
+    std::uint32_t ps = 0, pe = 0;
+    if (!parse_span(sbuf, t->rate, &ps) || !parse_span(ebuf, t->rate, &pe)) {
+        MessageBoxW(hwnd, T(ipsaudio::S_LOOP_HINT), T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
+        return;
+    }
+    const long long s = (long long)ps;
+    const long long e = (long long)pe;
     std::string err;
     if (s < 0 || e < 0 || s > e || e >= (long long)t->total_samples) {
         wchar_t msg[400];
@@ -761,7 +863,11 @@ void doSaveLoop(HWND hwnd) {
     }
     fillList();
     wchar_t st[300];
-    swprintf(st, 300, T(ipsaudio::S_ST_LOOP_SAVED), (int)s, (int)e);
+    {
+        const std::wstring s1 = fmt_time((std::uint32_t)s, t->rate);
+        const std::wstring s2 = fmt_time((std::uint32_t)e, t->rate);
+        swprintf(st, 300, T(ipsaudio::S_ST_LOOP_TIME), s1.c_str(), s2.c_str());
+    }
     setStatus(st);
 }
 
@@ -889,7 +995,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(g_langBox, CB_ADDSTRING, 0, (LPARAM)L"日本語");
             SendMessageW(g_langBox, CB_SETCURSEL, (WPARAM)ipsaudio::get_lang(), 0);
 
-            g_hint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
+            g_loopInfo = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_RIGHT, 0, 0, 0, 0,
+                                 hwnd, (HMENU)1026, nullptr, nullptr);
+    g_hint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
                                      hwnd, nullptr, nullptr, nullptr);
             g_noteLabel = CreateWindowExW(0, L"STATIC", T(ipsaudio::S_NOTE), WS_CHILD | WS_VISIBLE,
                                           0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
@@ -1025,6 +1133,11 @@ void dumpUi(const wchar_t* file) {
     std::printf("note   [%s] vis=%d\n", u8(note).c_str(), (int)IsWindowVisible(g_noteEdit));
     std::printf("loop   [%s .. %s] vis=%d enabled=%d\n", u8(ls).c_str(), u8(le).c_str(),
                 (int)IsWindowVisible(g_loopStartEdit), (int)IsWindowEnabled(g_loopStartEdit));
+    if (g_loopInfo) {
+        wchar_t info[512] = L"";
+        GetWindowTextW(g_loopInfo, info, 512);
+        std::printf("info   [%s] vis=%d\n", u8(info).c_str(), (int)IsWindowVisible(g_loopInfo));
+    }
     const wchar_t* btns[] = {L"open", L"play", L"stop", L"export", L"exportwav", L"replace",
                              L"apply", L"revert", L"log", L"notesave", L"loopsave"};
     const int idsB[] = {1001, 1002, 1003, 1004, 1012, 1005, 1010, 1011, 1008, 1021, 1025};
@@ -1239,7 +1352,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             ShowWindow(g_loopStartLabel, bgm ? SW_SHOW : SW_HIDE);
             ShowWindow(g_loopEndLabel, bgm ? SW_SHOW : SW_HIDE);
             if (bgm && !g_decoder.ok()) {
-        g_decoder = Psbgm::find_decoder(exeDir(), ipsaudio::pref_get(g_exePath.c_str(), "decoder"));
+        g_decoder = ensureEmbeddedDecoder();
     }
             layout(hwnd);
             applyKindLabels(hwnd);
