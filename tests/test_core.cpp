@@ -208,6 +208,240 @@ int main(int argc, char** argv) {
         std::remove("t_long.wav");
     }
 
+    // --- WAV import: bit depths, float, channel downmix ---------------
+    {
+        // Builds a RIFF/WAVE file by hand so every layout we claim to support is
+        // actually exercised: 8/16/24/32-bit integer, 32/64-bit float, 1/2 channels.
+        auto make_wav = [](uint32_t rate, uint32_t ch, uint32_t bits, uint32_t tag,
+                           const std::vector<double>& unit) {
+            uint32_t bytes = bits / 8;
+            uint32_t frames = (uint32_t)(unit.size() / ch);
+            std::vector<uint8_t> d;
+            auto p32 = [&](uint32_t v) {
+                d.push_back((uint8_t)(v & 0xFF));
+                d.push_back((uint8_t)((v >> 8) & 0xFF));
+                d.push_back((uint8_t)((v >> 16) & 0xFF));
+                d.push_back((uint8_t)((v >> 24) & 0xFF));
+            };
+            auto p16 = [&](uint16_t v) {
+                d.push_back((uint8_t)(v & 0xFF));
+                d.push_back((uint8_t)(v >> 8));
+            };
+            auto s4 = [&](const char* s) { d.insert(d.end(), s, s + 4); };
+            s4("RIFF");
+            p32(0);
+            s4("WAVE");
+            s4("fmt ");
+            p32(16);
+            p16((uint16_t)tag);
+            p16((uint16_t)ch);
+            p32(rate);
+            p32(rate * ch * bytes);
+            p16((uint16_t)(ch * bytes));
+            p16((uint16_t)bits);
+            s4("data");
+            p32((uint32_t)(frames * ch * bytes));
+            for (double u : unit) {
+                if (tag == 3 && bits == 32) {
+                    float f = (float)u;
+                    uint32_t x;
+                    std::memcpy(&x, &f, 4);
+                    p32(x);
+                } else if (tag == 3 && bits == 64) {
+                    uint64_t x;
+                    std::memcpy(&x, &u, 8);
+                    p32((uint32_t)(x & 0xFFFFFFFFu));
+                    p32((uint32_t)(x >> 32));
+                } else if (bits == 8) {
+                    d.push_back((uint8_t)((int)(u * 127.0) + 128));
+                } else if (bits == 16) {
+                    p16((uint16_t)(int16_t)(int)(u * 32767.0));
+                } else if (bits == 24) {
+                    int32_t v = (int32_t)(u * 8388607.0);
+                    d.push_back((uint8_t)(v & 0xFF));
+                    d.push_back((uint8_t)((v >> 8) & 0xFF));
+                    d.push_back((uint8_t)((v >> 16) & 0xFF));
+                } else {
+                    p32((uint32_t)(int32_t)(u * 2147483647.0));
+                }
+            }
+            d[4] = (uint8_t)((d.size() - 8) & 0xFF);
+            d[5] = (uint8_t)(((d.size() - 8) >> 8) & 0xFF);
+            d[6] = (uint8_t)(((d.size() - 8) >> 16) & 0xFF);
+            d[7] = (uint8_t)(((d.size() - 8) >> 24) & 0xFF);
+            return d;
+        };
+
+        // mono 16-bit at a non-44100 rate must come back bit-exact with its own rate
+        std::vector<double> mono(64);
+        for (size_t i = 0; i < mono.size(); ++i) mono[i] = std::sin((double)i * 0.3) * 0.8;
+        write_file("t_w16.wav", make_wav(32000, 1, 16, 1, mono));
+        std::vector<int16_t> pcm;
+        uint32_t rate = 0;
+        std::string err;
+        ipsnd::WavInfo wi;
+        check(ipsnd::Pspsnd::read_wav("t_w16.wav", &pcm, &rate, &err, &wi), "wav16 read");
+        check(rate == 32000 && wi.bits == 16 && wi.channels == 1, "wav16 info");
+        check(pcm.size() == mono.size(), "wav16 frame count");
+        std::remove("t_w16.wav");
+
+        // 24-bit mono
+        write_file("t_w24.wav", make_wav(22050, 1, 24, 1, mono));
+        check(ipsnd::Pspsnd::read_wav("t_w24.wav", &pcm, &rate, &err, &wi), "wav24 read");
+        check(wi.bits == 24 && pcm.size() == mono.size(), "wav24 info");
+        std::remove("t_w24.wav");
+
+        // 32-bit integer mono
+        write_file("t_w32.wav", make_wav(22050, 1, 32, 1, mono));
+        check(ipsnd::Pspsnd::read_wav("t_w32.wav", &pcm, &rate, &err, &wi), "wav32 read");
+        check(wi.bits == 32 && pcm.size() == mono.size(), "wav32 info");
+        std::remove("t_w32.wav");
+
+        // 8-bit unsigned mono
+        write_file("t_w8.wav", make_wav(22050, 1, 8, 1, mono));
+        check(ipsnd::Pspsnd::read_wav("t_w8.wav", &pcm, &rate, &err, &wi), "wav8 read");
+        check(wi.bits == 8 && pcm.size() == mono.size(), "wav8 info");
+        std::remove("t_w8.wav");
+
+        // 32-bit float mono and 64-bit float stereo
+        write_file("t_wf32.wav", make_wav(48000, 1, 32, 3, mono));
+        check(ipsnd::Pspsnd::read_wav("t_wf32.wav", &pcm, &rate, &err, &wi), "wavf32 read");
+        check(wi.format == 3 && rate == 48000 && pcm.size() == mono.size(), "wavf32 info");
+        std::remove("t_wf32.wav");
+
+        write_file("t_wf64.wav", make_wav(48000, 1, 64, 3, mono));
+        check(ipsnd::Pspsnd::read_wav("t_wf64.wav", &pcm, &rate, &err, &wi), "wavf64 read");
+        check(wi.bits == 64 && pcm.size() == mono.size(), "wavf64 info");
+        std::remove("t_wf64.wav");
+
+        // stereo must be *averaged*, not "take the left channel": feed L=+0.5, R=-0.5
+        std::vector<double> st;
+        for (size_t i = 0; i < 32; ++i) {
+            st.push_back(0.5);
+            st.push_back(-0.5);
+        }
+        write_file("t_wst.wav", make_wav(44100, 2, 16, 1, st));
+        check(ipsnd::Pspsnd::read_wav("t_wst.wav", &pcm, &rate, &err, &wi), "wavstereo read");
+        check(wi.channels == 2 && pcm.size() == 32, "wavstereo info");
+        int maxabs = 0;
+        for (int16_t v : pcm) maxabs = std::max(maxabs, std::abs((int)v));
+        check(maxabs <= 2, "wavstereo downmix averages L/R");
+        std::remove("t_wst.wav");
+
+        // 44.1 kHz stereo -> 22.05 kHz mono, then encoded: the staged sample must carry
+        // the *original* rate and the resampled frame count.
+        std::vector<double> music(4410);
+        for (size_t i = 0; i < music.size(); ++i)
+            music[i] = 0.6 * std::sin((double)i * 0.05) + 0.3 * std::sin((double)i * 0.011);
+        std::vector<double> musicSt;
+        for (double v : music) {
+            musicSt.push_back(v);
+            musicSt.push_back(v);
+        }
+        write_file("t_wres.wav", make_wav(44100, 2, 16, 1, musicSt));
+        write_file("t_fix2.bin", make_fixture());
+        ipsnd::Pspsnd ps;
+        check(ps.load("t_fix2.bin", &err), "stage: load fixture");
+        const ipsnd::Sample* s0 = ps.find(0, 0);
+        check(s0 && s0->rate == 22050, "stage: fixture rate");
+        ipsnd::StageInfo si;
+        size_t data_before = ps.data.size();
+        auto data_copy = ps.data;
+        check(ps.stage_wav(0, 0, "t_wres.wav", &si, &err), "stage: wav");
+        check(si.src_rate == 44100 && si.dst_rate == 22050, "stage: rate conversion reported");
+        check(si.src_channels == 2 && si.src_bits == 16, "stage: source layout reported");
+        check(si.dst_frames > 2100 && si.dst_frames < 2300, "stage: resampled to ~half");
+        check(ps.data.size() == data_before && ps.data == data_copy, "stage: container untouched");
+        check(ps.pending() == 1 && ps.staged(0, 0), "stage: pending bookkeeping");
+
+        // staging twice for the same sample replaces the earlier staged bytes
+        check(ps.stage_wav(0, 0, "t_wres.wav", &si, &err), "stage: restage");
+        check(ps.pending() == 1, "stage: restage keeps one entry");
+
+        // render and re-read: the committed sample must decode to the resampled length
+        std::vector<uint8_t> outb;
+        check(ps.rebuild(&outb, &err), "stage: rebuild");
+        write_file("t_stage.bin", outb);
+        ipsnd::Pspsnd rp;
+        check(rp.load("t_stage.bin", &err), "stage: reload");
+        const ipsnd::Sample* r0 = rp.find(0, 0);
+        check(r0 && r0->size == si.raw_bytes, "stage: encoded size written");
+        check(rp.check().ok(), "stage: check clean");
+
+        // --- deferred commit: two edits, one rebuild -------------------
+        ipsnd::Pspsnd dp;
+        check(dp.load("t_fix2.bin", &err), "defer: load");
+        std::vector<int16_t> pa(600), pb(200);
+        for (size_t i = 0; i < pa.size(); ++i) pa[i] = (int16_t)(std::sin((double)i * 0.07) * 7000.0);
+        for (size_t i = 0; i < pb.size(); ++i) pb[i] = (int16_t)(std::sin((double)i * 0.11) * 3000.0);
+        write_file("t_d_a.wav", ipsnd::Pspsnd::wav_bytes(pa, 22050));
+        write_file("t_d_b.wav", ipsnd::Pspsnd::wav_bytes(pb, 22050));
+        check(dp.stage_wav(0, 0, "t_d_a.wav", &si, &err), "defer: stage A");
+        check(dp.stage_wav(1, 0, "t_d_b.wav", &si, &err), "defer: stage B");
+        check(dp.pending() == 2, "defer: two pending");
+        size_t bytes = 0;
+        check(dp.commit("t_defer.bin", &bytes, &err), "defer: commit");
+        check(dp.pending() == 0, "defer: commit clears pending");
+        check(dp.find(0, 0) && dp.find(1, 0), "defer: reloaded samples");
+        check(dp.find(0, 0)->size > 0 && dp.find(1, 0)->size > 0, "defer: sizes present");
+        check(dp.check().ok(), "defer: committed file clean");
+
+        // reverting a staged edit must leave the container untouched
+        ipsnd::Pspsnd vp;
+        check(vp.load("t_fix2.bin", &err), "revert: load");
+        auto before = vp.data;
+        check(vp.stage_wav(0, 0, "t_d_a.wav", &si, &err), "revert: stage");
+        vp.unstage(0, 0);
+        check(vp.pending() == 0 && vp.data == before, "revert: unstage restores nothing to do");
+
+        std::remove("t_fix2.bin");
+        std::remove("t_stage.bin");
+        std::remove("t_defer.bin");
+        std::remove("t_wres.wav");
+        std::remove("t_d_a.wav");
+        std::remove("t_d_b.wav");
+    }
+
+    // --- optimised encoder must not be worse than the fixed one --------
+    {
+        std::vector<int16_t> music(4000);
+        for (size_t i = 0; i < music.size(); ++i)
+            music[i] = (int16_t)(5000.0 * std::sin((double)i * 0.02) +
+                                 2500.0 * std::sin((double)i * 0.31));
+        auto fixed = ipsnd::Pspsnd::encode(music);
+        auto best = ipsnd::Pspsnd::encode_best(music);
+        check(fixed.size() == best.size(), "encode_best: same frame count");
+        auto pf = ipsnd::Pspsnd::decode(fixed.data(), fixed.size());
+        auto pb2 = ipsnd::Pspsnd::decode(best.data(), best.size());
+        double ef = 0.0, eb = 0.0, sig = 0.0;
+        for (size_t i = 0; i < music.size() && i < pf.size() && i < pb2.size(); ++i) {
+            ef += (double)(music[i] - pf[i]) * (music[i] - pf[i]);
+            eb += (double)(music[i] - pb2[i]) * (music[i] - pb2[i]);
+            sig += (double)music[i] * music[i];
+        }
+        double snr_f = ef ? 10.0 * std::log10(sig / ef) : 99.0;
+        double snr_b = eb ? 10.0 * std::log10(sig / eb) : 99.0;
+        std::printf("  encode_best: fixed %.1f dB, searched %.1f dB\n", snr_f, snr_b);
+        check(snr_b >= snr_f, "encode_best: not worse than fixed filter/shift");
+        check(snr_b > 20.0, "encode_best: SNR > 20 dB");
+    }
+
+    // --- resampler: 44.1k -> 22.05k halves the frame count --------------
+    {
+        std::vector<int16_t> in(4410);
+        for (size_t i = 0; i < in.size(); ++i)
+            in[i] = (int16_t)(8000.0 * std::sin((double)i * 0.05));
+        auto down = ipsnd::Pspsnd::resample(in, 44100, 22050);
+        check(down.size() == in.size() / 2 || down.size() == in.size() / 2 + 1,
+              "resample: half the frames");
+        auto same = ipsnd::Pspsnd::resample(in, 22050, 22050);
+        check(same == in, "resample: identity when rates match");
+        // A 1 kHz tone must survive decimation (no aliasing blow-up) with sane amplitude.
+        int peak = 0;
+        for (size_t i = 100; i < down.size() - 100; ++i) peak = std::max(peak, std::abs((int)down[i]));
+        check(peak > 5000 && peak <= 8200, "resample: amplitude preserved");
+    }
+
     // --- edit order must not matter (no index drift) ---------------
     {
         std::string err;
@@ -370,6 +604,97 @@ int main(int argc, char** argv) {
                     }
                 }
                 std::remove("t_real_r.bin");
+            }
+
+            // --- stage several WAVs, commit once (delayed index rebuild) ------
+            {
+                const ipsnd::Sample* s51 = ps.find(5, 1);
+                const ipsnd::Sample* s470 = ps.find(47, 0);
+                check(s51 && s470, "stage: locate 5/1 and 47/0");
+                if (s51 && s470) {
+                    auto before51 = ps.frames(*s51);
+                    auto before470 = ps.frames(*s470);
+                    const ipsnd::Sample* s00 = ps.find(0, 0);
+                    std::vector<uint8_t> before00 = s00 ? ps.frames(*s00) : std::vector<uint8_t>();
+                    auto pcm51 = ipsnd::Pspsnd::decode(before51.data(), before51.size());
+
+                    // 44.1 kHz stereo 16-bit source: exercises resample and downmix.
+                    auto up = ipsnd::Pspsnd::resample(pcm51, s51->rate, 44100);
+                    std::vector<int16_t> st(up.size() * 2);
+                    for (size_t i = 0; i < up.size(); ++i) {
+                        st[i * 2] = up[i];
+                        st[i * 2 + 1] = (int16_t)(up[i] / 2);
+                    }
+                    std::vector<uint8_t> w(44 + st.size() * 2, 0);
+                    auto p16 = [&](size_t off, uint16_t v) { w[off] = (uint8_t)v; w[off + 1] = (uint8_t)(v >> 8); };
+                    auto p32 = [&](size_t off, uint32_t v) {
+                        p16(off, (uint16_t)v);
+                        p16(off + 2, (uint16_t)(v >> 16));
+                    };
+                    std::memcpy(&w[0], "RIFF", 4);
+                    p32(4, (uint32_t)(w.size() - 8));
+                    std::memcpy(&w[8], "WAVE", 4);
+                    std::memcpy(&w[12], "fmt ", 4);
+                    p32(16, 16);
+                    w[20] = 1;
+                    w[22] = 2;
+                    p32(24, 44100);
+                    p32(28, 44100 * 4);
+                    w[32] = 4;
+                    w[34] = 16;
+                    std::memcpy(&w[36], "data", 4);
+                    p32(40, (uint32_t)(st.size() * 2));
+                    for (size_t i = 0; i < st.size(); ++i) p16(44 + i * 2, (uint16_t)st[i]);
+                    write_file("t_st51.wav", w);
+
+                    auto pcm470 = ipsnd::Pspsnd::decode(before470.data(), before470.size());
+                    write_file("t_st47.wav", ipsnd::Pspsnd::wav_bytes(pcm470, s470->rate));
+
+                    ipsnd::StageInfo si{};
+                    std::string e2;
+                    check(ps.stage_wav(5, 1, "t_st51.wav", &si, &e2), "stage: 44.1k stereo -> 5/1");
+                    check(si.src_rate == 44100 && si.src_channels == 2 && si.src_bits == 16 &&
+                              si.dst_rate == s51->rate,
+                          "stage: reports source format and target rate");
+                    check(si.dst_frames > 0 &&
+                              si.raw_bytes == ((si.dst_frames + 27) / 28) * 16 + 16,
+                          "stage: encoded as 16-byte PS-ADPCM frames + terminator");
+                    check(ps.pending() == 1 && ps.staged(5, 1), "stage: pending bookkeeping");
+                    check(ps.frames(*s51) == before51, "stage: container bytes untouched");
+                    check(!ps.staged(5, 0), "stage: neighbour not marked");
+
+                    check(ps.stage_wav(47, 0, "t_st47.wav", &si, &e2), "stage: 47/0");
+                    check(ps.pending() == 2, "stage: two pending");
+                    check(ps.stage_wav(47, 0, "t_st47.wav", &si, &e2) && ps.pending() == 2,
+                          "stage: re-stage replaces");
+                    ps.unstage(5, 1);
+                    check(!ps.staged(5, 1) && ps.pending() == 1, "unstage: drops the entry");
+                    check(ps.frames(*s51) == before51, "unstage: container still untouched");
+                    check(ps.stage_wav(5, 1, "t_st51.wav", &si, &e2), "stage: 5/1 again");
+
+                    size_t bytes = 0;
+                    check(ps.commit("t_stage.bin", &bytes, &e2), "commit: write rebuilt file");
+                    check(ps.pending() == 0 && !ps.staged(5, 1), "commit: pending cleared");
+                    check(ps.sections.size() == 2124, "commit: reloaded container");
+                    const ipsnd::Sample* n51 = ps.find(5, 1);
+                    check(n51 && n51->rate == s51->rate, "commit: sample keeps original rate");
+                    if (n51) {
+                        auto raw = ps.frames(*n51);
+                        auto pcm = ipsnd::Pspsnd::decode(raw.data(), raw.size());
+                        double want = (double)pcm51.size();
+                        check(pcm.size() > want * 0.98 && pcm.size() < want * 1.02,
+                              "commit: edited sample has original duration");
+                    }
+                    const ipsnd::Sample* n470 = ps.find(47, 0);
+                    check(n470 && ps.frames(*n470) != before470, "commit: staged 47/0 was rewritten");
+                    const ipsnd::Sample* n00 = ps.find(0, 0);
+                    check(n00 && !before00.empty() && ps.frames(*n00) == before00,
+                          "commit: untouched samples stay byte-identical");
+                    check(ps.check().ok(), "commit: rebuilt container is clean");
+                    std::remove("t_stage.bin");
+                    std::remove("t_st51.wav");
+                    std::remove("t_st47.wav");
+                }
             }
         }
     } else {
