@@ -29,7 +29,23 @@ void ao_stop();
 
 bool ao_playing();
 
+// True while the device is paused with ao_pause().
+bool ao_paused();
+
 // Sample rate of the current (or last) clip, for the status bar.
 uint32_t ao_rate();
+
+// Total frames of the current clip and the position reached so far (frames that
+// have actually left the output device).  Both are 0 when nothing is loaded.
+uint32_t ao_length();
+uint32_t ao_position();
+
+// Jumps to `frame`.  Returns false when nothing is playing.  The jump is performed
+// by the playback thread, so it takes effect within one buffer (~25 ms).
+bool ao_seek(uint32_t frame);
+
+// Pauses / resumes the device without dropping the queued audio.
+void ao_pause();
+void ao_resume();
 
 }  // namespace ipsaudio
