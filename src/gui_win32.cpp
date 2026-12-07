@@ -20,6 +20,7 @@
 #include <mmsystem.h>
 #include <shellapi.h>
 
+#include <cstring>
 #include <string>
 #include <vector>
 
@@ -28,6 +29,7 @@
 #include "i18n.hpp"
 #include "log.hpp"
 #include "notes.hpp"
+#include "audio_out.hpp"
 #include "pspsnd.hpp"
 #include "ui_font.hpp"
 
@@ -56,6 +58,8 @@ HWND g_noteLabel = nullptr;
 HWND g_loopStartLabel = nullptr;
 HWND g_loopInfo = nullptr;
 HWND g_loopEndLabel = nullptr;
+HWND g_loopChk = nullptr;
+bool g_loopPlay = true;   // "follow the loop points" checkbox
 
 Kind g_kind = KIND_NONE;
 Pspsnd g_ps;
@@ -65,6 +69,7 @@ std::vector<std::pair<int, int>> g_rows;  // (segment|track, sample index or -1)
 std::vector<char> g_playBuf;              // must stay alive while playing
 std::wstring g_playFile;                  // BGM preview file, deleted on exit
 std::string g_exePath;
+void applyKindLabels(HWND hwnd);   // per-container button labels
 std::string exeDir();   // directory of the executable (for tool lookup)
 ipsaudio::Psbgm::Decoder g_decoder;   // ATRAC3+ backend (ffmpeg or at3tool)
 
@@ -87,8 +92,6 @@ std::string narrow(const std::wstring& w) { return ipsaudio::wide_to_utf8(w); }
 void setStatus(const wchar_t* text) { SetWindowTextW(g_status, text); }
 
 size_t pendingCount();
-void applyKindLabels(HWND hwnd);
-
 // "All files\0*.*\0...\0\0"
 const wchar_t* filter_all() {
     static wchar_t buf[640];
@@ -98,6 +101,9 @@ const wchar_t* filter_all() {
              T(ipsaudio::S_FILTER_BIN));
     return buf;
 }
+
+
+
 const wchar_t* filter_wav() {
     static wchar_t buf[128];
     swprintf(buf, 128, L"%ls\0*.wav\0\0", T(ipsaudio::S_FILTER_WAV));
@@ -177,6 +183,61 @@ bool parse_span(const std::wstring& text, std::uint32_t rate, std::uint32_t* out
     return true;
 }
 
+// Reads the WAV that the ATRAC3+ decoder wrote (16-bit PCM) keeping its channel
+// count, so the music preview stays stereo instead of being down-mixed.
+bool load_wav16(const std::wstring& path, ipsaudio::AudioClip* clip, std::string* err) {
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) {
+        if (err) *err = "cannot open the decoded wav";
+        return false;
+    }
+    std::vector<unsigned char> b;
+    unsigned char tmp[65536];
+    size_t n;
+    while ((n = fread(tmp, 1, sizeof(tmp), f)) > 0) b.insert(b.end(), tmp, tmp + n);
+    fclose(f);
+    if (b.size() < 44 || std::memcmp(&b[0], "RIFF", 4) != 0 || std::memcmp(&b[8], "WAVE", 4) != 0) {
+        if (err) *err = "decoded file is not a RIFF/WAVE";
+        return false;
+    }
+    size_t pos = 12;
+    uint16_t channels = 0, bits = 0;
+    uint32_t rate = 0;
+    size_t data_off = 0, data_len = 0;
+    while (pos + 8 <= b.size()) {
+        uint32_t len;
+        std::memcpy(&len, &b[pos + 4], 4);
+        const char* id = (const char*)&b[pos];
+        if (std::memcmp(id, "fmt ", 4) == 0 && pos + 8 + 16 <= b.size()) {
+            uint16_t tag;
+            std::memcpy(&tag, &b[pos + 8], 2);
+            std::memcpy(&channels, &b[pos + 10], 2);
+            std::memcpy(&rate, &b[pos + 12], 4);
+            std::memcpy(&bits, &b[pos + 22], 2);
+            if (tag != 1) {
+                if (err) *err = "decoded wav is not integer PCM";
+                return false;
+            }
+        } else if (std::memcmp(id, "data", 4) == 0) {
+            data_off = pos + 8;
+            data_len = len;
+            if (data_off + data_len > b.size()) data_len = b.size() - data_off;
+            break;
+        }
+        pos += 8 + len + (len & 1);
+    }
+    if (!channels || bits != 16 || !rate || !data_len) {
+        if (err) *err = "decoded wav has no 16-bit PCM data";
+        return false;
+    }
+    clip->rate = rate;
+    clip->channels = channels;
+    clip->frames = data_len / (2 * (size_t)channels);
+    clip->pcm.resize(clip->frames * channels);
+    std::memcpy(clip->pcm.data(), &b[data_off], clip->frames * channels * 2);
+    return true;
+}
+
 void rebuildColumns() {
     while (ListView_DeleteColumn(g_list, 0)) {
     }
@@ -197,11 +258,13 @@ void rebuildColumns() {
         }
         return;
     }
-    const wchar_t* names[] = {T(ipsaudio::S_COL_ORD),  T(ipsaudio::S_COL_SEG),  T(ipsaudio::S_COL_IDX),
-                              T(ipsaudio::S_COL_RATE), T(ipsaudio::S_COL_BYTES), T(ipsaudio::S_COL_DUR),
-                              T(ipsaudio::S_COL_NOTE), T(ipsaudio::S_COL_STATE)};
-    const int widths[] = {52, 58, 50, 92, 86, 76, 200, 40};
-    g_numCols = 8;
+    const wchar_t* names[] = {T(ipsaudio::S_COL_ORD),        T(ipsaudio::S_COL_SEG),
+                              T(ipsaudio::S_COL_IDX),        T(ipsaudio::S_COL_RATE),
+                              T(ipsaudio::S_COL_BYTES),      T(ipsaudio::S_COL_DUR),
+                              T(ipsaudio::S_COL_LOOP_START), T(ipsaudio::S_COL_LOOP_END),
+                              T(ipsaudio::S_COL_NOTE),       T(ipsaudio::S_COL_STATE)};
+    const int widths[] = {52, 58, 50, 88, 82, 76, 108, 108, 160, 40};
+    g_numCols = 10;
     for (int i = 0; i < g_numCols; ++i) {
         LVCOLUMNW c{};
         c.mask = LVCF_TEXT | LVCF_WIDTH;
@@ -262,39 +325,58 @@ void updateEditors(bool forceRow) {
     } else {
         SetWindowTextW(g_noteEdit, L"");
     }
+
+    wchar_t s[32] = L"", e[32] = L"";
+    bool loopEditable = false;
+    std::wstring info;
     if (g_kind == KIND_BGM) {
         const ipsaudio::BgmTrack* t = has ? g_bg.track(g_rows[row].first) : nullptr;
-        wchar_t s[32] = L"", e[32] = L"";
         if (t && t->has_smpl) {
+            loopEditable = true;
             const std::wstring cs = fmt_time(t->music_loop_start(), t->rate);
             const std::wstring ce = fmt_time(t->music_loop_end(), t->rate);
             wcscpy(s, cs.c_str());
             wcscpy(e, ce.c_str());
+            const std::uint32_t body = t->music_loop_end() - t->music_loop_start() + 1;
+            wchar_t buf[400];
+            swprintf(buf, 400, T(ipsaudio::S_LOOP_INFO), cs.c_str(),
+                     (unsigned)t->music_loop_start(), fmt_time(body, t->rate).c_str(),
+                     (unsigned)body);
+            info = buf;
         }
-        const BOOL on = (t && t->has_smpl) ? TRUE : FALSE;
-        EnableWindow(g_loopStartEdit, on);
-        EnableWindow(g_loopEndEdit, on);
-        if (g_loopInfo) {
-            if (t && t->has_smpl) {
-                const std::wstring intro = fmt_time(t->music_loop_start(), t->rate);
-                const std::uint32_t body = t->music_loop_end() - t->music_loop_start() + 1;
-                const std::wstring bodys = fmt_time(body, t->rate);
-                wchar_t info[400];
-                swprintf(info, 400, T(ipsaudio::S_LOOP_INFO), intro.c_str(),
-                         (unsigned)t->music_loop_start(), bodys.c_str(), (unsigned)body);
-                SetWindowTextW(g_loopInfo, info);
-                ShowWindow(g_loopInfo, SW_SHOW);
-            } else {
-                SetWindowTextW(g_loopInfo, L"");
-                ShowWindow(g_loopInfo, SW_HIDE);
-            }
+    } else if (g_kind == KIND_SND) {
+        const Sample* sp = has ? g_ps.find(g_rows[row].first, g_rows[row].second) : nullptr;
+        if (sp && sp->has_loop) {
+            loopEditable = true;
+            const std::wstring cs = fmt_time(sp->loop_start_sample(), sp->rate);
+            const std::wstring ce = fmt_time(sp->loop_end_sample(), sp->rate);
+            wcscpy(s, cs.c_str());
+            wcscpy(e, ce.c_str());
+            const std::uint32_t body = sp->loop_end_sample() - sp->loop_start_sample() + 1;
+            wchar_t buf[400];
+            swprintf(buf, 400, T(ipsaudio::S_LOOP_INFO), cs.c_str(),
+                     (unsigned)sp->loop_start_sample(), fmt_time(body, sp->rate).c_str(),
+                     (unsigned)body);
+            info = buf;
+        } else if (sp) {
+            wchar_t buf[400];
+            swprintf(buf, 400, T(ipsaudio::S_LOOP_INFO_SND), (unsigned)(sp->frames() * 28u));
+            info = buf;
         }
-        EnableWindow(GetDlgItem(g_hwnd, 1025), on);
-        SetWindowTextW(g_loopStartEdit, s);
-        SetWindowTextW(g_loopEndEdit, e);
     }
+    if (g_loopInfo) {
+        SetWindowTextW(g_loopInfo, info.c_str());
+        ShowWindow(g_loopInfo, info.empty() ? SW_HIDE : SW_SHOW);
+    }
+    EnableWindow(g_loopStartEdit, loopEditable ? TRUE : FALSE);
+    EnableWindow(g_loopEndEdit, loopEditable ? FALSE : FALSE);
+    EnableWindow(g_loopEndEdit, loopEditable ? TRUE : FALSE);
+    EnableWindow(GetDlgItem(g_hwnd, 1025), loopEditable ? TRUE : FALSE);
+    SetWindowTextW(g_loopStartEdit, s);
+    SetWindowTextW(g_loopEndEdit, e);
     (void)forceRow;
 }
+
 
 void fillList() {
     flushNote();
@@ -323,10 +405,17 @@ void fillList() {
                 std::wstring idx = std::to_wstring(s.index);
                 std::wstring rate = std::to_wstring(s.rate);
                 std::wstring bytes = std::to_wstring(s.size);
-                double dur = s.rate ? (s.size / 16.0) * 28.0 / s.rate : 0.0;
+                const double nsamples =
+                    s.has_loop ? (double)(s.loop_end_frame + 1) * 28.0 : s.frames() * 28.0;
+                double dur = s.rate ? nsamples / s.rate : 0.0;
                 wchar_t dbuf[32];
                 swprintf(dbuf, 32, L"%.2f", dur);
                 std::wstring note = g_notes.get("pspsnd", s.seg, s.index);
+                std::wstring ls = L"-", le = L"-";
+                if (s.has_loop) {
+                    ls = fmt_time(s.loop_start_sample(), s.rate);
+                    le = fmt_time(s.loop_end_sample(), s.rate);
+                }
                 LVITEMW it{};
                 it.mask = LVIF_TEXT;
                 it.iItem = row;
@@ -337,8 +426,10 @@ void fillList() {
                 ListView_SetItemText(g_list, i, 3, &rate[0]);
                 ListView_SetItemText(g_list, i, 4, &bytes[0]);
                 ListView_SetItemText(g_list, i, 5, dbuf);
-                ListView_SetItemText(g_list, i, 6, note.empty() ? (LPWSTR)L"" : &note[0]);
-                if (st) ListView_SetItemText(g_list, i, 7, (LPWSTR)T(ipsaudio::S_ST_MARK));
+                ListView_SetItemText(g_list, i, 6, &ls[0]);
+                ListView_SetItemText(g_list, i, 7, &le[0]);
+                ListView_SetItemText(g_list, i, 8, note.empty() ? (LPWSTR)L"" : &note[0]);
+                if (st) ListView_SetItemText(g_list, i, 9, (LPWSTR)T(ipsaudio::S_ST_MARK));
                 g_rows.emplace_back(s.seg, s.index);
                 ++row;
             }
@@ -432,24 +523,27 @@ void layout(HWND hwnd) {
     }
     MoveWindow(g_langBox, rc.right - pad - 118, pad + 3, 118, 220, TRUE);
     int row2 = pad + btnH + 6;
-    if (g_kind == KIND_BGM) {
-        const int infoW = 470;
-        MoveWindow(g_hint, pad, row2 + 2, rc.right - 2 * pad - infoW - gap, rowHeight(), TRUE);
-        MoveWindow(g_loopInfo, rc.right - pad - infoW, row2 + 2, infoW, rowHeight(), TRUE);
+    const int chkW = 236;
+    if (g_loopChk && IsWindowVisible(g_loopChk)) {
+        MoveWindow(g_loopChk, rc.right - pad - chkW, row2 + 2, chkW, rowHeight(), TRUE);
+        MoveWindow(g_hint, pad, row2 + 2, rc.right - 2 * pad - chkW - gap, rowHeight(), TRUE);
     } else {
         MoveWindow(g_hint, pad, row2 + 2, rc.right - 2 * pad, rowHeight(), TRUE);
     }
+    if (g_loopInfo && IsWindowVisible(g_loopInfo)) {
+        MoveWindow(g_loopInfo, pad, row2 + rowHeight() + 4, rc.right - 2 * pad, rowHeight(), TRUE);
+    }
 
-    int row3 = row2 + rowHeight() + 6;
+    int row3 = row2 + rowHeight() * 2 + 6;
     const int editH = rowHeight() + 6;
     int x = pad;
     MoveWindow(g_noteLabel, x, row3 + 4, 44, rowHeight(), TRUE);
     x += 46;
     int noteW = rc.right - pad - x - 104;
-    if (g_kind == KIND_BGM) noteW = 300;
+    if (g_kind != KIND_NONE) noteW = 300;
     MoveWindow(g_noteEdit, x, row3, noteW, editH, TRUE);
     x += noteW + gap;
-    if (g_kind == KIND_BGM) {
+    if (g_kind != KIND_NONE) {
         MoveWindow(g_loopStartLabel, x, row3 + 4, 76, rowHeight(), TRUE);
         x += 78;
         MoveWindow(g_loopStartEdit, x, row3, 88, editH, TRUE);
@@ -636,25 +730,35 @@ void doPlay(HWND hwnd) {
         MessageBoxW(hwnd, T(ipsaudio::S_SELECT_FIRST), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
         return;
     }
+    ipsaudio::AudioClip clip;
+    std::string err;
+    wchar_t st[300];
     if (g_kind == KIND_BGM) {
+        const int idx = g_rows[r].first;
+        const ipsaudio::BgmTrack* t = g_bg.track(idx);
+        if (!t) return;
         const ipsaudio::Psbgm::Decoder dec = ensureDecoder(hwnd, true);
         if (!dec.ok()) return;
         g_playFile = scratch_path(L"ipsaudio_preview.wav");
-        std::string err;
-        const int idx = g_rows[r].first;
         if (!g_bg.decode_wav(idx, dec, narrow(g_playFile), &err)) {
             MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
             return;
         }
-        if (!PlaySoundW(g_playFile.c_str(), nullptr,
-                        SND_FILENAME | SND_ASYNC | SND_NODEFAULT)) {
+        if (!load_wav16(g_playFile, &clip, &err)) {
+            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
+            return;
+        }
+        if (t->has_smpl && g_loopPlay) {
+            clip.loop = true;
+            clip.loop_begin = t->music_loop_start();
+            clip.loop_end = (size_t)t->music_loop_end() + 1;
+        }
+        if (!ipsaudio::ao_play(clip, &err)) {
+            logf("play(bgm %d): %s", idx, err.c_str());
             setStatus(T(ipsaudio::S_ST_PLAYFAIL));
             return;
         }
-        const ipsaudio::BgmTrack* t = g_bg.track(idx);
-        wchar_t st[256];
-        swprintf(st, 256, T(ipsaudio::S_ST_BGM_PLAYING), idx, t ? t->rate : 0,
-                 t ? t->duration() : 0.0);
+        swprintf(st, 300, T(ipsaudio::S_ST_BGM_PLAYING), idx, t->rate, t->duration());
         setStatus(st);
         return;
     }
@@ -667,20 +771,27 @@ void doPlay(HWND hwnd) {
         frames = g_ps.frames(*s);
     }
     auto pcm = Pspsnd::decode(frames.data(), frames.size());
-    auto wav = Pspsnd::wav_bytes(pcm, s->rate);
-    g_playBuf.assign(wav.begin(), wav.end());
-    if (!PlaySoundW((LPCWSTR)g_playBuf.data(), nullptr,
-                     SND_MEMORY | SND_ASYNC | SND_NODEFAULT)) {
+    clip.pcm = pcm;
+    clip.rate = s->rate;
+    clip.channels = 1;
+    clip.frames = pcm.size();
+    if (s->has_loop && g_loopPlay) {
+        clip.loop = true;
+        clip.loop_begin = s->loop_start_sample();
+        clip.loop_end = (size_t)s->loop_end_sample() + 1;
+    }
+    if (!ipsaudio::ao_play(clip, &err)) {
+        logf("play(seg %d #%d): %s", s->seg, s->index, err.c_str());
         setStatus(T(ipsaudio::S_ST_PLAYFAIL));
         return;
     }
-    wchar_t st[256];
-    swprintf(st, 256, T(ipsaudio::S_ST_PLAYING), s->seg, s->index, s->rate,
+    swprintf(st, 300, T(ipsaudio::S_ST_PLAYING), s->seg, s->index, s->rate,
              s->rate ? (double)pcm.size() / s->rate : 0.0);
     setStatus(st);
 }
 
-void doStop() { PlaySoundW(nullptr, nullptr, 0); }
+
+void doStop() { ipsaudio::ao_stop(); }
 
 void doExport(HWND hwnd) {
     flushNote();
@@ -833,43 +944,81 @@ void doSaveNote(HWND hwnd) {
 void doSaveLoop(HWND hwnd) {
     flushNote();
     const int r = selRow();
-    if (r < 0 || r >= (int)g_rows.size() || g_kind != KIND_BGM) return;
-    const int idx = g_rows[r].first;
-    const ipsaudio::BgmTrack* t = g_bg.track(idx);
-    if (!t || !t->has_smpl) {
-        MessageBoxW(hwnd, T(ipsaudio::S_TITLE_LOOPFAIL), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
-        return;
-    }
+    if (r < 0 || r >= (int)g_rows.size() || g_kind == KIND_NONE) return;
     wchar_t sbuf[32] = L"", ebuf[32] = L"";
     GetWindowTextW(g_loopStartEdit, sbuf, 32);
     GetWindowTextW(g_loopEndEdit, ebuf, 32);
+    std::string err;
+
+    if (g_kind == KIND_BGM) {
+        const int idx = g_rows[r].first;
+        const ipsaudio::BgmTrack* t = g_bg.track(idx);
+        if (!t || !t->has_smpl) {
+            MessageBoxW(hwnd, T(ipsaudio::S_TITLE_LOOPFAIL), T(ipsaudio::S_TITLE_BGMFAIL),
+                        MB_ICONERROR);
+            return;
+        }
+        std::uint32_t ps = 0, pe = 0;
+        if (!parse_span(sbuf, t->rate, &ps) || !parse_span(ebuf, t->rate, &pe)) {
+            MessageBoxW(hwnd, T(ipsaudio::S_LOOP_HINT), T(ipsaudio::S_TITLE_LOOPFAIL),
+                        MB_ICONERROR);
+            return;
+        }
+        if (ps > pe || pe >= t->total_samples) {
+            wchar_t msg[400];
+            swprintf(msg, 400, T(ipsaudio::S_ST_LOOP_BAD), (int)t->total_samples);
+            MessageBoxW(hwnd, msg, T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
+            return;
+        }
+        if (!g_bg.set_loop(idx, ps, pe, &err)) {
+            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
+            return;
+        }
+        fillList();
+        wchar_t st[300];
+        const std::wstring s1 = fmt_time(ps, t->rate);
+        const std::wstring s2 = fmt_time(pe, t->rate);
+        swprintf(st, 300, T(ipsaudio::S_ST_LOOP_TIME), s1.c_str(), s2.c_str());
+        setStatus(st);
+        return;
+    }
+
+    // PSPSND: loop points live in the PS-ADPCM frame flags (0x06 start / 0x03 end).
+    const Sample* s = g_ps.find(g_rows[r].first, g_rows[r].second);
+    if (!s) return;
+    if (sbuf[0] == 0 && ebuf[0] == 0) {
+        if (!g_ps.set_sample_loop(s->seg, s->index, -1, -1, &err)) {
+            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
+            return;
+        }
+        fillList();
+        setStatus(T(ipsaudio::S_ST_LOOP_CLEARED));
+        return;
+    }
     std::uint32_t ps = 0, pe = 0;
-    if (!parse_span(sbuf, t->rate, &ps) || !parse_span(ebuf, t->rate, &pe)) {
+    if (!parse_span(sbuf, s->rate, &ps) || !parse_span(ebuf, s->rate, &pe)) {
         MessageBoxW(hwnd, T(ipsaudio::S_LOOP_HINT), T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
         return;
     }
-    const long long s = (long long)ps;
-    const long long e = (long long)pe;
-    std::string err;
-    if (s < 0 || e < 0 || s > e || e >= (long long)t->total_samples) {
+    const long long total = (long long)s->frames() * 28;
+    if (ps > pe || (long long)pe >= total) {
         wchar_t msg[400];
-        swprintf(msg, 400, T(ipsaudio::S_ST_LOOP_BAD), (int)t->total_samples);
+        swprintf(msg, 400, T(ipsaudio::S_ST_LOOP_BAD), (int)total);
         MessageBoxW(hwnd, msg, T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
         return;
     }
-    if (!g_bg.set_loop(idx, (std::uint32_t)s, (std::uint32_t)e, &err)) {
+    if (!g_ps.set_sample_loop(s->seg, s->index, (int64_t)(ps / 28), (int64_t)(pe / 28), &err)) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
         return;
     }
     fillList();
     wchar_t st[300];
-    {
-        const std::wstring s1 = fmt_time((std::uint32_t)s, t->rate);
-        const std::wstring s2 = fmt_time((std::uint32_t)e, t->rate);
-        swprintf(st, 300, T(ipsaudio::S_ST_LOOP_TIME), s1.c_str(), s2.c_str());
-    }
+    const std::wstring s1 = fmt_time(ps, s->rate);
+    const std::wstring s2 = fmt_time(pe, s->rate);
+    swprintf(st, 300, T(ipsaudio::S_ST_LOOP_TIME), s1.c_str(), s2.c_str());
     setStatus(st);
 }
+
 
 // Everything staged so far is written in one pass: rebuild index -> write -> reload.
 void doApply(HWND hwnd) {
@@ -948,7 +1097,17 @@ void applyKindLabels(HWND hwnd) {
     SetWindowTextW(GetDlgItem(hwnd, 1001), T(ipsaudio::S_OPEN));
     SetWindowTextW(GetDlgItem(hwnd, 1004), T(bgm ? ipsaudio::S_EXPORT_AT3 : ipsaudio::S_EXPORT));
     SetWindowTextW(GetDlgItem(hwnd, 1005), T(bgm ? ipsaudio::S_REPLACE_AT3 : ipsaudio::S_REPLACE));
+    if (g_loopChk) {
+        SetWindowTextW(g_loopChk, T(bgm ? ipsaudio::S_LOOP_PLAY : ipsaudio::S_LOOP_PLAY_SND));
+        ShowWindow(g_loopChk, (g_kind == KIND_NONE) ? SW_HIDE : SW_SHOW);
+    }
+    const int showLoop = (g_kind == KIND_NONE) ? SW_HIDE : SW_SHOW;
+    for (HWND w : {g_loopStartLabel, g_loopEndLabel, g_loopStartEdit, g_loopEndEdit,
+                   GetDlgItem(hwnd, 1025)}) {
+        if (w) ShowWindow(w, showLoop);
+    }
 }
+
 
 void applyLang(HWND hwnd) {
     ipsaudio::ui_font_refresh();
@@ -997,6 +1156,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             g_loopInfo = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_RIGHT, 0, 0, 0, 0,
                                  hwnd, (HMENU)1026, nullptr, nullptr);
+            g_loopChk = CreateWindowExW(0, L"BUTTON", T(ipsaudio::S_LOOP_PLAY),
+                                        WS_CHILD | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
+                                        (HMENU)(INT_PTR)1027, nullptr, nullptr);
+            SendMessageW(g_loopChk, BM_SETCHECK, g_loopPlay ? BST_CHECKED : BST_UNCHECKED, 0);
     g_hint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
                                      hwnd, nullptr, nullptr, nullptr);
             g_noteLabel = CreateWindowExW(0, L"STATIC", T(ipsaudio::S_NOTE), WS_CHILD | WS_VISIBLE,
@@ -1012,11 +1175,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_loopStartEdit = makeEdit(hwnd, 1023);
             g_loopEndEdit = makeEdit(hwnd, 1024);
             makeButton(hwnd, 1025, T(ipsaudio::S_LOOP_SAVE));
-            ShowWindow(g_loopStartLabel, SW_HIDE);
-            ShowWindow(g_loopEndLabel, SW_HIDE);
-            ShowWindow(g_loopStartEdit, SW_HIDE);
-            ShowWindow(g_loopEndEdit, SW_HIDE);
-            ShowWindow(GetDlgItem(hwnd, 1025), SW_HIDE);
+            for (HWND w : {g_loopStartLabel, g_loopEndLabel, g_loopStartEdit, g_loopEndEdit,
+                           GetDlgItem(hwnd, 1025)}) {
+                if (w) ShowWindow(w, SW_HIDE);
+            }
             // Digits only in the loop fields.
             for (int id : {1023, 1024}) {
                 SendMessageW(GetDlgItem(hwnd, id), EM_SETLIMITTEXT, 12, 0);
@@ -1066,6 +1228,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case 1011: doRevert(hwnd); break;
                 case 1021: doSaveNote(hwnd); break;
                 case 1025: doSaveLoop(hwnd); break;
+                case 1027:
+                    g_loopPlay = SendMessageW(g_loopChk, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                    logf("gui: loop play = %d", (int)g_loopPlay);
+                    break;
                 case 1008: {
                     std::wstring lp2 = widen(ipsaudio::log_path());
                     logf("gui: user opened the log");
@@ -1088,7 +1254,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_DESTROY:
             flushNote();
-            PlaySoundW(nullptr, nullptr, 0);
+            ipsaudio::ao_stop();
             if (!g_playFile.empty()) DeleteFileW(g_playFile.c_str());
             PostQuitMessage(0);
             return 0;
@@ -1116,7 +1282,7 @@ void dumpUi(const wchar_t* file) {
         std::printf("col%-2d  %-16s w=%d\n", i, u8(hdr).c_str(),
                     (int)SendMessageW(g_list, LVM_GETCOLUMNWIDTH, i, 0));
     }
-    for (int r = 0; r < 4 && r < (int)g_rows.size(); ++r) {
+    auto printRow = [&](int r) {
         std::string line;
         for (int i = 0; i < g_numCols; ++i) {
             wchar_t buf[256] = L"";
@@ -1125,7 +1291,26 @@ void dumpUi(const wchar_t* file) {
             line += " | ";
         }
         std::printf("row%-2d  %s\n", r, line.c_str());
+    };
+    for (int r = 0; r < 4 && r < (int)g_rows.size(); ++r) printRow(r);
+    // Also show the first row that actually carries loop points, if any, because the
+    // interesting values (0x06/0x03 markers) are not on the first page of the list.
+    const int loopCol = (g_kind == KIND_BGM) ? 4 : 6;
+    for (int r = 4; r < (int)g_rows.size(); ++r) {
+        wchar_t buf[256] = L"";
+        ListView_GetItemText(g_list, r, loopCol, buf, 256);
+        if (buf[0] && wcscmp(buf, L"-") != 0) {
+            printRow(r);
+            selectRow(r);
+            updateEditors(true);
+            break;
+        }
     }
+    wchar_t chkText[128] = L"";
+    if (g_loopChk) GetWindowTextW(g_loopChk, chkText, 128);
+    std::printf("check  [%s] vis=%d checked=%d\n", u8(chkText).c_str(),
+                g_loopChk ? (int)IsWindowVisible(g_loopChk) : -1,
+                g_loopChk ? (int)(SendMessageW(g_loopChk, BM_GETCHECK, 0, 0) == BST_CHECKED) : -1);
     wchar_t note[512] = L"", ls[32] = L"", le[32] = L"";
     GetWindowTextW(g_noteEdit, note, 512);
     GetWindowTextW(g_loopStartEdit, ls, 32);
@@ -1225,10 +1410,60 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     const int previewTestIdx = (args.size() >= 4 && args[1] == L"--previewtest")
                                    ? _wtoi(args[3].c_str())
                                    : -1;
+    const std::wstring sndTestFile =
+        (args.size() >= 5 && args[1] == L"--previewsnd") ? args[2] : std::wstring();
+    const int sndTestSeg =
+        (args.size() >= 5 && args[1] == L"--previewsnd") ? _wtoi(args[3].c_str()) : -1;
+    const int sndTestIdx =
+        (args.size() >= 5 && args[1] == L"--previewsnd") ? _wtoi(args[4].c_str()) : -1;
     std::string g_err;
     for (size_t i = 1; i < args.size(); ++i) {
         if (args[i] == L"--fontcheck") fontcheck = true;
         if (args[i] == L"--uiprobe") uiProbe = true;
+    }
+    if (!sndTestFile.empty() && sndTestSeg >= 0 && sndTestIdx >= 0) {
+        // Headless check of the PSPSND preview path, including the 0x06/0x03 loop
+        // markers.  Frames are decoded, wrapped in an AudioClip and handed to the
+        // waveOut backend exactly like the Preview button does.
+        const std::string file = narrow(sndTestFile);
+        if (!g_ps.load(file, &g_err)) {
+            std::printf("previewsnd: load failed: %s\n", g_err.c_str());
+            return 2;
+        }
+        const Sample* sp = g_ps.find(sndTestSeg, sndTestIdx);
+        if (!sp) {
+            std::printf("previewsnd: seg %d #%d not found\n", sndTestSeg, sndTestIdx);
+            return 3;
+        }
+        std::vector<uint8_t> frames;
+        if (g_ps.staged(sp->seg, sp->index)) {
+            frames = g_ps.over[{sp->seg, sp->index}];
+        } else {
+            frames = g_ps.frames(*sp);
+        }
+        auto pcm = Pspsnd::decode(frames.data(), frames.size());
+        ipsaudio::AudioClip clip;
+        clip.pcm = pcm;
+        clip.rate = sp->rate;
+        clip.channels = 1;
+        clip.frames = pcm.size();
+        if (sp->has_loop && g_loopPlay) {
+            clip.loop = true;
+            clip.loop_begin = sp->loop_start_sample();
+            clip.loop_end = (size_t)sp->loop_end_sample() + 1;
+        }
+        const bool started = ipsaudio::ao_play(clip, &g_err);
+        const std::wstring ls = fmt_time(sp->has_loop ? sp->loop_start_sample() : 0, sp->rate);
+        const std::wstring le = fmt_time(sp->has_loop ? sp->loop_end_sample() : 0, sp->rate);
+        std::printf("previewsnd: seg %d #%d rate=%u frames=%zu samples=%u has_loop=%d "
+                    "loop=%s (%s-%s) play=%s\n",
+                    sp->seg, sp->index, sp->rate, frames.size() / 16, (unsigned)pcm.size(),
+                    (int)sp->has_loop, clip.loop ? "on" : "off",
+                    ipsaudio::wide_to_utf8(ls).c_str(), ipsaudio::wide_to_utf8(le).c_str(),
+                    started ? "ok" : "failed");
+        Sleep(700);
+        ipsaudio::ao_stop();
+        return started ? 0 : 5;
     }
     if (!previewTestFile.empty() && previewTestIdx >= 0) {
         // Headless check of the "listen" pipeline: same code path as the
@@ -1265,11 +1500,31 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             const unsigned ch = (unsigned)h[22] | ((unsigned)h[23] << 8);
             return (int)(size / (2 * (ch ? ch : 1)));
         }();
-        const BOOL started = PlaySoundW(wav.c_str(), nullptr, SND_FILENAME | SND_ASYNC | SND_NODEFAULT);
-        std::printf("preview: decoder=%s frames=%d PlaySound=%s\n", dec.path.c_str(), frames,
-                    started ? "ok" : "failed");
+        ipsaudio::AudioClip clip;
+        if (!load_wav16(wav, &clip, &err)) {
+            std::printf("preview: wav load failed: %s\n", err.c_str());
+            DeleteFileW(wav.c_str());
+            return 6;
+        }
+        const ipsaudio::BgmTrack* pt = g_bg.track(previewTestIdx);
+        if (pt && pt->has_smpl && g_loopPlay) {
+            clip.loop = true;
+            clip.loop_begin = pt->music_loop_start();
+            clip.loop_end = (size_t)pt->music_loop_end() + 1;
+        }
+        const bool started = ipsaudio::ao_play(clip, &err);
+        std::printf("preview: decoder=%s frames=%d 16bit-frames=%zu PlaySound=%s loop=%s", 
+                    dec.path.c_str(), frames, clip.frames, started ? "ok" : "failed",
+                    clip.loop ? "on" : "off");
+        if (clip.loop) {
+            const std::wstring a = fmt_time((std::uint32_t)clip.loop_begin, clip.rate);
+            const std::wstring b2 = fmt_time((std::uint32_t)clip.loop_end, clip.rate);
+            std::printf(" %s-%s", ipsaudio::wide_to_utf8(a).c_str(),
+                        ipsaudio::wide_to_utf8(b2).c_str());
+        }
+        std::printf("\n");
         Sleep(600);
-        PlaySoundW(nullptr, nullptr, 0);
+        ipsaudio::ao_stop();
         DeleteFileW(wav.c_str());
         return started ? 0 : 5;
     }
