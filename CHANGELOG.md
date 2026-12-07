@@ -9,7 +9,7 @@
   resamples to the target sample's own rate (windowed-sinc, low-pass on decimation) and encodes
   PS-ADPCM. Only the raw audio stream of that sample is replaced.
 - Encoder now searches the predictor filter/shift per frame instead of using a fixed pair
-  (round-trip SNR 1.4 dB -> 41.5 dB on a hard signal).
+  (round-trip SNR 1.4 dB -> 46.9 dB on a hard signal, 14.0 dB on a real 22 kHz sample).
 - Delayed commit: replacements are staged in memory and shown with a dot marker; the container and
   its index are rebuilt exactly once by *Apply and save*, so edits can be made in any order and an
   earlier edit can never be invalidated by a later one. *Discard edits* clears them.
