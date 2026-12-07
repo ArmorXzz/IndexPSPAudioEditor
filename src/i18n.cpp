@@ -13,7 +13,6 @@ namespace {
 // Column order: zh-Hans, en, ja.
 const wchar_t* kZh[] = {
     L"打开…",
-    L"播放失败（无可用的音频设备）",
     L"试听",
     L"停止",
     L"导出 WAV…",
@@ -96,10 +95,10 @@ const wchar_t* kZh[] = {
     L"找不到 AT3 解码器",
     L"选择 ffmpeg.exe 或 at3tool.exe",
     L"已记住解码器：%s",
+    L"播放失败（无可用的音频设备）",
 };
 
 const wchar_t* kEn[] = {
-    L"Playback failed (no usable audio device)",
     L"Open PSPSND…",
     L"Preview",
     L"Stop",
@@ -183,11 +182,11 @@ const wchar_t* kEn[] = {
     L"ATRAC3+ decoder required",
     L"Select ffmpeg.exe or at3tool.exe",
     L"Decoder remembered: %s",
+    L"Playback failed (no usable audio device)",
 };
 
 const wchar_t* kJa[] = {
     L"開く…",
-    L"再生に失敗しました（利用できる音声デバイスがありません）",
     L"試聴",
     L"停止",
     L"WAV 書出…",
@@ -270,6 +269,7 @@ const wchar_t* kJa[] = {
     L"ATRAC3+ デコーダーが必要です",
     L"ffmpeg.exe または at3tool.exe を選択",
     L"デコーダーを保存しました：%s",
+    L"再生に失敗しました（利用できる音声デバイスがありません）",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");
