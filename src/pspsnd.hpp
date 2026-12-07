@@ -16,6 +16,19 @@ struct Sample {
     uint32_t rate = 0;
     uint32_t size = 0;   // bytes of PS-ADPCM data
     size_t abs_off = 0;  // absolute file offset
+
+    // Loop points live in the PS-ADPCM frame flags, not in the PPVA record:
+    //   frame with flag 0x06 = loop start, frame with flag 0x03 = loop end,
+    //   0x02 on the frames in between, 0x00 padding after the end, and a
+    //   one-shot sample instead ends with a single 0x07 frame.
+    bool has_loop = false;
+    uint32_t loop_start_frame = 0;  // index of the 0x06 frame
+    uint32_t loop_end_frame = 0;    // index of the 0x03 frame
+
+    uint32_t frames() const { return size / 16; }
+    // Sample indices (not frames) for playback / display.
+    uint32_t loop_start_sample() const { return loop_start_frame * 28; }
+    uint32_t loop_end_sample() const { return loop_end_frame * 28 + 27; }  // inclusive
 };
 
 struct Section {
@@ -78,6 +91,13 @@ public:
     // combination with the lowest reconstruction error for that frame.  Same output
     // format as encode() (16-byte frames + the 00 07 terminator frame).
     static std::vector<uint8_t> encode_best(const std::vector<int16_t>& pcm);
+
+    // Frame-flag helpers: PS-ADPCM loop markers live in byte 1 of every 16-byte frame.
+    static void scan_loop(const uint8_t* raw, size_t n, Sample* sample);
+    // Rewrites the loop markers of one sample (staged, no container bytes are written yet).
+    // startFrame < 0 disables the loop (single 0x07 terminator instead).
+    bool set_sample_loop(int seg, int index, int64_t startFrame, int64_t endFrame,
+                         std::string* err);
 
     // WAV: accepts integer PCM 8/16/24/32 and IEEE float 32/64, any channel count.
     // Output is always mono 16-bit; extra channels are averaged (not dropped).
