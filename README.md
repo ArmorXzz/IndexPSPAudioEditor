@@ -12,8 +12,10 @@ Single `.exe`, no runtime dependencies.
 - Parse the container by its real table (`count / chunk 2048 / shift 15`), not by hard-coded offsets
 - Open a whole `PSPSND.BIN`, **or** a bare single section / any renamed file — the format is
   recognised by content, not by name or extension
-- List every section / sample with per-sample sample rate, byte size and duration
-- **Preview (试听)**: decode PS-ADPCM and play it through `waveOut`/`PlaySound` — no temp files.
+- List every section / sample with per-sample sample rate, byte size, duration and its **loop
+  points** (`循环起点` / `循环终点`, taken from the PS-ADPCM frame flags)
+- **Preview (试听)**: decode PS-ADPCM and play it through a `waveOut` streaming backend — the
+  editor loops the sample between its own loop markers when **循环播放** is checked
   A staged replacement is previewed as well, so you hear the edit before writing anything.
 - Export one sample to WAV (PS-ADPCM → 16-bit PCM)
 - **Import any WAV**: the editor reads the source format (8/16/24/32-bit PCM, 32/64-bit float,
@@ -48,6 +50,24 @@ The same window opens `PSPBGM.BIN` — recognised by content as well — and swi
   staged like PSPSND edits and written with a single rebuild of the container table
 - The container is rebuilt with the original layout rules, so **an unedited file re-packs
   byte-identically** (`bgmrebuild` / `check` prove it)
+
+### Loop points in PSPSND
+
+The loop of a PS-ADPCM sample is not stored in the record table: it lives in the **flag byte of
+each 16-byte frame** (`frame[1]`).  The retail file uses
+
+| flag | meaning |
+|---|---|
+| `0x02` | inside the looping sample (from frame 0 up to the loop end) |
+| `0x06` | **loop start** (exactly one per looping sample) |
+| `0x03` | **loop end** (exactly one; 1–3 `0x00` padding frames follow) |
+| `0x00` | outside the loop / padding |
+| `0x07` | **one-shot terminator** (exactly one, on the last frame) |
+
+`2923` samples total, `10` of them loop; the other `2913` carry a single `0x07`.  The editor shows
+the loop in musical time, lets you edit it (samples, seconds or `m:ss.mmm`), writes the markers back
+into the flag bytes, and keeps the loop when you replace the audio of a looping sample (the old
+range is scaled into the new frame count).  Clear both fields to turn a sample back into one-shot.
 
 ### Notes (备注)
 
