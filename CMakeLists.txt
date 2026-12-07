@@ -12,19 +12,25 @@ endif()
 add_library(ipsnd_core STATIC src/pspsnd.cpp src/log.cpp src/i18n.cpp)
 target_include_directories(ipsnd_core PUBLIC src)
 
+# ui_font.cpp is GUI-only (GDI/user32), keep it out of the core library so the
+# console build and the tests stay link-clean.
+add_library(ipsnd_ui STATIC src/ui_font.cpp)
+target_include_directories(ipsnd_ui PUBLIC src)
+target_link_libraries(ipsnd_ui PUBLIC ipsnd_core gdi32)
+
 add_executable(indexpspsnd src/main.cpp)
 target_link_libraries(indexpspsnd PRIVATE ipsnd_core)
 
 if(WIN32)
   add_executable(indexpspsnd-gui WIN32 src/gui_win32.cpp)
   target_compile_definitions(indexpspsnd-gui PRIVATE IPSND_GUI UNICODE _UNICODE)
-  target_link_libraries(indexpspsnd-gui PRIVATE ipsnd_core comctl32 ole32 comdlg32 gdi32 winmm)
+  target_link_libraries(indexpspsnd-gui PRIVATE ipsnd_core ipsnd_ui comctl32 ole32 comdlg32 gdi32 winmm)
 endif()
 
 if(WIN32)
   add_executable(gui_smoke tests/gui_smoke.cpp)
   target_compile_definitions(gui_smoke PRIVATE IPSND_GUI UNICODE _UNICODE)
-  target_link_libraries(gui_smoke PRIVATE ipsnd_core comctl32 ole32 comdlg32 gdi32 winmm)
+  target_link_libraries(gui_smoke PRIVATE ipsnd_core ipsnd_ui comctl32 ole32 comdlg32 gdi32 winmm)
 endif()
 
 enable_testing()
