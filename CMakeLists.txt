@@ -20,9 +20,9 @@ target_include_directories(ipsaudio_core PUBLIC src)
 
 # ui_font.cpp is GUI-only (GDI/user32), keep it out of the core library so the
 # console build and the tests stay link-clean.
-add_library(ipsaudio_ui STATIC src/ui_font.cpp)
+add_library(ipsaudio_ui STATIC src/ui_font.cpp src/audio_out.cpp)
 target_include_directories(ipsaudio_ui PUBLIC src)
-target_link_libraries(ipsaudio_ui PUBLIC ipsaudio_core gdi32)
+target_link_libraries(ipsaudio_ui PUBLIC ipsaudio_core gdi32 winmm)
 
 # Prefer the prebuilt decoder that build_mingw.bat / MSVC link in; fall back to the
 # staged copy under tools/ so `cmake --build` works from a fresh checkout too.
