@@ -14,6 +14,7 @@ if not defined W64DEVKIT (
   where g++ >nul 2>nul && set "GXX=g++"
 ) else (
   set "GXX=%W64DEVKIT%\bin\g++.exe"
+  set "WINDIRES=%W64DEVKIT%\bin\windres.exe"
   set "PATH=%W64DEVKIT%\bin;%PATH%"
 )
 if not defined GXX (
@@ -27,18 +28,26 @@ set "TMP=%~dp0build\tmp"
 set "TEMP=%~dp0build\tmp"
 
 if not exist build mkdir build
-set "CORE=src\pspsnd.cpp src\bgm.cpp src\notes.cpp src\log.cpp src\i18n.cpp"
+set "CORE=src\pspsnd.cpp src\bgm.cpp src\notes.cpp src\log.cpp src\i18n.cpp src\embedded.cpp"
 set "FLAGS=-std=c++17 -O2 -Wall -Wextra -I src"
 
-echo [1/5] core tests
+echo [1/6] embed decoder resource
+if not exist tools\at3dec.exe (
+  echo [error] tools\at3dec.exe is missing. Run tools\build_at3dec.sh, or drop a
+  echo         prebuilt at3dec.exe there; it gets embedded into the GUI and CLI.
+  exit /b 1
+)
+"%WINDIRES%" --include-dir tools -i res\decoder.rc -o build\decoder_res.o || exit /b 1
+
+echo [2/6] core tests
 "%GXX%" %FLAGS% -o build\tests.exe tests\test_core.cpp %CORE% || exit /b 1
-echo [2/5] bgm tests
+echo [3/6] bgm tests
 "%GXX%" %FLAGS% -o build\bgm_test.exe tests\bgm_test.cpp %CORE% || exit /b 1
-echo [3/5] cli
-"%GXX%" %FLAGS% -o build\indexpspaudio.exe src\main.cpp %CORE% || exit /b 1
-echo [4/5] gui
-"%GXX%" %FLAGS% -mwindows -municode -DIPSAUDIO_GUI -o build\indexpspaudio-gui.exe src\gui_win32.cpp src\ui_font.cpp %CORE% -lcomctl32 -lole32 -lcomdlg32 -lgdi32 -lwinmm || exit /b 1
-echo [5/5] run tests
+echo [4/6] cli
+"%GXX%" %FLAGS% -o build\indexpspaudio.exe src\main.cpp %CORE% build\decoder_res.o -static || exit /b 1
+echo [5/6] gui
+"%GXX%" %FLAGS% -mwindows -municode -DIPSAUDIO_GUI -o build\indexpspaudio-gui.exe src\gui_win32.cpp src\ui_font.cpp %CORE% build\decoder_res.o -lcomctl32 -lole32 -lcomdlg32 -lgdi32 -lwinmm || exit /b 1
+echo [6/6] run tests
 build\tests.exe
 build\bgm_test.exe
 echo.
