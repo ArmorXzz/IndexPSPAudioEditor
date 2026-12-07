@@ -103,6 +103,12 @@ enum StrId {
     S_LOOP_PLAY_SND,    // PSPSND: repeat between the sample's loop markers
     S_LOOP_INFO_SND,    // PSPSND: "no loop points" info line
     S_ST_LOOP_CLEARED,  // PSPSND: loop markers removed
+    S_PAUSE,
+    S_RESUME,
+    S_LOOP_MODE,
+    S_ST_LOOP_A,
+    S_ST_LOOP_B,
+    S_ST_BGM_ENCODED,
     S_COUNT
 };
 
