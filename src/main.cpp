@@ -45,6 +45,8 @@ void usage(const char* prog) {
         "  bgmloop --idx N --start S --end E -o OUT.BIN\n"
         "                                   set loop points (music samples, 0 based)\n"
         "  bgmreplace --idx N --at3 IN.at3 -o OUT.BIN\n"
+        "  bgmreplace --idx N --wav IN.wav [--loop S E] [--at3tool PATH] -o OUT.BIN\n"
+        "  bgmencode --wav IN.wav [--rate R] [--loop S E] [--at3tool PATH] -o OUT.at3\n"
         "                                   replace a track with an at3tool output\n"
         "  bgmrebuild -o OUT.BIN            rewrite the container unchanged\n"
         "\nShared:\n"
@@ -71,6 +73,24 @@ bool opt_int(int argc, char** argv, const char* name, int* out) {
     *out = std::atoi(s.c_str());
     return true;
 }
+
+// Reads "--loop S E" (two integers after one switch).
+bool opt_pair(int argc, char** argv, const char* name, int* a, int* b) {
+    for (int i = 2; i + 2 < argc; ++i) {
+        if (name == std::string(argv[i])) {
+            *a = std::atoi(argv[i + 1]);
+            *b = std::atoi(argv[i + 2]);
+            return true;
+        }
+    }
+    return false;
+}
+
+std::string dir_of(const std::string& path) {
+    const std::size_t k = path.find_last_of("\\/");
+    return k == std::string::npos ? std::string(".") : path.substr(0, k);
+}
+
 
 bool has(int argc, char** argv, const char* name) {
     for (int i = 0; i < argc; ++i)
@@ -251,17 +271,59 @@ int run_bgm(const std::string& file, const std::string& cmd, int argc, char** ar
     }
 
     if (cmd == "bgmreplace") {
-        int idx = -1;
-        std::string at3, out;
-        if (!opt_int(argc, argv, "--idx", &idx) || !opt(argc, argv, "--at3", &at3) ||
-            !opt(argc, argv, "-o", &out)) {
+        int idx = -1, ls = -1, le = -1;
+        std::string at3, out, wav, at3tool;
+        const bool has_wav = opt(argc, argv, "--wav", &wav);
+        if (!opt_int(argc, argv, "--idx", &idx) || !opt(argc, argv, "-o", &out) ||
+            (!has_wav && !opt(argc, argv, "--at3", &at3))) {
             usage(argv[0]);
             return 2;
+        }
+        if (has_wav) {
+            opt_pair(argc, argv, "--loop", &ls, &le);
+            if (!opt(argc, argv, "--at3tool", &at3tool)) {
+                const ipsaudio::Psbgm::Decoder d = ipsaudio::Psbgm::find_encoder(dir_of(file), "");
+                at3tool = d.ok() ? d.path : std::string();
+            }
+            if (at3tool.empty()) return fail("at3tool.exe not found (pass --at3tool PATH)");
+            if (!bgm.replace_from_wav(idx, wav, at3tool, ls, le, &err)) return fail(err);
+            if (!bgm.commit(out, &err)) return fail(err);
+            const ipsaudio::BgmTrack* t2 = bgm.track(idx);
+            std::printf("wrote %s  track %d <- %s (encoded)  %zu bytes  loop %u..%u\n", out.c_str(),
+                        idx, wav.c_str(), t2 ? t2->size : 0,
+                        t2 ? t2->music_loop_start() : 0, t2 ? t2->music_loop_end() : 0);
+            return 0;
         }
         if (!bgm.replace(idx, at3, &err)) return fail(err);
         if (!bgm.commit(out, &err)) return fail(err);
         std::printf("wrote %s  track %d <- %s  %zu bytes\n", out.c_str(), idx, at3.c_str(),
                     bgm.track(idx)->size);
+        return 0;
+    }
+
+    if (cmd == "bgmencode") {
+        std::string wav, out, at3tool;
+        int rate = 44100, ls = -1, le = -1;
+        if (!opt(argc, argv, "--wav", &wav) || !opt(argc, argv, "-o", &out)) {
+            usage(argv[0]);
+            return 2;
+        }
+        opt_int(argc, argv, "--rate", &rate);
+        opt_pair(argc, argv, "--loop", &ls, &le);
+        if (!opt(argc, argv, "--at3tool", &at3tool)) {
+            const ipsaudio::Psbgm::Decoder d = ipsaudio::Psbgm::find_encoder(dir_of(file), "");
+            at3tool = d.ok() ? d.path : std::string();
+        }
+        if (at3tool.empty()) return fail("at3tool.exe not found (pass --at3tool PATH)");
+        const std::string tmp = out + ".tmp.wav";
+        std::uint32_t frames = 0;
+        if (!ipsaudio::Psbgm::wav_to_at3_input(wav, static_cast<std::uint32_t>(rate), tmp, &frames,
+                                               &err))
+            return fail(err);
+        std::uint32_t total = 0;
+        if (!ipsaudio::Psbgm::encode_at3(at3tool, tmp, out, ls, le, &total, &err)) return fail(err);
+        std::printf("wrote %s  frames %u  fact[0] %u  loop %d..%d\n", out.c_str(), frames, total,
+                    ls, le);
         return 0;
     }
 
@@ -297,7 +359,7 @@ int main(int argc, char** argv) {
             (a1 == "check" || a1 == "list" || a1 == "dump" || a1 == "repl" || a1 == "vag" ||
              a1 == "rebuild" || a1 == "diag" || a1 == "info" || a1 == "bgmcheck" ||
              a1 == "bgmlist" || a1 == "bgmextract" || a1 == "bgmwav" || a1 == "bgmloop" ||
-             a1 == "bgmreplace" || a1 == "bgmrebuild" || a1 == "notes" || a1 == "note-set" ||
+             a1 == "bgmreplace" || a1 == "bgmrebuild" || a1 == "bgmencode" || a1 == "notes" || a1 == "note-set" ||
              a1 == "note-get");
         if (a1_is_cmd && argc > 2) {
             char* t = argv[1];
