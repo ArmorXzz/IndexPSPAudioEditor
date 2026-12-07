@@ -1,5 +1,8 @@
 # IndexPSPAudioEditor
 
+[![ci](https://github.com/ArmorXzz/IndexPSPAudioEditor/actions/workflows/ci.yml/badge.svg)](https://github.com/ArmorXzz/IndexPSPAudioEditor/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/ArmorXzz/IndexPSPAudioEditor)](https://github.com/ArmorXzz/IndexPSPAudioEditor/releases)
+
 Audio inspector / editor for *Toaru Majutsu no Index PSP*: **PSPSND** (`PSP SOUND`) sound effects
 and voices, plus **PSPBGM** background music (ATRAC3plus inside RIFF, with loop points).
 Single `.exe`, no runtime dependencies.
