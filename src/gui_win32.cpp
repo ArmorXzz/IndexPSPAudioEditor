@@ -1,4 +1,10 @@
 // IndexPSPSNDEditor - classic Win32 GUI (PSPSND viewer/editor) with runtime i18n.
+//
+// Editing model: replacing a sample never touches the container immediately.  The WAV
+// is converted (mono 16-bit, resampled to the original rate) and encoded to PS-ADPCM,
+// and the raw bytes are staged in memory.  A single "Apply and save" then rewrites the
+// whole file and rebuilds the container index once, so no earlier edit can be broken by
+// a later one and no partially-updated file is ever left on disk.
 #ifndef UNICODE
 #define UNICODE
 #endif
@@ -16,6 +22,7 @@
 #include "i18n.hpp"
 #include "log.hpp"
 #include "pspsnd.hpp"
+#include "ui_font.hpp"
 
 using ipsnd::Lang;
 using ipsnd::Pspsnd;
@@ -26,6 +33,7 @@ using ipsnd::S_COL_IDX;
 using ipsnd::S_COL_ORD;
 using ipsnd::S_COL_RATE;
 using ipsnd::S_COL_SEG;
+using ipsnd::S_COL_STATE;
 using ipsnd::T;
 using ipsnd::log_init;
 using ipsnd::log_path;
@@ -44,6 +52,8 @@ std::vector<char> g_playBuf;              // must stay alive while playing
 std::string g_exePath;
 
 const int kLangComboId = 1009;
+const int kNumCols = 7;
+const int kColWidths[kNumCols] = {52, 58, 50, 92, 86, 76, 40};
 
 std::wstring widen(const std::string& s) {
     if (s.empty()) return L"";
@@ -75,27 +85,34 @@ const wchar_t* filter_wav() {
     return buf;
 }
 const wchar_t* filter_bin() {
-    static wchar_t buf[128];
-    swprintf(buf, 128, L"%ls\0*.BIN\0\0", T(ipsnd::S_FILTER_BIN));
+    static wchar_t buf[192];
+    swprintf(buf, 192, L"%ls\0*.BIN\0\0", T(ipsnd::S_FILTER_BIN));
     return buf;
 }
 
-void setColumnText(int i, const wchar_t* text) {
+void setColumnText(int i, const wchar_t* text, int width) {
     LVCOLUMNW c{};
-    c.mask = LVCF_TEXT;
+    c.mask = LVCF_TEXT | LVCF_WIDTH;
     c.pszText = (LPWSTR)text;
+    c.cx = width;
     SendMessageW(g_list, LVM_SETCOLUMNW, (WPARAM)i, (LPARAM)&c);
 }
+
 
 void fillList() {
     ListView_DeleteAllItems(g_list);
     g_rows.clear();
-    if (g_ps.sections.empty()) return;
+    if (g_ps.sections.empty()) {
+        setStatus(T(ipsnd::S_NOFILE));
+        return;
+    }
     SendMessageW(g_list, WM_SETREDRAW, FALSE, 0);
     int row = 0;
     for (const auto& sec : g_ps.sections) {
         for (const auto& s : sec.samples) {
+            bool st = g_ps.staged(s.seg, s.index);
             std::wstring ord = std::to_wstring(row + 1);
+            if (st) ord = L"*" + ord;
             std::wstring seg = std::to_wstring(s.seg);
             std::wstring idx = std::to_wstring(s.index);
             std::wstring rate = std::to_wstring(s.rate);
@@ -113,6 +130,7 @@ void fillList() {
             ListView_SetItemText(g_list, i, 3, &rate[0]);
             ListView_SetItemText(g_list, i, 4, &bytes[0]);
             ListView_SetItemText(g_list, i, 5, dbuf);
+            if (st) ListView_SetItemText(g_list, i, 6, (LPWSTR)T(ipsnd::S_ST_MARK));
             g_rows.emplace_back(s.seg, s.index);
             ++row;
         }
@@ -124,33 +142,42 @@ void fillList() {
              g_ps.raw ? T(ipsnd::S_ST_HINT_RAW) : L"", (int)g_ps.sections.size(), (int)g_rows.size());
     SetWindowTextW(g_hint, hint);
     auto rep = g_ps.check();
-    wchar_t st[256];
-    swprintf(st, 256, T(ipsnd::S_ST_MAIN), (int)rep.sections, (int)rep.samples,
+    wchar_t st[300];
+    swprintf(st, 300, T(ipsnd::S_ST_MAIN), (int)rep.sections, (int)rep.samples,
              (int)rep.problems.size());
-    setStatus(st);
+    if (g_ps.pending()) {
+        wchar_t extra[256];
+        swprintf(extra, 256, T(ipsnd::S_ST_STAGED), (int)g_ps.pending());
+        std::wstring both = std::wstring(st) + L"    " + extra;
+        setStatus(both.c_str());
+    } else {
+        setStatus(st);
+    }
 }
+
+int rowHeight() { return ipsnd::ui_font_height() + 10; }
 
 void layout(HWND hwnd) {
     RECT rc;
     GetClientRect(hwnd, &rc);
-    const int pad = 10, btnW = 120, btnH = 28, gap = 5;
+    const int pad = 10, gap = 4;
+    const int btnH = rowHeight() + 8;
+    const int btnW = 112;
     int bx = pad;
     for (HWND b : {GetDlgItem(hwnd, 1001), GetDlgItem(hwnd, 1002), GetDlgItem(hwnd, 1003),
-                   GetDlgItem(hwnd, 1004), GetDlgItem(hwnd, 1005), GetDlgItem(hwnd, 1006)}) {
+                   GetDlgItem(hwnd, 1004), GetDlgItem(hwnd, 1005), GetDlgItem(hwnd, 1010),
+                   GetDlgItem(hwnd, 1011), GetDlgItem(hwnd, 1008)}) {
         if (!b) continue;
         MoveWindow(b, bx, pad, btnW, btnH, TRUE);
         bx += btnW + gap;
     }
-    MoveWindow(GetDlgItem(hwnd, 1008), bx, pad, 70, btnH, TRUE);
-    bx += 70 + gap;
-    MoveWindow(g_langBox, rc.right - pad - 124, pad + 3, 124, 200, TRUE);
+    MoveWindow(g_langBox, rc.right - pad - 124, pad + 3, 124, 220, TRUE);
     int row2 = pad + btnH + 6;
-    MoveWindow(GetDlgItem(hwnd, 1007), pad, row2 + 2, 310, 20, TRUE);
-    MoveWindow(g_hint, pad + 316, row2 + 2, rc.right - 2 * pad - 316, 20, TRUE);
-    int top = row2 + 24;
-    MoveWindow(g_list, pad, top, rc.right - 2 * pad, rc.bottom - top - 28, TRUE);
-    MoveWindow(g_status, 0, rc.bottom - 24, rc.right, 24, TRUE);
-    (void)bx;
+    MoveWindow(g_hint, pad, row2 + 2, rc.right - 2 * pad, rowHeight(), TRUE);
+    int top = row2 + rowHeight() + 8;
+    int statusH = rowHeight() + 8;
+    MoveWindow(g_list, pad, top, rc.right - 2 * pad, rc.bottom - top - statusH - 2, TRUE);
+    MoveWindow(g_status, 0, rc.bottom - statusH, rc.right, statusH, TRUE);
 }
 
 void doOpen(HWND hwnd) {
@@ -162,6 +189,12 @@ void doOpen(HWND hwnd) {
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH;
     if (!GetOpenFileNameW(&ofn)) return;
+    if (g_ps.pending()) {
+        wchar_t q[256];
+        swprintf(q, 256, T(ipsnd::S_CONFIRM_DISCARD), (int)g_ps.pending());
+        if (MessageBoxW(hwnd, q, T(ipsnd::S_TITLE_CONFIRM), MB_ICONWARNING | MB_YESNO) != IDYES)
+            return;
+    }
     std::string err;
     logf("gui: open request '%s'", narrow(file).c_str());
     if (!g_ps.load(narrow(file), &err)) {
@@ -170,14 +203,14 @@ void doOpen(HWND hwnd) {
         MessageBoxW(hwnd, msg.c_str(), T(ipsnd::S_TITLE_OPENFAIL), MB_ICONERROR);
         return;
     }
-    logf("gui: opened, sections=%zu samples=%zu raw=%d", g_ps.sections.size(),
-         [&] {
-             size_t n = 0;
-             for (auto& s : g_ps.sections) n += s.samples.size();
-             return n;
-         }(),
-         (int)g_ps.raw);
+    g_ps.clear_pending();
+    size_t n = 0;
+    for (auto& s : g_ps.sections) n += s.samples.size();
+    logf("gui: opened, sections=%zu samples=%zu raw=%d", g_ps.sections.size(), n, (int)g_ps.raw);
     fillList();
+    wchar_t st[256];
+    swprintf(st, 256, T(ipsnd::S_ST_READY), g_ps.data.size());
+    setStatus(st);
 }
 
 int selRow() { return ListView_GetNextItem(g_list, -1, LVNI_SELECTED); }
@@ -190,14 +223,19 @@ void doPlay(HWND hwnd) {
     }
     const Sample* s = g_ps.find(g_rows[r].first, g_rows[r].second);
     if (!s) return;
-    auto frames = g_ps.frames(*s);
+    std::vector<uint8_t> frames;
+    if (g_ps.staged(s->seg, s->index)) {
+        frames = g_ps.over[{s->seg, s->index}];   // preview what is staged, not the old audio
+    } else {
+        frames = g_ps.frames(*s);
+    }
     auto pcm = Pspsnd::decode(frames.data(), frames.size());
     auto wav = Pspsnd::wav_bytes(pcm, s->rate);
     g_playBuf.assign(wav.begin(), wav.end());
     PlaySoundW((LPCWSTR)g_playBuf.data(), nullptr, SND_MEMORY | SND_ASYNC | SND_NODEFAULT);
     wchar_t st[256];
     swprintf(st, 256, T(ipsnd::S_ST_PLAYING), s->seg, s->index, s->rate,
-             s->rate ? (s->size / 16.0) * 28.0 / s->rate : 0.0);
+             s->rate ? (double)pcm.size() / s->rate : 0.0);
     setStatus(st);
 }
 
@@ -205,7 +243,12 @@ void doStop() { PlaySoundW(nullptr, nullptr, 0); }
 
 void doExport(HWND hwnd) {
     int r = selRow();
-    if (r < 0 || r >= (int)g_rows.size()) return;
+    if (r < 0 || r >= (int)g_rows.size()) {
+        MessageBoxW(hwnd, T(ipsnd::S_SELECT_FIRST), T(ipsnd::S_TIP), MB_ICONINFORMATION);
+        return;
+    }
+    const Sample* sp = g_ps.find(g_rows[r].first, g_rows[r].second);
+    if (!sp) return;
     wchar_t file[MAX_PATH] = L"sample.wav";
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -226,9 +269,13 @@ void doExport(HWND hwnd) {
     setStatus(st);
 }
 
+// Stage one replacement: WAV -> mono 16-bit -> original rate -> PS-ADPCM, kept in memory.
 void doReplace(HWND hwnd) {
     int r = selRow();
-    if (r < 0 || r >= (int)g_rows.size()) return;
+    if (r < 0 || r >= (int)g_rows.size()) {
+        MessageBoxW(hwnd, T(ipsnd::S_SELECT_FIRST), T(ipsnd::S_TIP), MB_ICONINFORMATION);
+        return;
+    }
     wchar_t file[MAX_PATH] = L"";
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -238,58 +285,26 @@ void doReplace(HWND hwnd) {
     ofn.nMaxFile = MAX_PATH;
     if (!GetOpenFileNameW(&ofn)) return;
     std::string err;
-    size_t written = 0;
-    bool allow = IsDlgButtonChecked(hwnd, 1007) == BST_CHECKED;
-    if (allow) {
-        bool rebuilt = false;
-        if (!g_ps.replace_wav_auto(g_rows[r].first, g_rows[r].second, narrow(file), &written, &rebuilt,
-                                   &err)) {
-            MessageBoxW(hwnd, widen(err).c_str(), T(ipsnd::S_TITLE_REPLACEFAIL), MB_ICONERROR);
-            return;
-        }
-        if (!rebuilt) {
-            wchar_t st[256];
-            swprintf(st, 256, T(ipsnd::S_ST_REPL_SAME), written);
-            setStatus(st);
-            return;
-        }
-        wchar_t out[MAX_PATH] = L"PSPSND_mod.BIN";
-        OPENFILENAMEW sof{};
-        sof.lStructSize = sizeof(sof);
-        sof.hwndOwner = hwnd;
-        sof.lpstrFilter = filter_bin();
-        sof.lpstrFile = out;
-        sof.nMaxFile = MAX_PATH;
-        sof.lpstrDefExt = L"BIN";
-        if (!GetSaveFileNameW(&sof)) return;
-        std::vector<uint8_t> nb;
-        if (!g_ps.rebuild(&nb, &err)) {
-            MessageBoxW(hwnd, widen(err).c_str(), T(ipsnd::S_TITLE_REBUILDFAIL), MB_ICONERROR);
-            return;
-        }
-        std::FILE* f = std::fopen(narrow(out).c_str(), "wb");
-        if (!f) {
-            MessageBoxW(hwnd, T(ipsnd::S_ERR_WRITE_OUT), T(ipsnd::S_TITLE_REBUILDFAIL), MB_ICONERROR);
-            return;
-        }
-        std::fwrite(nb.data(), 1, nb.size(), f);
-        std::fclose(f);
-        wchar_t st[600];
-        swprintf(st, 600, T(ipsnd::S_ST_REPL_REBUILT), written, out, nb.size());
-        setStatus(st);
-        return;
-    }
-    if (!g_ps.replace_wav(g_rows[r].first, g_rows[r].second, narrow(file), &written, &err)) {
+    ipsnd::StageInfo si;
+    if (!g_ps.stage_wav(g_rows[r].first, g_rows[r].second, narrow(file), &si, &err)) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsnd::S_TITLE_REPLACEFAIL), MB_ICONERROR);
         return;
     }
-    wchar_t st[256];
-    swprintf(st, 256, T(ipsnd::S_ST_REPL_SAME), written);
+    fillList();
+    wchar_t st[700];
+    swprintf(st, 700, T(ipsnd::S_ST_STAGED_ONE), g_rows[r].first, g_rows[r].second, si.src_rate,
+             si.src_channels, si.src_bits, si.dst_rate, si.src_frames, si.dst_frames, si.raw_bytes,
+             si.old_bytes);
     setStatus(st);
 }
 
-void doSaveAs(HWND hwnd) {
+// Everything staged so far is written in one pass: rebuild index -> write -> reload.
+void doApply(HWND hwnd) {
     if (g_ps.sections.empty()) return;
+    if (!g_ps.pending()) {
+        MessageBoxW(hwnd, T(ipsnd::S_ERR_NOPENDING), T(ipsnd::S_TIP), MB_ICONINFORMATION);
+        return;
+    }
     wchar_t file[MAX_PATH] = L"PSPSND_mod.BIN";
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -299,13 +314,34 @@ void doSaveAs(HWND hwnd) {
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"BIN";
     if (!GetSaveFileNameW(&ofn)) return;
+    size_t n = g_ps.pending();
+    size_t bytes = 0;
     std::string err;
-    if (!g_ps.save(narrow(file), &err)) {
-        MessageBoxW(hwnd, widen(err).c_str(), T(ipsnd::S_TITLE_SAVEFAIL), MB_ICONERROR);
+    PlaySoundW(nullptr, nullptr, 0);
+    if (!g_ps.commit(narrow(file), &bytes, &err)) {
+        MessageBoxW(hwnd, widen(err).c_str(), T(ipsnd::S_TITLE_APPLYFAIL), MB_ICONERROR);
+        fillList();
         return;
     }
-    wchar_t st[512];
-    swprintf(st, 512, T(ipsnd::S_ST_SAVED), file);
+    fillList();
+    wchar_t st[600];
+    swprintf(st, 600, T(ipsnd::S_ST_APPLIED), (int)n, file, bytes);
+    setStatus(st);
+}
+
+void doRevert(HWND hwnd) {
+    size_t n = g_ps.pending();
+    if (!n) {
+        MessageBoxW(hwnd, T(ipsnd::S_ERR_NOPENDING), T(ipsnd::S_TIP), MB_ICONINFORMATION);
+        return;
+    }
+    wchar_t q[256];
+    swprintf(q, 256, T(ipsnd::S_CONFIRM_DISCARD), (int)n);
+    if (MessageBoxW(hwnd, q, T(ipsnd::S_TITLE_CONFIRM), MB_ICONWARNING | MB_YESNO) != IDYES) return;
+    g_ps.clear_pending();
+    fillList();
+    wchar_t st[256];
+    swprintf(st, 256, T(ipsnd::S_ST_DISCARDED), (int)n);
     setStatus(st);
 }
 
@@ -315,31 +351,29 @@ HWND makeButton(HWND hwnd, int id, const wchar_t* text) {
 }
 
 void applyLang(HWND hwnd) {
+    ipsnd::ui_font_refresh();
     SetWindowTextW(GetDlgItem(hwnd, 1001), T(ipsnd::S_OPEN));
     SetWindowTextW(GetDlgItem(hwnd, 1002), T(ipsnd::S_PLAY));
     SetWindowTextW(GetDlgItem(hwnd, 1003), T(ipsnd::S_STOP));
     SetWindowTextW(GetDlgItem(hwnd, 1004), T(ipsnd::S_EXPORT));
     SetWindowTextW(GetDlgItem(hwnd, 1005), T(ipsnd::S_REPLACE));
-    SetWindowTextW(GetDlgItem(hwnd, 1006), T(ipsnd::S_SAVEAS));
+    SetWindowTextW(GetDlgItem(hwnd, 1010), T(ipsnd::S_APPLY));
+    SetWindowTextW(GetDlgItem(hwnd, 1011), T(ipsnd::S_REVERT));
     SetWindowTextW(GetDlgItem(hwnd, 1008), T(ipsnd::S_LOG));
-    SetWindowTextW(GetDlgItem(hwnd, 1007), T(ipsnd::S_ALLOW));
-    setColumnText(0, T(S_COL_ORD));
-    setColumnText(1, T(S_COL_SEG));
-    setColumnText(2, T(S_COL_IDX));
-    setColumnText(3, T(S_COL_RATE));
-    setColumnText(4, T(S_COL_BYTES));
-    setColumnText(5, T(S_COL_DUR));
-    int widths[] = {56, 70, 56, 100, 90, 90};
-    for (int i = 0; i < 6; ++i) {
-        LVCOLUMNW c{};
-        c.mask = LVCF_WIDTH;
-        c.cx = widths[i];
-        SendMessageW(g_list, LVM_SETCOLUMNW, (WPARAM)i, (LPARAM)&c);
-    }
-    if (g_ps.sections.empty())
-        SetWindowTextW(g_status, T(ipsnd::S_NOFILE));
-    else
+    setColumnText(0, T(S_COL_ORD), kColWidths[0]);
+    setColumnText(1, T(S_COL_SEG), kColWidths[1]);
+    setColumnText(2, T(S_COL_IDX), kColWidths[2]);
+    setColumnText(3, T(S_COL_RATE), kColWidths[3]);
+    setColumnText(4, T(S_COL_BYTES), kColWidths[4]);
+    setColumnText(5, T(S_COL_DUR), kColWidths[5]);
+    setColumnText(6, T(S_COL_STATE), kColWidths[6]);
+    ipsnd::ui_font_apply(hwnd);
+    layout(hwnd);
+    if (g_ps.sections.empty()) {
+        setStatus(T(ipsnd::S_NOFILE));
+    } else {
         fillList();
+    }
 }
 
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
@@ -351,12 +385,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             makeButton(hwnd, 1003, T(ipsnd::S_STOP));
             makeButton(hwnd, 1004, T(ipsnd::S_EXPORT));
             makeButton(hwnd, 1005, T(ipsnd::S_REPLACE));
-            makeButton(hwnd, 1006, T(ipsnd::S_SAVEAS));
+            makeButton(hwnd, 1010, T(ipsnd::S_APPLY));
+            makeButton(hwnd, 1011, T(ipsnd::S_REVERT));
             makeButton(hwnd, 1008, T(ipsnd::S_LOG));
-            HWND chk = CreateWindowExW(0, L"BUTTON", T(ipsnd::S_ALLOW),
-                                       WS_CHILD | WS_VISIBLE | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
-                                       (HMENU)(INT_PTR)1007, nullptr, nullptr);
-            SendMessageW(chk, BM_SETCHECK, BST_CHECKED, 0);
             g_langBox = CreateWindowExW(0, L"COMBOBOX", L"",
                                         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0,
                                         0, hwnd, (HMENU)(INT_PTR)kLangComboId, nullptr, nullptr);
@@ -371,21 +402,26 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                      hwnd, nullptr, nullptr, nullptr);
             ListView_SetExtendedListViewStyle(
                 g_list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
-            const wchar_t* cols[] = {T(S_COL_ORD), T(S_COL_SEG), T(S_COL_IDX),
-                                     T(S_COL_RATE), T(S_COL_BYTES), T(S_COL_DUR)};
-            int widths[] = {56, 70, 56, 100, 90, 90};
-            for (int i = 0; i < 6; ++i) {
+            const wchar_t* cols[kNumCols] = {T(S_COL_ORD),  T(S_COL_SEG),   T(S_COL_IDX),
+                                             T(S_COL_RATE), T(S_COL_BYTES), T(S_COL_DUR),
+                                             T(S_COL_STATE)};
+            for (int i = 0; i < kNumCols; ++i) {
                 LVCOLUMNW c{};
                 c.mask = LVCF_TEXT | LVCF_WIDTH;
                 c.pszText = (LPWSTR)cols[i];
-                c.cx = widths[i];
+                c.cx = kColWidths[i];
                 ListView_InsertColumn(g_list, i, &c);
             }
             g_status = CreateWindowExW(0, STATUSCLASSNAMEW, T(ipsnd::S_NOFILE), WS_CHILD | WS_VISIBLE,
                                        0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
-            HFONT f = (HFONT)GetStockObject(DEFAULT_GUI_FONT);
-            for (HWND h : {g_hint, g_list, g_status, g_langBox})
-                SendMessageW(h, WM_SETFONT, (WPARAM)f, TRUE);
+            ipsnd::ui_font_apply(hwnd);
+            layout(hwnd);
+            return 0;
+        }
+        case WM_GETMINMAXINFO: {
+            auto* mm = (MINMAXINFO*)lp;
+            mm->ptMinTrackSize.x = 1120;
+            mm->ptMinTrackSize.y = 420;
             return 0;
         }
         case WM_SIZE:
@@ -408,11 +444,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case 1003: doStop(); break;
                 case 1004: doExport(hwnd); break;
                 case 1005: doReplace(hwnd); break;
-                case 1006: doSaveAs(hwnd); break;
+                case 1010: doApply(hwnd); break;
+                case 1011: doRevert(hwnd); break;
                 case 1008: {
-                    std::wstring lp = widen(log_path());
+                    std::wstring lp2 = widen(log_path());
                     logf("gui: user opened the log");
-                    ShellExecuteW(nullptr, L"open", lp.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                    ShellExecuteW(nullptr, L"open", lp2.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                     break;
                 }
             }
@@ -477,8 +514,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         g_exePath = exe;
         log_init(exe);
         ipsnd::load_pref(exe);
+        ipsnd::ui_font_init(exe);
         logf("gui: start, argv=%ls", GetCommandLineW());
-        logf("gui: language=%d", (int)ipsnd::get_lang());
+        logf("gui: language=%d face=%ls", (int)ipsnd::get_lang(), ipsnd::ui_font_face_name());
     }
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES};
     InitCommonControlsEx(&icc);
@@ -491,6 +529,39 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     std::wstring shotPath;
     std::wstring openPath;
+    bool fontcheck = false;
+    for (size_t i = 1; i < args.size(); ++i) {
+        if (args[i] == L"--fontcheck") fontcheck = true;
+    }
+    if (fontcheck) {
+        // Prints which face each language actually gets and how it measures, so the
+        // font wiring can be verified without looking at a screenshot.
+        auto measure = [](HFONT f, const wchar_t* s) -> int {
+            HDC dc = CreateCompatibleDC(nullptr);
+            HGDIOBJ old = SelectObject(dc, f);
+            SIZE sz{};
+            GetTextExtentPoint32W(dc, s, (int)wcslen(s), &sz);
+            SelectObject(dc, old);
+            DeleteDC(dc);
+            return sz.cx;
+        };
+        const wchar_t* probe = L"魔法禁书目录 Test 0123 テスト";
+        for (int li = 0; li < 3; ++li) {
+            ipsnd::set_lang((Lang)li);
+            ipsnd::ui_font_refresh();
+            HFONT f = ipsnd::ui_font();
+            int w = f ? measure(f, probe) : -1;
+            HDC dc = CreateCompatibleDC(nullptr);
+            HGDIOBJ old = f ? SelectObject(dc, f) : nullptr;
+            wchar_t got[64] = L"";
+            GetTextFaceW(dc, 64, got);
+            if (f) SelectObject(dc, old);
+            DeleteDC(dc);
+            std::printf("lang=%d face=%ls height=%d width=%d oppo=%d\n", li, got,
+                        ipsnd::ui_font_height(), w, (int)ipsnd::ui_font_oppo_loaded());
+        }
+        return 0;
+    }
     if (args.size() >= 3 && args[1] == L"--shot") {
         shotPath = args[2];
         if (args.size() >= 4) openPath = args[3];
@@ -509,7 +580,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     RegisterClassExW(&wc);
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"IndexPSPSNDEditor", WS_OVERLAPPEDWINDOW,
-                                80, 60, 1000, 620, nullptr, nullptr, inst, nullptr);
+                                60, 50, 1200, 680, nullptr, nullptr, inst, nullptr);
     ShowWindow(hwnd, shotPath.empty() ? show : SW_SHOWNORMAL);
     UpdateWindow(hwnd);
 
