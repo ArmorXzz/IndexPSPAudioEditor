@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "bgm.hpp"
+#include "embedded.hpp"
 #include "log.hpp"
 #include "notes.hpp"
 #include "pspsnd.hpp"
@@ -40,7 +41,7 @@ void usage(const char* prog) {
         "  bgmlist [--json]                 track table (rate, length, loop points)\n"
         "  bgmextract --idx N -o OUT.at3    export the track's RIFF/WAVE image\n"
         "  bgmwav --idx N -o OUT.wav [--decoder PATH]\n"
-        "                                   decode a track to WAV (ffmpeg or at3tool)\n"
+        "                                   decode a track to WAV (built-in decoder)\n"
         "  bgmloop --idx N --start S --end E -o OUT.BIN\n"
         "                                   set loop points (music samples, 0 based)\n"
         "  bgmreplace --idx N --at3 IN.at3 -o OUT.BIN\n"
@@ -193,7 +194,16 @@ int run_bgm(const std::string& file, const std::string& cmd, int argc, char** ar
             std::string exe = argc ? argv[0] : "indexpspaudio";
             const std::size_t p = exe.find_last_of("\\/");
             exe = p == std::string::npos ? std::string(".") : exe.substr(0, p);
-            const auto dec = ipsaudio::Psbgm::find_decoder(exe, std::string());
+            ipsaudio::Psbgm::Decoder dec;
+        {
+            std::string e2;
+            const std::wstring p2 = ipsaudio::extract_embedded_decoder(ipsaudio::utf8_to_wide(exe), &e2);
+            if (!p2.empty()) {
+                dec.path = ipsaudio::wide_to_utf8(p2);
+                dec.kind = ipsaudio::Psbgm::DecoderKind::Embedded;
+            }
+        }
+        if (!dec.ok()) dec = ipsaudio::Psbgm::find_decoder(exe, std::string());
             if (!dec.ok()) {
                 return fail("no ATRAC3+ decoder found (pass --decoder PATH to ffmpeg.exe or at3tool.exe)");
             }
@@ -202,7 +212,19 @@ int run_bgm(const std::string& file, const std::string& cmd, int argc, char** ar
             return 0;
         }
         if (ff.empty()) return fail("--decoder needs a path");
-        const auto dec = ipsaudio::Psbgm::find_decoder(std::string(), ff);
+        ipsaudio::Psbgm::Decoder dec;
+        if (!ff.empty()) {
+            dec.path = ff;
+            dec.kind = ipsaudio::Psbgm::kind_of(ff);
+        } else {
+            std::string e2;
+            const std::wstring p2 = ipsaudio::extract_embedded_decoder(std::wstring(), &e2);
+            if (!p2.empty()) {
+                dec.path = ipsaudio::wide_to_utf8(p2);
+                dec.kind = ipsaudio::Psbgm::DecoderKind::Embedded;
+            }
+        }
+        if (!dec.ok()) dec = ipsaudio::Psbgm::find_decoder(std::string(), ff);
         if (!dec.ok()) return fail("cannot use the given decoder");
         if (!bgm.decode_wav(idx, dec, out, &err)) return fail(err);
         std::printf("wrote %s (decoded with %s)\n", out.c_str(), dec.path.c_str());
