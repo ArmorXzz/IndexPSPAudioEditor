@@ -48,6 +48,19 @@ const wchar_t* kZh[] = {
     L"已另存为 %ls",
     L"未打开文件",
     L"语言",
+    L"应用并保存…",
+    L"放弃修改",
+    L"状态",
+    L"●",
+    L"应用失败",
+    L"当前没有待应用的修改。",
+    L"已暂存：段 %d  #%d   %u Hz %u ch %u bit → %u Hz   %zu → %zu 帧   %zu 字节（原 %u）",
+    L"已暂存 %d 处修改，尚未写入文件。全部改完后点“应用并保存…”统一重建索引。",
+    L"已应用 %d 处修改 → %ls（%zu 字节）",
+    L"确认",
+    L"确定放弃这 %d 处修改？",
+    L"已放弃 %d 处修改",
+    L"已载入 %zu 字节，可开始替换。",
 };
 
 const wchar_t* kEn[] = {
@@ -88,6 +101,19 @@ const wchar_t* kEn[] = {
     L"Saved as %ls",
     L"No file",
     L"Language",
+    L"Apply and save…",
+    L"Discard edits",
+    L"State",
+    L"●",
+    L"Apply failed",
+    L"There are no pending edits.",
+    L"Staged: seg %d  #%d   %u Hz %u ch %u bit -> %u Hz   %zu -> %zu frames   %zu bytes (was %u)",
+    L"%d edit(s) staged, nothing written yet. Use \"Apply and save…\" once when you are done.",
+    L"Applied %d edit(s) -> %ls (%zu bytes)",
+    L"Confirm",
+    L"Discard all %d staged edit(s)?",
+    L"Discarded %d edit(s)",
+    L"Loaded %zu bytes, ready to replace.",
 };
 
 const wchar_t* kJa[] = {
@@ -128,6 +154,19 @@ const wchar_t* kJa[] = {
     L"%ls として保存しました",
     L"ファイル未読み込み",
     L"言語",
+    L"適用して保存…",
+    L"編集を破棄",
+    L"状態",
+    L"●",
+    L"適用失敗",
+    L"適用待ちの編集はありません。",
+    L"保留中: セグ %d  #%d   %u Hz %u ch %u bit → %u Hz   %zu → %zu フレーム   %zu バイト（元 %u）",
+    L"%d 件の編集を保留しています（未書き込み）。終わったら「適用して保存…」で索引を一度に再構築します。",
+    L"%d 件を適用しました → %ls（%zu バイト）",
+    L"確認",
+    L"保留中の %d 件の編集を破棄しますか？",
+    L"%d 件の編集を破棄しました",
+    L"%zu バイトを読み込みました。置換を開始できます。",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");
