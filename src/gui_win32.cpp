@@ -978,7 +978,7 @@ void dumpUi(const wchar_t* file) {
         wchar_t t[128] = L"";
         HWND b = GetDlgItem(g_hwnd, idsB[i]);
         if (b) GetWindowTextW(b, t, 128);
-        std::printf("btn %-10s [%s] vis=%d\n", btns[i], u8(t).c_str(),
+        std::printf("btn %-10s [%s] vis=%d\n", u8(btns[i]).c_str(), u8(t).c_str(),
                     b ? (int)IsWindowVisible(b) : -1);
     }
 }
