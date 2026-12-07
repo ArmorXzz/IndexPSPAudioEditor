@@ -31,6 +31,8 @@
 #include <string>
 #include <vector>
 
+#include "pspsnd.hpp"
+
 namespace ipsaudio {
 
 struct BgmTrack {
@@ -128,6 +130,32 @@ public:
     // no decoder is available or the tool failed.
     bool decode_wav(int index, const Decoder& dec, const std::string& out_wav,
                     std::string* err = nullptr) const;
+
+    // --- ATRAC3+ encoding ---------------------------------------------------
+    // Encoding must go through Sony's at3tool: it is the only tool that writes a
+    // bit-exact `fact`/`smpl` pair the game accepts, and it is what produced the
+    // retail files.  `find_encoder` only accepts at3tool/at9tool.
+    static Decoder find_encoder(const std::string& exe_dir, const std::string& preferred);
+
+    // Converts any supported WAV to `rate` Hz, stereo, 16-bit PCM - the only input
+    // format at3tool accepts.  Returns the frame count of the result.
+    static bool wav_to_at3_input(const std::string& in_wav, std::uint32_t rate,
+                                 const std::string& out_wav, std::uint32_t* frames,
+                                 std::string* err);
+
+    // Runs `at3tool -e [-loop S E]`.  loop_start / loop_end are PCM sample indexes
+    // in the *input* WAV (inclusive on both ends), or negative for no loop.
+    static bool encode_at3(const std::string& at3tool, const std::string& wav,
+                           const std::string& out_at3, std::int64_t loop_start,
+                           std::int64_t loop_end, std::uint32_t* total_samples,
+                           std::string* err);
+
+    // Replaces a track from an arbitrary WAV: converts to the track's own sample
+    // rate as 16-bit stereo, encodes with at3tool (writing the loop markers when
+    // start/end are valid) and stages the resulting AT3 image.
+    bool replace_from_wav(int index, const std::string& wav, const std::string& at3tool,
+                          std::int64_t loop_start, std::int64_t loop_end,
+                          std::string* err = nullptr);
 
     // Empty string when the container is consistent, otherwise one line per
     // problem.
