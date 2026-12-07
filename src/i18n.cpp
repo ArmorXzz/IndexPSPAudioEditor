@@ -101,6 +101,10 @@ const wchar_t* kZh[] = {
     L"起点/终点可填采样数、秒或 0:01.714",
     L"循环点已暂存：%ls − %ls（应用并保存后写入文件）",
     L"前奏 %ls（%u 采样）· 循环体 %ls（%u 采样）· 起点/终点可填采样数、秒或 0:01.714",
+    L"遵循循环点播放",
+    L"循环播放（按采样循环点）",
+    L"无循环点（%u 采样，单次播放）· 在下方填写起点/终点即可创建循环",
+    L"已取消循环（改为单次播放）",
 };
 
 const wchar_t* kEn[] = {
@@ -193,6 +197,10 @@ const wchar_t* kEn[] = {
     L"Start/end accept samples, seconds or 0:01.714",
     L"Loop staged: %ls - %ls (applied when you save)",
     L"Intro %ls (%u samples) - loop body %ls (%u samples) - start/end accept samples, seconds or 0:01.714",
+    L"Follow loop points",
+    L"Loop at the sample's loop points",
+    L"No loop points (%u samples, plays once) - fill in start/end below to create one",
+    L"Loop removed (plays once)",
 };
 
 const wchar_t* kJa[] = {
@@ -285,6 +293,10 @@ const wchar_t* kJa[] = {
     L"開始/終点はサンプル数・秒・0:01.714 で入力できます",
     L"ループ点を保留しました：%ls − %ls（保存時に書き込み）",
     L"イントロ %ls（%u サンプル）・ループ本体 %ls（%u サンプル）・開始/終点はサンプル数/秒/0:01.714 で入力",
+    L"ループ位置に従って再生",
+    L"ループ位置で繰り返す",
+    L"ループ位置なし（%u サンプル・1 回再生）— 下の開始/終了で作成できます",
+    L"ループを解除しました（1 回再生）",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");
