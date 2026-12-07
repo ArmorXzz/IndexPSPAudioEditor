@@ -90,10 +90,10 @@ enum StrId {
     S_FILTER_AT3,
     S_NOTE_HINT_BGM,
     S_REPLACE_AT3,
-    S_ST_PLAYFAIL,
     S_TITLE_DECODER,
     S_PICK_DECODER,
     S_DECODER_SAVED,
+    S_ST_PLAYFAIL,
     S_COUNT
 };
 
