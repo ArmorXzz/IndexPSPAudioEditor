@@ -127,32 +127,6 @@ Kind sniff(const std::string& path) {
     return Kind::Unknown;
 }
 
-// note-set / note-get share the "kind a [b] text" argument layout.
-bool parse_note_args(int argc, char** argv, int first, std::string* kind, int* a, int* b,
-                     std::string* text) {
-    if (first + 2 > argc) return false;
-    *kind = argv[first];
-    *a = std::atoi(argv[first + 1]);
-    int next = first + 2;
-    *b = -1;
-    if (next < argc) {
-        char* end = nullptr;
-        const long v = std::strtol(argv[next], &end, 10);
-        if (end && *end == '\0' && end != argv[next]) {
-            *b = static_cast<int>(v);
-            ++next;
-        }
-    }
-    if (text) {
-        text->clear();
-        for (int i = next; i < argc; ++i) {
-            if (i > next) *text += ' ';
-            *text += argv[i];
-        }
-    }
-    return *kind == "pspsnd" || *kind == "bgm";
-}
-
 int run_bgm(const std::string& file, const std::string& cmd, int argc, char** argv) {
     ipsaudio::Psbgm bgm;
     std::string err;
@@ -326,9 +300,37 @@ int main(int argc, char** argv) {
         std::string kind;
         int a = -1, b = -1;
         std::string text;
-        if (!parse_note_args(argc, argv, 3, &kind, &a, &b, cmd == "note-set" ? &text : nullptr)) {
+        int first = 3;
+        // "note-set <file> [pspsnd|bgm] A [B] <text>"; the kind may be omitted.
+        if (first < argc) {
+            const std::string maybe = argv[first];
+            if (maybe == "pspsnd" || maybe == "bgm") {
+                kind = maybe;
+                first += 1;
+            }
+        }
+        if (kind.empty()) kind = (sniff(file) == Kind::Psbgm) ? "bgm" : "pspsnd";
+        if (first >= argc) {
             usage(argv[0]);
             return 2;
+        }
+        a = std::atoi(argv[first]);
+        int next = first + 1;
+        b = -1;
+        if (next < argc) {
+            char* end = nullptr;
+            const long v = std::strtol(argv[next], &end, 10);
+            if (end && *end == '\0' && end != argv[next]) {
+                b = static_cast<int>(v);
+                ++next;
+            }
+        }
+        if (cmd == "note-set") {
+            text.clear();
+            for (int i = next; i < argc; ++i) {
+                if (i > next) text += ' ';
+                text += argv[i];
+            }
         }
         if (cmd == "note-get") {
             const std::wstring v = notes.get(kind.c_str(), a, b);
