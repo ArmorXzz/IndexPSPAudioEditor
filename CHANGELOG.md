@@ -1,5 +1,18 @@
 # Changelog
 
+## v0.6.1
+- **PSPBGM preview actually works now.** The decoder is no longer hard-wired to ffmpeg: Sony's
+  `at3tool.exe` is supported too and is preferred when present, because `at3tool -d -repeat 1`
+  returns exactly `fact[0]` samples (the default appends one loop iteration, which made a track
+  sound longer than it is).
+- Decoder resolution: `--decoder`/`--ffmpeg` > `decoder=` in the ini > next to the exe > `tools\` >
+  `PATH` > the usual AT9/AT3 converter install folders. If nothing is found, the first Preview click
+  offers a file picker and remembers the choice as `decoder=<path>` in `IndexPSPAudioEditor.ini`.
+- A failed `PlaySound()` is now reported in the status bar instead of doing nothing.
+- `--previewtest <file> <track>`: headless self-check of the whole preview path (sniff, decoder,
+  decode, play) that prints the decoded frame count and whether playback started.
+- New strings: decoder title, picker prompt, "decoder remembered", "playback failed".
+
 ## v0.6.0
 - Renamed to **IndexPSPAudioEditor** (was IndexPSPSNDEditor): the editor now handles two container
   formats, so the name no longer says "PSPSND" only.
