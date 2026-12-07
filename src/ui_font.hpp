@@ -1,6 +1,9 @@
 // UI fonts: OPPO Sans 4.0 (unmodified copy shipped in fonts\) for zh/en, a normal
 // Japanese system face for ja.  Loaded privately, never installed system-wide.
 #pragma once
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 
 namespace ipsaudio {

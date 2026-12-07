@@ -1,6 +1,9 @@
 #include <map>
 #include "i18n.hpp"
 
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 
 #include <cstdio>

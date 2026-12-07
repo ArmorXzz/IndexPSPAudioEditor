@@ -105,6 +105,10 @@ public:
                          std::string* err = nullptr, WavInfo* info = nullptr);
     static std::vector<uint8_t> wav_bytes(const std::vector<int16_t>& pcm, uint32_t rate);
     static std::vector<int16_t> resample(const std::vector<int16_t>& pcm, uint32_t src, uint32_t dst);
+    // Converts one sample of a WAV data chunk to 16-bit scale.  `format` is the real
+    // format tag (1 = PCM, 3 = IEEE float) and `bits` its depth; used by the encoder
+    // path to read stereo sources.
+    static int16_t int16_of(const uint8_t* p, uint32_t format, uint32_t bits);
 
     bool extract_wav(int seg, int index, const std::string& out, size_t* nsamples, std::string* err);
     bool replace_wav(int seg, int index, const std::string& wav, size_t* written, std::string* err);

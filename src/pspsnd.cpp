@@ -12,6 +12,9 @@
 #include <sstream>
 
 #if defined(_WIN32)
+#ifndef NOMINMAX
+#define NOMINMAX
+#endif
 #include <windows.h>
 #endif
 
@@ -659,6 +662,17 @@ static inline int32_t int_sample16(const uint8_t* p, uint32_t bits) {
         default:
             return 0;
     }
+}
+
+int16_t Pspsnd::int16_of(const uint8_t* p, uint32_t format, uint32_t bits) {
+    if (format == 3) {
+        const double u = unit_sample(p, bits);
+        double v = u * 32767.0;
+        if (v > 32767.0) v = 32767.0;
+        if (v < -32768.0) v = -32768.0;
+        return static_cast<int16_t>(v < 0 ? v - 0.5 : v + 0.5);
+    }
+    return static_cast<int16_t>(int_sample16(p, bits));
 }
 
 bool Pspsnd::read_wav(const std::string& p, std::vector<int16_t>* pcm, uint32_t* rate,

@@ -1,13 +1,29 @@
 name: ci
-on: [push, pull_request]
+on:
+  push:
+    paths:
+      - 'src/**'
+      - 'tests/**'
+      - 'res/**'
+      - 'tools/*.c'
+      - 'tools/*.sh'
+      - 'CMakeLists.txt'
+      - 'build_mingw.bat'
+      - 'build_msvc.bat'
+      - '.github/workflows/ci.yml'
+  pull_request:
+  workflow_dispatch:
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
 jobs:
   cpp:
     runs-on: windows-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v5
       - name: Configure
-        run: cmake -S . -B build
+        run: cmake -S . -B build -A x64
       - name: Build
-        run: cmake --build build --config Release
+        run: cmake --build build --config Release --parallel
       - name: Test
         run: ctest --test-dir build -C Release --output-on-failure
