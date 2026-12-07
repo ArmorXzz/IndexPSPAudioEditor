@@ -1,4 +1,4 @@
-// IndexPSPAudioEditor - loop-aware waveOut playback (see audio_out.hpp).
+// IndexPSPAudioEditor - loop-aware waveOut playback with seeking (audio_out.hpp).
 #include "audio_out.hpp"
 
 #include <atomic>
@@ -17,8 +17,9 @@ namespace {
 
 #ifdef _WIN32
 
-constexpr int kBuffers = 4;
-constexpr size_t kBufferFrames = 2048;
+constexpr int kBuffers = 3;
+constexpr size_t kBufferFrames = 1024;
+constexpr size_t kNoSeek = static_cast<size_t>(-1);
 
 std::mutex g_mutex;
 std::thread g_thread;
@@ -26,7 +27,7 @@ std::atomic<bool> g_running{false};
 std::atomic<bool> g_playing{false};
 std::atomic<uint32_t> g_rate{0};
 
-std::vector<int16_t> g_pcm;   // interleaved
+std::vector<int16_t> g_pcm;  // interleaved
 uint32_t g_sample_rate = 44100;
 uint16_t g_channels = 1;
 size_t g_frames = 0;
@@ -34,12 +35,36 @@ size_t g_loop_begin = 0;
 size_t g_loop_end = 0;
 bool g_loop = false;
 
+std::atomic<size_t> g_play_pos{0};   // frames actually played out of the device
+std::atomic<size_t> g_seek{kNoSeek}; // pending seek target (frames)
+std::atomic<int> g_transport{0};
+std::atomic<bool> g_paused_state{false};     // 0 = none, 1 = pause, 2 = resume
+
 struct Player {
     HWAVEOUT dev = nullptr;
     WAVEHDR hdr[kBuffers] = {};
     std::vector<int16_t> buf[kBuffers];
     size_t pos = 0;  // next frame to copy
 };
+
+// Advances a position by `count` frames, wrapping inside the loop range.
+size_t advance(size_t pos, size_t count) {
+    if (!g_loop || g_loop_end <= g_loop_begin) {
+        size_t p = pos + count;
+        return p > g_frames ? g_frames : p;
+    }
+    size_t p = pos;
+    size_t left = count;
+    while (left > 0) {
+        if (p >= g_loop_end) p = g_loop_begin;
+        const size_t until = g_loop_end - p;
+        const size_t take = left < until ? left : until;
+        p += take;
+        left -= take;
+    }
+    if (p >= g_loop_end) p = g_loop_begin;
+    return p;
+}
 
 // Fills buffer `index` from the current position, honouring the loop range.
 // Returns the number of frames written (0 = nothing left to play).
@@ -77,12 +102,15 @@ size_t fill(Player& p, int index) {
     h.dwBufferLength = (DWORD)(written * frame_bytes);
     h.dwFlags = 0;
     h.dwLoops = 0;
+    // h.dwUser is filled in by queue() with the frame this buffer starts at, so
+    // the completion handler can report an accurate position across loop wraps.
     return written;
 }
 
-bool queue(Player& p, int index) {
+bool queue(Player& p, int index, size_t start_frame) {
     if (fill(p, index) == 0) return false;
     WAVEHDR& h = p.hdr[index];
+    h.dwUser = (DWORD_PTR)start_frame;
     if (waveOutPrepareHeader(p.dev, &h, sizeof(h)) != MMSYSERR_NOERROR) return false;
     if (waveOutWrite(p.dev, &h, sizeof(h)) != MMSYSERR_NOERROR) {
         waveOutUnprepareHeader(p.dev, &h, sizeof(h));
@@ -94,10 +122,39 @@ bool queue(Player& p, int index) {
 void worker(Player* pp) {
     Player& p = *pp;
     for (int i = 0; i < kBuffers; ++i) {
-        if (!queue(p, i)) p.hdr[i].dwBufferLength = 0;
+        const size_t s = p.pos;
+        if (!queue(p, i, s)) p.hdr[i].dwBufferLength = 0;
     }
 
     while (g_running.load()) {
+        // The UI thread can request a seek or a pause/resume; all device calls
+        // stay on this thread so the header lifetimes are simple.
+        const size_t target = g_seek.exchange(kNoSeek);
+        if (target != kNoSeek) {
+            waveOutReset(p.dev);
+            for (int i = 0; i < kBuffers; ++i) {
+                WAVEHDR& h = p.hdr[i];
+                if (h.dwFlags & WHDR_PREPARED) waveOutUnprepareHeader(p.dev, &h, sizeof(h));
+                h.dwFlags = 0;
+                h.dwBufferLength = 0;
+            }
+            p.pos = target < g_frames ? target : (g_loop ? g_loop_begin : 0);
+            g_play_pos.store(p.pos);
+            for (int i = 0; i < kBuffers; ++i) {
+                const size_t s = p.pos;
+                if (!queue(p, i, s)) p.hdr[i].dwBufferLength = 0;
+            }
+            continue;
+        }
+        const int tr = g_transport.exchange(0);
+        if (tr == 1) {
+            waveOutPause(p.dev);
+            g_paused_state.store(true);
+        } else if (tr == 2) {
+            waveOutRestart(p.dev);
+            g_paused_state.store(false);
+        }
+
         bool idle = true;
         for (int i = 0; i < kBuffers && g_running.load(); ++i) {
             WAVEHDR& h = p.hdr[i];
@@ -107,12 +164,16 @@ void worker(Player* pp) {
                 continue;
             }
             waveOutUnprepareHeader(p.dev, &h, sizeof(h));
+            const size_t frames = h.dwBufferLength / (sizeof(int16_t) * (size_t)g_channels);
+            const size_t from = (size_t)h.dwUser;
+            g_play_pos.store(advance(from, frames));
             h.dwFlags = 0;
             if (!g_loop && p.pos >= g_frames) {
                 h.dwBufferLength = 0;  // nothing left: retire
                 continue;
             }
-            if (!queue(p, i)) {
+            const size_t s = p.pos;
+            if (!queue(p, i, s)) {
                 h.dwBufferLength = 0;
                 continue;
             }
@@ -148,6 +209,7 @@ void stop_locked() {
 bool ao_play(const AudioClip& clip, std::string* err) {
 #ifdef _WIN32
     std::lock_guard<std::mutex> lock(g_mutex);
+    g_paused_state.store(false);
     stop_locked();
     if (clip.pcm.empty() || clip.rate == 0 || clip.channels == 0) {
         if (err) *err = "nothing to play";
@@ -163,6 +225,9 @@ bool ao_play(const AudioClip& clip, std::string* err) {
     g_loop_end = g_loop ? (clip.loop_end > g_frames ? g_frames : clip.loop_end) : g_frames;
     if (g_loop_end <= g_loop_begin) g_loop = false;
     g_rate.store(g_sample_rate);
+    g_play_pos.store(0);
+    g_seek.store(kNoSeek);
+    g_transport.store(0);
 
     WAVEFORMATEX fmt{};
     fmt.wFormatTag = WAVE_FORMAT_PCM;
@@ -181,6 +246,7 @@ bool ao_play(const AudioClip& clip, std::string* err) {
         return false;
     }
     g_running.store(true);
+    g_paused_state.store(false);
     g_playing.store(true);
     g_thread = std::thread(worker, p);
     (void)err;
@@ -192,6 +258,8 @@ bool ao_play(const AudioClip& clip, std::string* err) {
 #endif
 }
 
+bool ao_paused() { return g_paused_state.load(); }
+
 void ao_stop() {
 #ifdef _WIN32
     std::lock_guard<std::mutex> lock(g_mutex);
@@ -202,5 +270,46 @@ void ao_stop() {
 bool ao_playing() { return g_playing.load(); }
 
 uint32_t ao_rate() { return g_rate.load(); }
+
+uint32_t ao_length() {
+#ifdef _WIN32
+    return (uint32_t)g_frames;
+#else
+    return 0;
+#endif
+}
+
+uint32_t ao_position() {
+#ifdef _WIN32
+    const size_t p = g_play_pos.load();
+    return (uint32_t)(p > g_frames ? g_frames : p);
+#else
+    return 0;
+#endif
+}
+
+bool ao_seek(uint32_t frame) {
+#ifdef _WIN32
+    if (!g_playing.load()) return false;
+    if (frame > g_frames) frame = (uint32_t)g_frames;
+    g_seek.store((size_t)frame);
+    return true;
+#else
+    (void)frame;
+    return false;
+#endif
+}
+
+void ao_pause() {
+#ifdef _WIN32
+    if (g_playing.load()) g_transport.store(1);
+#endif
+}
+
+void ao_resume() {
+#ifdef _WIN32
+    if (g_playing.load()) g_transport.store(2);
+#endif
+}
 
 }  // namespace ipsaudio
