@@ -21,12 +21,19 @@
 #include <windows.h>
 #endif
 
+namespace ipsaudio {
+// Defined in webui.cpp: a local HTTP server plus a browser front-end.  All
+// container work still happens in this C++ core.
+int run_web_ui(const std::string& initial_file);
+}  // namespace ipsaudio
+
 namespace {
 
 void usage(const char* prog) {
     std::printf(
         "IndexPSPAudioEditor (C++ build)\n"
-        "usage: %s <file> <command> [options]\n\n"
+        "usage: %s <file> <command> [options]\n"
+        "       indexpspaudio --web [container]   (player UI in a browser window)\n\n"
         "PSPSND commands:\n"
         "  check                            structural report (JSON)\n"
         "  list [--seg N]                   list sections / samples\n"
@@ -330,6 +337,29 @@ int run_bgm(const std::string& file, const std::string& cmd, int argc, char** ar
         return 0;
     }
 
+    if (cmd == "bgmappend") {
+        std::string wav, out, at3tool;
+        int rate = 44100, ls = -1, le = -1;
+        if (!opt(argc, argv, "--wav", &wav) || !opt(argc, argv, "-o", &out)) {
+            usage(argv[0]);
+            return 2;
+        }
+        opt_int(argc, argv, "--rate", &rate);
+        opt_pair(argc, argv, "--loop", &ls, &le);
+        if (!opt(argc, argv, "--at3tool", &at3tool)) {
+            const ipsaudio::Psbgm::Decoder d = ipsaudio::Psbgm::find_encoder(dir_of(file), "");
+            at3tool = d.ok() ? d.path : std::string();
+        }
+        if (at3tool.empty()) return fail("at3tool.exe not found (pass --at3tool PATH)");
+        const std::size_t before = bgm.count();
+        if (!bgm.append_track(wav, static_cast<std::uint32_t>(rate), ls, le, at3tool, &err))
+            return fail(err);
+        if (!bgm.commit(out, &err)) return fail(err);
+        std::printf("wrote %s  tracks %zu -> %zu  (new track %zu)\n", out.c_str(), before,
+                    bgm.count(), bgm.count() - 1);
+        return 0;
+    }
+
     if (cmd == "bgmrebuild") {
         std::string out;
         if (!opt(argc, argv, "-o", &out)) {
@@ -351,6 +381,16 @@ int run_bgm(const std::string& file, const std::string& cmd, int argc, char** ar
 
 int main(int argc, char** argv) {
     ipsaudio::log_init(argc ? argv[0] : "indexpspaudio");
+    // Web UI: `indexpspaudio --web [container]` (starts a local server and opens a browser).
+    for (int i = 1; i < argc; ++i) {
+        if (std::string(argv[i]) != "--web") continue;
+        std::string initial;
+        for (int k = 1; k < argc; ++k) {
+            const std::string a = argv[k];
+            if (a != "--web" && !a.empty() && a[0] != '-') initial = a;
+        }
+        return ipsaudio::run_web_ui(initial);
+    }
     if (argc < 3) {
         usage(argc ? argv[0] : "indexpspaudio");
         return 2;
@@ -501,6 +541,24 @@ int main(int argc, char** argv) {
         if (!ps.extract_wav(seg, idx, out, &n, &err)) return fail(err);
         std::printf("wrote %s  %zu samples  %u Hz\n", out.c_str(), n,
                     ps.find(seg, idx)->rate);
+        return 0;
+    }
+
+    if (cmd == "append") {
+        std::string wav, out;
+        int seg = 0, rate = 0, ls = -1, le = -1;
+        if (!opt_int(argc, argv, "--seg", &seg) || !opt(argc, argv, "--wav", &wav) ||
+            !opt(argc, argv, "-o", &out)) {
+            usage(argv[0]);
+            return 2;
+        }
+        opt_int(argc, argv, "--rate", &rate);
+        opt_pair(argc, argv, "--loop", &ls, &le);
+        if (!ps.append_sample(seg, wav, static_cast<std::uint32_t>(rate), ls, le, &err))
+            return fail(err);
+        std::size_t bytes = 0;
+        if (!ps.commit(out, &bytes, &err)) return fail(err);
+        std::printf("wrote %s  section %d  new sample  %zu bytes total\n", out.c_str(), seg, bytes);
         return 0;
     }
 

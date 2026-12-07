@@ -49,6 +49,13 @@ using ipsaudio::T;
 using ipsaudio::log_path;
 using ipsaudio::logf;
 
+
+namespace ipsaudio {
+// Defined in webui.cpp: local HTTP server + browser front-end (all container
+// work stays in this C++ core).
+int run_web_ui(const std::string& initial_file);
+}  // namespace ipsaudio
+
 namespace {
 
 enum Kind { KIND_NONE = 0, KIND_SND = 1, KIND_BGM = 2 };
@@ -2422,6 +2429,16 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
         for (int i = 0; i < argc; ++i) args.push_back(argv[i]);
         LocalFree(argv);
+    }
+    // --web: run the browser based player UI instead of the Win32 window.
+    for (std::size_t i = 1; i < args.size(); ++i) {
+        if (args[i] != L"--web") continue;
+        std::string initial;
+        for (std::size_t k = 1; k < args.size(); ++k) {
+            if (args[k] == L"--web" || args[k].empty() || args[k][0] == L'-') continue;
+            initial = ipsaudio::wide_to_utf8(args[k]);
+        }
+        return ipsaudio::run_web_ui(initial);
     }
     for (size_t i = 1; i + 1 < args.size(); ++i) {
         if (args[i] == L"--decoder" || args[i] == L"--ffmpeg") {

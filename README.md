@@ -106,6 +106,28 @@ base instead of a half-edited file (re-encoding the same sample repeatedly degra
 Use them only with a copy of the game you legally own; they contain no code, only audio containers
 from *Toaru Majutsu no Index PSP*.
 
+## Web UI mode
+
+```
+indexpspaudio-gui.exe --web [path\to\PSPSND.BIN | PSPBGM.BIN]
+```
+
+The editor then
+
+1. starts a tiny HTTP server bound to `127.0.0.1` on a free port,
+2. opens Microsoft Edge or Google Chrome with `--app=<url>` so it looks like a
+   normal application window (resizable, `⛶` enters full screen),
+3. serves the player UI from resources compiled into the executable.
+
+All decoding, encoding, loop-point editing, note/mark sidecars and the index
+rebuild still run in the C++ core; the browser is only a view. Nothing is
+exposed outside `127.0.0.1`, and `/api/quit` (or closing the console window)
+shuts the server down.
+
+The web UI can append new entries: pick a WAV, choose the sample rate, set
+optional A/B loop points, and the entry is encoded and appended in memory. The
+index is rebuilt only when you press **Save & export…**.
+
 ## Requirements
 
 - No runtime dependencies: PSPSND editing, PSPBGM preview, WAV export, loop editing and container

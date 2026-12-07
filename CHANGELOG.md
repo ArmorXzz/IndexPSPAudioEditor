@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.11.0
+
+Browser based player UI, plus appending new entries to a container.
+
+### Added
+- `--web [container]` mode: the editor starts a small HTTP server on `127.0.0.1`
+  (a free port, chosen by the OS) and opens a browser window in `--app` mode.
+  The front-end is plain HTML/CSS/JS embedded in the executable; every bit of
+  container work still happens in the C++ core.
+- **Append a new entry** from a WAV: pick a sample rate (or keep the file's own),
+  optionally set A/B loop points, and the tool resamples, encodes (PS-ADPCM for
+  PSPSND, ATRAC3+ via `at3tool` for PSPBGM) and appends it. The index is rebuilt
+  once, at save time.
+- The web UI has a transport bar with seek, A/B markers, per-entry notes, colour
+  marks, revert, and a container switcher (PSPSND / PSPBGM), so both formats can
+  be edited side by side in one session.
+- `--web` is also accepted by the GUI executable (`indexpspaudio-gui.exe --web …`).
+
+### Changed
+- `build_mingw.bat` / `build_msvc.bat` / `CMakeLists.txt` link `ws2_32` and
+  `comdlg32` for the local server and the native file pickers.
+
 ## v0.10.1
 
 ### Fixed

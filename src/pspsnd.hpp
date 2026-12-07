@@ -82,6 +82,13 @@ public:
 
     const Section& section(int seg) const { return sections.at((size_t)seg); }
     const Sample* find(int seg, int index) const;
+
+    // Total number of samples over all sections.
+    std::size_t sample_count() const {
+        std::size_t n = 0;
+        for (const Section& s : sections) n += s.samples.size();
+        return n;
+    }
     std::vector<uint8_t> frames(const Sample& s) const;
 
     // PS-ADPCM
@@ -98,6 +105,13 @@ public:
     // startFrame < 0 disables the loop (single 0x07 terminator instead).
     bool set_sample_loop(int seg, int index, int64_t startFrame, int64_t endFrame,
                          std::string* err);
+
+    // Appends a new sample at the end of one section (a new PPVA record is created and
+    // the section is re-laid out).  `rate` 0 means "keep the WAV's own rate".  The loop
+    // points are PS-ADPCM sample indices (not frames); pass end <= start for one-shot.
+    // Everything is staged: call commit()/rebuild() to refresh the container index.
+    bool append_sample(int seg, const std::string& wav, uint32_t rate, int64_t loop_start,
+                       int64_t loop_end, std::string* err = nullptr);
 
     // WAV: accepts integer PCM 8/16/24/32 and IEEE float 32/64, any channel count.
     // Output is always mono 16-bit; extra channels are averaged (not dropped).

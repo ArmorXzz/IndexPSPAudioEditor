@@ -1128,6 +1128,64 @@ bool Pspsnd::commit(const std::string& out, size_t* bytes, std::string* err) {
     return true;
 }
 
+bool Pspsnd::append_sample(int seg, const std::string& wav, uint32_t rate, int64_t loop_start,
+                           int64_t loop_end, std::string* err) {
+    if (raw) {
+        if (err) *err = "a raw single-section file cannot hold extra samples";
+        return false;
+    }
+    Section* sec = nullptr;
+    for (auto& s : sections)
+        if (s.index == seg) sec = &s;
+    if (!sec) {
+        if (err) *err = "no such section: " + std::to_string(seg);
+        return false;
+    }
+    std::vector<int16_t> pcm;
+    uint32_t src_rate = 0;
+    if (!read_wav(wav, &pcm, &src_rate, err, nullptr)) return false;
+    if (rate == 0) rate = src_rate;
+    if (rate < 4000 || rate > 96000) {
+        if (err) *err = "unsupported sample rate";
+        return false;
+    }
+    if (src_rate != rate) pcm = resample(pcm, src_rate, rate);
+    std::vector<uint8_t> bytes = encode_best(pcm);
+    if (bytes.empty()) {
+        if (err) *err = "cannot encode";
+        return false;
+    }
+    while (bytes.size() % 16) bytes.push_back(0);
+
+    const int new_index = (int)sec->last + 1;
+    Sample sp;
+    sp.seg = seg;
+    sp.index = new_index;
+    sp.rate = rate;
+    sp.size = (uint32_t)bytes.size();
+    sp.off = 0;
+    sp.abs_off = 0;
+    sp.has_loop = false;
+    if (loop_end > loop_start && loop_start >= 0) {
+        const uint32_t frames = (uint32_t)(bytes.size() / 16);
+        int64_t sf = loop_start / 28;
+        int64_t ef = loop_end / 28;
+        if (sf < 0) sf = 0;
+        if (ef >= (int64_t)frames) ef = (int64_t)frames - 1;
+        if (sf <= ef && ef >= 0) {
+            write_loop_flags(bytes, (uint32_t)sf, (uint32_t)ef);
+            sp.has_loop = true;
+            sp.loop_start_frame = (uint32_t)sf;
+            sp.loop_end_frame = (uint32_t)ef;
+        }
+    }
+    sec->last = (uint32_t)new_index;
+    sec->samples.push_back(sp);
+    over[std::make_pair(seg, new_index)] = std::move(bytes);
+    logf("append: seg %d #%d rate=%u pcm=%zu", seg, new_index, rate, pcm.size());
+    return true;
+}
+
 bool Pspsnd::rebuild(std::vector<uint8_t>* out, std::string* err) const {
     if (sections.empty()) {
         if (err) *err = "nothing loaded";
@@ -1170,6 +1228,10 @@ bool Pspsnd::rebuild(std::vector<uint8_t>* out, std::string* err) const {
         std::vector<uint8_t> buf(data.begin() + (ptrdiff_t)sec.start,
                                  data.begin() + (ptrdiff_t)hdr_end);
         const uint32_t last = sec.last;
+        // The record count lives in the PPVA header; append_sample() grows it, so it has
+        // to be written back here or a reload would drop the new records.
+        if (sec.ppva + 0x14 + 4 <= data.size() && sec.ppva >= sec.start)
+            put32(buf, (size_t)(sec.ppva - sec.start) + 0x14, sec.last);
         const size_t recs = (size_t)(last + 1) * 16;
         buf.resize((hdr_end - sec.start) + recs, 0);
         for (uint32_t k = 0; k <= last; ++k) {

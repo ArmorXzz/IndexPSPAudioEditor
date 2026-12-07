@@ -159,11 +159,19 @@ public:
                           std::int64_t loop_start, std::int64_t loop_end,
                           std::string* err = nullptr);
 
+    // Appends a brand-new track: the WAV is resampled to `rate`, encoded with at3tool and
+    // put at the end of the container.  The table and the container are rebuilt on commit().
+    bool append_track(const std::string& wav, std::uint32_t rate, std::int64_t loop_start,
+                      std::int64_t loop_end, const std::string& at3tool,
+                      std::string* err = nullptr);
+
     // Empty string when the container is consistent, otherwise one line per
     // problem.
     std::string check() const;
     // Quick content sniff: is this buffer a PSPBGM container?
     static bool looks_like(const std::uint8_t* data, std::size_t n);
+    // Reads the first bytes of a file and applies looks_like().
+    static bool looks_like_file(const std::string& path);
 
 private:
     bool parse(std::string* err);

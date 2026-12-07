@@ -196,6 +196,16 @@ bool Psbgm::looks_like(const std::uint8_t* d, std::size_t n) {
     return off + 12 <= n && fourcc(d + off, "RIFF") && fourcc(d + off + 8, "WAVE");
 }
 
+bool Psbgm::looks_like_file(const std::string& path) {
+    // The header plus the first slot header is enough to tell PSPBGM from PSPSND.
+    std::FILE* f = std::fopen(path.c_str(), "rb");
+    if (!f) return false;
+    std::uint8_t buf[0x8000];
+    const std::size_t n = std::fread(buf, 1, sizeof(buf), f);
+    std::fclose(f);
+    return looks_like(buf, n);
+}
+
 bool Psbgm::load(const std::string& path, std::string* err) {
     std::vector<std::uint8_t> buf;
     if (!read_file_bytes(path, &buf)) {
@@ -437,6 +447,56 @@ bool Psbgm::staged(int index) const { return over_.find(index) != over_.end(); }
 void Psbgm::clear_pending() { over_.clear(); }
 
 void Psbgm::unstage(int index) { over_.erase(index); }
+
+bool Psbgm::append_track(const std::string& wav, std::uint32_t rate, std::int64_t loop_start,
+                          std::int64_t loop_end, const std::string& at3tool, std::string* err) {
+    if (tracks_.empty()) {
+        if (err) *err = "nothing loaded";
+        return false;
+    }
+    if (rate < 8000 || rate > 48000) {
+        if (err) *err = "unsupported sample rate for ATRAC3+";
+        return false;
+    }
+    const std::size_t slash = path_.find_last_of("\\/");
+    const std::string dir =
+        (slash == std::string::npos) ? std::string() : path_.substr(0, slash + 1);
+    const std::string tmp_wav = dir + "ipsaudio_append.tmp.wav";
+    const std::string tmp_at3 = dir + "ipsaudio_append.tmp.at3";
+    std::uint32_t frames = 0;
+    if (!wav_to_at3_input(wav, rate, tmp_wav, &frames, err)) {
+        std::remove(tmp_wav.c_str());
+        return false;
+    }
+    std::uint32_t total = 0;
+    const bool enc = encode_at3(at3tool, tmp_wav, tmp_at3, loop_start, loop_end, &total, err);
+    std::remove(tmp_wav.c_str());
+    if (!enc) {
+        std::remove(tmp_at3.c_str());
+        return false;
+    }
+    std::vector<std::uint8_t> image;
+    if (!read_file_bytes(tmp_at3, &image)) {
+        std::remove(tmp_at3.c_str());
+        if (err) *err = "cannot read the encoded track";
+        return false;
+    }
+    std::remove(tmp_at3.c_str());
+    if (image.size() < 12) {
+        if (err) *err = "encoder produced no data";
+        return false;
+    }
+    BgmTrack t;
+    t.index = (int)tracks_.size();
+    t.size = image.size();
+    t.rate = rate;
+    t.total_samples = total;
+    t.riff_ok = true;
+    tracks_.push_back(t);
+    over_[t.index] = std::move(image);
+    logf("append: track %d rate=%u frames=%u bytes=%zu", t.index, rate, total, over_[t.index].size());
+    return true;
+}
 
 std::vector<std::uint8_t> Psbgm::rebuild() const {
     const std::size_t n = tracks_.size();
