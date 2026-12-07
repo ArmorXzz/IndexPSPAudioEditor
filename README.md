@@ -39,7 +39,8 @@ The same window opens `PSPBGM.BIN` — recognised by content as well — and swi
   `at3tool -loop S E` takes). The editor writes them into the RIFF `smpl` chunk through
   `loop = music + fact[1]`, so the game's `sceAtracSetLoopNum(-1)` keeps working and loops the new
   region — no EBOOT change needed
-- **Preview** decodes the track with `ffmpeg.exe` (put it next to the exe or pass `--ffmpeg`), then
+- **Preview** decodes the track with an external ATRAC3+ decoder — either `ffmpeg.exe` or Sony's
+  `at3tool.exe` (which is actually preferable: `-d -repeat 1` returns exactly `fact[0]` samples) —
   plays the WAV; *Export AT3* writes the raw member, *Export WAV* writes a decoded WAV
 - **Replace** an AT3/AT9 member (it is validated: RIFF/WAVE + ATRAC3plus GUID + `fact` + `data`),
   staged like PSPSND edits and written with a single rebuild of the container table
@@ -55,8 +56,10 @@ with the container and stay editable in a text editor. Notes are only written wh
 ## Requirements
 
 - No runtime dependencies for PSPSND editing.
-- **`ffmpeg.exe`** is required for PSPBGM *preview* and *Export WAV* (ATRAC3plus decoding). Put it
-  next to the exe, or pass `--ffmpeg <path>`. AT3 replacement, loop editing and container rebuild
+- **A decoder is required for PSPBGM *preview* and *Export WAV*** (the tool ships no ATRAC3plus
+  decoder). Drop `ffmpeg.exe` **or** `at3tool.exe` next to the exe (or into `tools\`), pass
+  `--decoder <path>`, or just click Preview once and pick the executable in the dialog — the choice
+  is remembered as `decoder=<path>` in `IndexPSPAudioEditor.ini`. AT3 replacement, loop editing and container rebuild
   work without it.
 
 ## Fonts
@@ -105,7 +108,7 @@ indexpspaudio info       PSPBGM.BIN                 :: container kind + track co
 indexpspaudio bgmlist    PSPBGM.BIN [--json]        :: per-track rate / samples / loop points
 indexpspaudio bgmcheck   PSPBGM.BIN
 indexpspaudio bgmextract PSPBGM.BIN --idx 15 -o t15.at3
-indexpspaudio bgmwav     PSPBGM.BIN --idx 15 -o t15.wav [--ffmpeg ffmpeg.exe]
+indexpspaudio bgmwav     PSPBGM.BIN --idx 15 -o t15.wav [--decoder ffmpeg.exe|at3tool.exe]
 indexpspaudio bgmloop    PSPBGM.BIN --idx 15 --start 26473 --end 202871 -o mod.BIN
 indexpspaudio bgmreplace PSPBGM.BIN --idx 15 --at3 new.at3 -o mod.BIN
 indexpspaudio bgmrebuild PSPBGM.BIN -o canon.BIN
@@ -181,7 +184,8 @@ container once; *Discard edits* drops everything staged.
 4. `check` counts a sample as a *record*, so the GUI row count equals the record count
 5. Re-encoding is lossy: every pass over the same sample degrades it slightly, so keep the original
    `PSPSND.BIN` around and re-edit from it rather than editing an edited file
-6. PSPBGM preview / WAV export need `ffmpeg.exe`; the AT3 codec itself has no decoder in this tool
+6. PSPBGM preview / WAV export need an external decoder (`ffmpeg.exe` or `at3tool.exe`); neither
+   is redistributed here (the Sony tool is not redistributable)
 7. `fact[1]` (the loop bias) is produced inside the Sony encoder; the editor only reads it and
    applies `music = smpl − bias`. A replaced AT3 brings its own bias with it
 
