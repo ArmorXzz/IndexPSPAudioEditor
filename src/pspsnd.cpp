@@ -4,6 +4,7 @@
 #include "log.hpp"
 
 #include <algorithm>
+#include <cmath>
 #include <cstdio>
 #include <cstring>
 #include <fstream>
@@ -455,6 +456,72 @@ std::vector<uint8_t> Pspsnd::encode(const std::vector<int16_t>& pcm, int filt, i
     return out;
 }
 
+// Per-frame exhaustive search over (filter, shift).  The decoder state carries over
+// between frames, so each candidate is simulated from the same starting history and the
+// winner's decoded samples become the new history.  This is what makes the encoder
+// roughly 2x better than a fixed filter=4/shift=8 guess without changing the format.
+std::vector<uint8_t> Pspsnd::encode_best(const std::vector<int16_t>& pcm) {
+    std::vector<int16_t> v = pcm;
+    while (v.size() % 28) v.push_back(0);
+    std::vector<uint8_t> out;
+    out.reserve(v.size() / 28 * 16 + 16);
+    int hist1 = 0, hist2 = 0;
+    for (size_t p = 0; p < v.size(); p += 28) {
+        int best_filt = 4, best_shift = 8;
+        double best_err = -1.0;
+        int best_nib[28] = {0};
+        int best_h1 = hist1, best_h2 = hist2;
+        for (int filt = 0; filt <= 4; ++filt) {
+            int c1 = kCoef[filt][0], c2 = kCoef[filt][1];
+            for (int sh = 0; sh <= 12; ++sh) {
+                int h1 = hist1, h2 = hist2;
+                double err = 0.0;
+                int nib[28];
+                for (int k = 0; k < 28; ++k) {
+                    int pred = (h1 * c1 + h2 * c2) >> 6;
+                    int diff = (int)v[p + (size_t)k] - pred;
+                    int x = diff << sh;
+                    if (x > 32767) x = 32767;
+                    if (x < -32768) x = -32768;
+                    int n0 = (x >> 12) & 0x0F;
+                    int sv = n0 << 12;
+                    if (sv & 0x8000) sv -= 0x10000;
+                    sv >>= sh;
+                    sv += pred;
+                    if (sv > 32767) sv = 32767;
+                    if (sv < -32768) sv = -32768;
+                    double d = (double)v[p + (size_t)k] - (double)sv;
+                    err += d * d;
+                    h2 = h1;
+                    h1 = sv;
+                    nib[k] = n0;
+                }
+                if (best_err < 0.0 || err < best_err) {
+                    best_err = err;
+                    best_filt = filt;
+                    best_shift = sh;
+                    best_h1 = h1;
+                    best_h2 = h2;
+                    for (int k = 0; k < 28; ++k) best_nib[k] = nib[k];
+                }
+                if (err == 0.0) break;  // exact fit, no better candidate
+            }
+        }
+        hist1 = best_h1;
+        hist2 = best_h2;
+        out.push_back((uint8_t)((best_filt << 4) | best_shift));
+        out.push_back(0);
+        for (int k = 0; k < 28; k += 2)
+            out.push_back((uint8_t)((best_nib[k] & 0x0F) | ((best_nib[k + 1] & 0x0F) << 4)));
+    }
+    if (!out.empty()) {
+        out.push_back(0x00);
+        out.push_back(0x07);
+        out.insert(out.end(), 14, 0x77);
+    }
+    return out;
+}
+
 // ---------------------------------------------------------------- WAV
 std::vector<uint8_t> Pspsnd::wav_bytes(const std::vector<int16_t>& pcm, uint32_t rate) {
     std::vector<uint8_t> v;
@@ -478,7 +545,47 @@ std::vector<uint8_t> Pspsnd::wav_bytes(const std::vector<int16_t>& pcm, uint32_t
     return v;
 }
 
-bool Pspsnd::read_wav(const std::string& p, std::vector<int16_t>* pcm, uint32_t* rate, std::string* err) {
+// Convert one source sample of any supported layout to a normalised [-1,1) double.
+// Only needed for float sources; integer sources use int_sample16() below so a mono
+// 16-bit WAV round-trips bit-exactly.
+static inline double unit_sample(const uint8_t* p, uint32_t bits) {
+    if (bits == 32) {
+        uint32_t u = rd32(p);
+        float f;
+        std::memcpy(&f, &u, 4);
+        return (double)f;
+    }
+    if (bits == 64) {
+        uint32_t lo = rd32(p), hi = rd32(p + 4);
+        uint64_t u = ((uint64_t)hi << 32) | lo;
+        double d;
+        std::memcpy(&d, &u, 8);
+        return d;
+    }
+    return 0.0;
+}
+
+// Integer sample -> 16-bit scale (exact for 16-bit, arithmetic shift otherwise).
+static inline int32_t int_sample16(const uint8_t* p, uint32_t bits) {
+    switch (bits) {
+        case 8:
+            return ((int32_t)p[0] - 128) * 256;
+        case 16:
+            return (int16_t)rd16(p);
+        case 24: {
+            int32_t v = (int32_t)((uint32_t)p[0] | ((uint32_t)p[1] << 8) | ((uint32_t)p[2] << 16));
+            if (v & 0x800000) v -= 0x1000000;
+            return v >> 8;
+        }
+        case 32:
+            return (int32_t)rd32(p) >> 16;
+        default:
+            return 0;
+    }
+}
+
+bool Pspsnd::read_wav(const std::string& p, std::vector<int16_t>* pcm, uint32_t* rate,
+                      std::string* err, WavInfo* info) {
     std::vector<uint8_t> b;
     if (!slurp(p, &b, err)) return false;
     if (b.size() < 12 || std::memcmp(b.data(), "RIFF", 4) || std::memcmp(b.data() + 8, "WAVE", 4)) {
@@ -486,57 +593,131 @@ bool Pspsnd::read_wav(const std::string& p, std::vector<int16_t>* pcm, uint32_t*
         return false;
     }
     size_t pos = 12;
-    uint32_t r = 44100;
-    int ch = 1, bits = 16;
-    bool have = false;
-    std::vector<int16_t> raw;
+    uint32_t r = 44100, ch = 1, bits = 16, fmt = 1, block_align = 0;
+    size_t data_off = 0, data_len = 0;
+    bool have_fmt = false, have_data = false;
     while (pos + 8 <= b.size()) {
         uint32_t sz = rd32(&b[pos + 4]);
         size_t body = pos + 8;
         if (body + sz > b.size()) sz = (uint32_t)(b.size() - body);
         if (!std::memcmp(&b[pos], "fmt ", 4) && sz >= 16) {
+            fmt = rd16(&b[body + 0]);
             ch = rd16(&b[body + 2]);
             r = rd32(&b[body + 4]);
+            block_align = rd16(&b[body + 12]);
             bits = rd16(&b[body + 14]);
+            // WAVE_FORMAT_EXTENSIBLE: the real format tag is the first two bytes of the
+            // SubFormat GUID at +24 (1 = PCM, 3 = IEEE float).
+            if (fmt == 0xFFFE && sz >= 40) fmt = rd16(&b[body + 24]);
+            have_fmt = true;
         } else if (!std::memcmp(&b[pos], "data", 4)) {
-            size_t n = sz / 2;
-            raw.resize(n);
-            for (size_t i = 0; i < n; ++i) raw[i] = (int16_t)rd16(&b[body + 2 * i]);
-            have = true;
+            data_off = body;
+            data_len = sz;
+            have_data = true;
         }
         pos = body + sz + (sz & 1);
     }
-    if (!have) {
-        if (err) *err = "no data chunk";
+    if (!have_fmt || !have_data) {
+        if (err) *err = have_fmt ? "no data chunk" : "no fmt chunk";
         return false;
     }
-    if (bits != 16) {
-        if (err) *err = "only 16-bit PCM supported";
+    if (ch == 0 || ch > 8) {
+        if (err) *err = "unsupported channel count";
         return false;
     }
-    if (ch >= 2) {
-        std::vector<int16_t> mono;
-        mono.reserve(raw.size() / (size_t)ch);
-        for (size_t i = 0; i < raw.size(); i += (size_t)ch) mono.push_back(raw[i]);
-        raw.swap(mono);
+    if (fmt != 1 && fmt != 3) {
+        if (err) *err = "unsupported WAV format (PCM / IEEE float only)";
+        return false;
     }
-    *pcm = std::move(raw);
+    if (fmt == 1 && bits != 8 && bits != 16 && bits != 24 && bits != 32) {
+        if (err) *err = "unsupported bit depth";
+        return false;
+    }
+    if (fmt == 3 && bits != 32 && bits != 64) {
+        if (err) *err = "unsupported float depth";
+        return false;
+    }
+    uint32_t bytes_per_sample = bits / 8;
+    uint32_t frame_bytes = block_align ? block_align : bytes_per_sample * ch;
+    if (frame_bytes < bytes_per_sample * ch) frame_bytes = bytes_per_sample * ch;
+    size_t frames = frame_bytes ? data_len / frame_bytes : 0;
+    std::vector<int16_t> out;
+    out.reserve(frames);
+    for (size_t i = 0; i < frames; ++i) {
+        const uint8_t* base = &b[data_off + i * frame_bytes];
+        if (fmt == 1) {
+            int64_t acc = 0;
+            for (uint32_t c = 0; c < ch; ++c)
+                acc += int_sample16(base + (size_t)c * bytes_per_sample, bits);
+            int32_t v;
+            if (ch == 1) {
+                v = (int32_t)acc;  // bit-exact mono passthrough
+            } else {
+                int64_t half = (int64_t)ch / 2;
+                v = (int32_t)((acc >= 0 ? acc + half : acc - half) / (int64_t)ch);
+            }
+            if (v > 32767) v = 32767;
+            if (v < -32768) v = -32768;
+            out.push_back((int16_t)v);
+        } else {
+            double acc = 0.0;
+            for (uint32_t c = 0; c < ch; ++c)
+                acc += unit_sample(base + (size_t)c * bytes_per_sample, bits);
+            acc /= (double)ch;  // proper downmix: average, not "take channel 0"
+            double v = acc * 32767.0;
+            if (v > 32767.0) v = 32767.0;
+            if (v < -32768.0) v = -32768.0;
+            out.push_back((int16_t)(v < 0 ? v - 0.5 : v + 0.5));
+        }
+    }
+    if (out.empty()) {
+        if (err) *err = "no audio frames";
+        return false;
+    }
+    if (info) {
+        info->rate = r;
+        info->channels = ch;
+        info->bits = bits;
+        info->format = fmt;
+        info->frames = out.size();
+    }
+    *pcm = std::move(out);
     *rate = r;
     return true;
 }
 
+// Windowed-sinc resampler (Blackman window, 12 taps per side).  When downsampling the
+// kernel is widened by src/dst, which low-passes the signal instead of aliasing it.
 std::vector<int16_t> Pspsnd::resample(const std::vector<int16_t>& pcm, uint32_t src, uint32_t dst) {
     if (src == dst || pcm.empty() || src == 0 || dst == 0) return pcm;
-    size_t n = (size_t)((double)pcm.size() * dst / src);
+    const double kPi = 3.14159265358979323846;
+    const int HALF = 12;
+    double ratio = (double)dst / (double)src;          // output step, in input samples
+    double cutoff = ratio < 1.0 ? ratio : 1.0;         // relative to input Nyquist
+    size_t n = (size_t)((double)pcm.size() * ratio);
     std::vector<int16_t> out;
     out.reserve(n);
+    const long last = (long)pcm.size() - 1;
     for (size_t i = 0; i < n; ++i) {
-        double x = (double)i * src / dst;
-        size_t i0 = (size_t)x;
-        double f = x - (double)i0;
-        int16_t a = pcm[std::min(i0, pcm.size() - 1)];
-        int16_t b2 = pcm[std::min(i0 + 1, pcm.size() - 1)];
-        out.push_back((int16_t)((double)a + ((double)b2 - a) * f));
+        double x = (double)i / ratio;
+        long i0 = (long)x;
+        double acc = 0.0, wsum = 0.0;
+        for (int k = -HALF + 1; k <= HALF; ++k) {
+            long idx = i0 + k;
+            if (idx < 0 || idx > last) continue;
+            double t = x - (double)idx;                 // distance, in input samples
+            double a = t * cutoff;
+            double s = (a > -1e-9 && a < 1e-9) ? 1.0 : std::sin(kPi * a) / (kPi * a);
+            double u = t / (double)HALF;
+            double w = 0.42 + 0.5 * std::cos(kPi * u) + 0.08 * std::cos(2 * kPi * u);
+            double h = s * w * cutoff;
+            acc += (double)pcm[(size_t)idx] * h;
+            wsum += h;
+        }
+        double v = wsum != 0.0 ? acc / wsum : 0.0;
+        if (v > 32767.0) v = 32767.0;
+        if (v < -32768.0) v = -32768.0;
+        out.push_back((int16_t)(v < 0 ? v - 0.5 : v + 0.5));
     }
     return out;
 }
@@ -760,6 +941,85 @@ bool Pspsnd::replace_wav_relayout(int seg, int index, const std::string& wav, si
     fr.resize((fr.size() + 15) / 16 * 16, 0);
     over[{seg, index}] = fr;
     if (written) *written = fr.size();
+    return true;
+}
+
+// ---------------------------------------------------------------- deferred edits
+// One replacement = read WAV (any layout) -> mono 16-bit -> resample to the *original*
+// sample's rate -> per-frame optimised PS-ADPCM.  The result is only kept in `over`;
+// the container is untouched until commit() rebuilds the index once for all edits.
+bool Pspsnd::stage_wav(int seg, int index, const std::string& wav, StageInfo* info,
+                       std::string* err) {
+    const Sample* sp = find(seg, index);
+    if (!sp) {
+        if (err) *err = "sample not found";
+        return false;
+    }
+    std::vector<int16_t> pcm;
+    uint32_t rate = 0;
+    WavInfo wi;
+    if (!read_wav(wav, &pcm, &rate, err, &wi)) return false;
+    StageInfo si;
+    si.src_rate = rate;
+    si.dst_rate = sp->rate;
+    si.src_channels = wi.channels;
+    si.src_bits = wi.bits;
+    si.src_format = wi.format;
+    si.src_frames = pcm.size();
+    si.old_bytes = sp->size;
+    if (rate != sp->rate) pcm = resample(pcm, rate, sp->rate);
+    si.dst_frames = pcm.size();
+    std::vector<uint8_t> fr = encode_best(pcm);
+    if (fr.size() < 16) fr.resize(16, 0);
+    fr.resize((fr.size() + 15) / 16 * 16, 0);
+    si.raw_bytes = fr.size();
+    over[{seg, index}] = std::move(fr);
+    if (info) *info = si;
+    logf("stage: seg %d #%d %u Hz %u ch %u bit -> %u Hz, %zu -> %zu frames, %zu bytes (was %u)",
+         seg, index, si.src_rate, si.src_channels, si.src_bits, si.dst_rate, si.src_frames,
+         si.dst_frames, si.raw_bytes, si.old_bytes);
+    return true;
+}
+
+bool Pspsnd::stage_silence(int seg, int index, StageInfo* info, std::string* err) {
+    const Sample* sp = find(seg, index);
+    if (!sp) {
+        if (err) *err = "sample not found";
+        return false;
+    }
+    StageInfo si;
+    si.src_rate = si.dst_rate = sp->rate;
+    si.old_bytes = sp->size;
+    // One silent frame plus the terminator: valid, minimal, and still a legal sample.
+    std::vector<int16_t> zero(28, 0);
+    std::vector<uint8_t> fr = encode(zero, 0, 0);
+    fr.resize((fr.size() + 15) / 16 * 16, 0);
+    si.dst_frames = 28;
+    si.raw_bytes = fr.size();
+    over[{seg, index}] = std::move(fr);
+    if (info) *info = si;
+    return true;
+}
+
+void Pspsnd::unstage(int seg, int index) { over.erase({seg, index}); }
+
+bool Pspsnd::staged(int seg, int index) const {
+    return over.find({seg, index}) != over.end();
+}
+
+bool Pspsnd::commit(const std::string& out, size_t* bytes, std::string* err) {
+    std::vector<uint8_t> nb;
+    if (!rebuild(&nb, err)) return false;
+    if (!dump(out, nb, err)) return false;
+    if (bytes) *bytes = nb.size();
+    logf("commit: %zu staged edit(s) -> '%s' (%zu bytes)", over.size(), out.c_str(), nb.size());
+    // Re-read so the UI sees the new sizes and offsets; edits are now part of the file.
+    std::string lerr;
+    if (!load(out, &lerr)) {
+        if (err) *err = "written, but reloading failed: " + lerr;
+        return false;
+    }
+    over.clear();
     return true;
 }
 
