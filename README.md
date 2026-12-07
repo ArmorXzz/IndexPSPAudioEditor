@@ -39,9 +39,11 @@ The same window opens `PSPBGM.BIN` — recognised by content as well — and swi
   `at3tool -loop S E` takes). The editor writes them into the RIFF `smpl` chunk through
   `loop = music + fact[1]`, so the game's `sceAtracSetLoopNum(-1)` keeps working and loops the new
   region — no EBOOT change needed
-- **Preview** decodes the track with an external ATRAC3+ decoder — either `ffmpeg.exe` or Sony's
-  `at3tool.exe` (which is actually preferable: `-d -repeat 1` returns exactly `fact[0]` samples) —
-  plays the WAV; *Export AT3* writes the raw member, *Export WAV* writes a decoded WAV
+- **Preview** decodes the track with the ATRAC3+ decoder **compiled into the editor** (FFmpeg 7.1,
+  `atrac3p` only, ~1.2 MB, embedded as a Win32 resource and extracted on first use) and plays the
+  WAV; nothing has to be installed. The preview is trimmed to `fact[0]` samples so RIFF block
+  padding never reaches the speaker. *Export AT3* writes the raw member, *Export WAV* writes a
+  decoded WAV
 - **Replace** an AT3/AT9 member (it is validated: RIFF/WAVE + ATRAC3plus GUID + `fact` + `data`),
   staged like PSPSND edits and written with a single rebuild of the container table
 - The container is rebuilt with the original layout rules, so **an unedited file re-packs
@@ -55,12 +57,11 @@ with the container and stay editable in a text editor. Notes are only written wh
 
 ## Requirements
 
-- No runtime dependencies for PSPSND editing.
-- **A decoder is required for PSPBGM *preview* and *Export WAV*** (the tool ships no ATRAC3plus
-  decoder). Drop `ffmpeg.exe` **or** `at3tool.exe` next to the exe (or into `tools\`), pass
-  `--decoder <path>`, or just click Preview once and pick the executable in the dialog — the choice
-  is remembered as `decoder=<path>` in `IndexPSPAudioEditor.ini`. AT3 replacement, loop editing and container rebuild
-  work without it.
+- No runtime dependencies: PSPSND editing, PSPBGM preview, WAV export, loop editing and container
+  rebuild all work on a clean install — the ATRAC3+ decoder is embedded in both executables.
+- Optional: if you prefer your own decoder, drop `ffmpeg.exe` **or** `at3tool.exe` next to the exe
+  (or into `tools\`), pass `--decoder <path>`, or pick it once in the Preview dialog — the choice is
+  remembered as `decoder=<path>` in `IndexPSPAudioEditor.ini`.
 
 ## Fonts
 
@@ -108,7 +109,7 @@ indexpspaudio info       PSPBGM.BIN                 :: container kind + track co
 indexpspaudio bgmlist    PSPBGM.BIN [--json]        :: per-track rate / samples / loop points
 indexpspaudio bgmcheck   PSPBGM.BIN
 indexpspaudio bgmextract PSPBGM.BIN --idx 15 -o t15.at3
-indexpspaudio bgmwav     PSPBGM.BIN --idx 15 -o t15.wav [--decoder ffmpeg.exe|at3tool.exe]
+indexpspaudio bgmwav     PSPBGM.BIN --idx 15 -o t15.wav [--decoder ffmpeg.exe|at3tool.exe]  (optional; built-in decoder by default)
 indexpspaudio bgmloop    PSPBGM.BIN --idx 15 --start 26473 --end 202871 -o mod.BIN
 indexpspaudio bgmreplace PSPBGM.BIN --idx 15 --at3 new.at3 -o mod.BIN
 indexpspaudio bgmrebuild PSPBGM.BIN -o canon.BIN
@@ -184,12 +185,27 @@ container once; *Discard edits* drops everything staged.
 4. `check` counts a sample as a *record*, so the GUI row count equals the record count
 5. Re-encoding is lossy: every pass over the same sample degrades it slightly, so keep the original
    `PSPSND.BIN` around and re-edit from it rather than editing an edited file
-6. PSPBGM preview / WAV export need an external decoder (`ffmpeg.exe` or `at3tool.exe`); neither
+6. The built-in ATRAC3+ decoder is FFmpeg 7.1 (LGPL-2.1-or-later); it runs as a separate process
    is redistributed here (the Sony tool is not redistributable)
 7. `fact[1]` (the loop bias) is produced inside the Sony encoder; the editor only reads it and
    applies `music = smpl − bias`. A replaced AT3 brings its own bias with it
 
 An earlier Python prototype lives on the `python-legacy` branch (not used by the editor).
+
+## Third-party
+
+| Component | Version | Licence | How it is used |
+| --- | --- | --- | --- |
+| OPPO Sans 4.0 | 4.0 | OPPO Sans licence (bundled unmodified, see `fonts/`) | UI font for Chinese and English |
+| Yu Gothic UI / Meiryo UI / MS Gothic | system | Microsoft | UI font for Japanese (system font, not bundled) |
+| FFmpeg, as `at3dec.exe` | 7.1 | LGPL-2.1-or-later | ATRAC3+ decoder, embedded as a resource |
+
+The FFmpeg build is deliberately minimal (`--disable-everything` plus the `atrac3p` decoder, the
+`wav` demuxer, the `file` protocol and `swresample`) and runs as a **separate process**, so the
+editor stays MIT-licensed while FFmpeg remains replaceable — LGPL section 6 is satisfied by stating
+where the corresponding source lives and shipping the exact build recipe
+(`tools/build_at3dec.sh`). The licence text ships as `licenses/FFMPEG_LGPLv2.1.txt`; FFmpeg sources
+are available from <https://ffmpeg.org/download.html>. FFmpeg itself is unmodified.
 
 ## Credits
 
