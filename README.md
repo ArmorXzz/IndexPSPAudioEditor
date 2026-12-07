@@ -28,6 +28,10 @@ Single `.exe`, no runtime dependencies.
 - Save the modified container
 - `VAGp` wrap/unwrap for cross-checking in MFAudio / PSound
 - `check` validates every section and sample (past-end detection, content-length/audio-base invariants)
+- **Player style transport bar**: flat, light UI with a large play/pause button, a stop button, the
+  elapsed/total clock and one full width seek bar. Dragging the bar seeks the playing audio, and
+  **loop-point mode** lets you place the A and B marks directly on the bar (click A, click B, the
+  numbers appear in the loop editors and in the list)
 - Runtime language switch: 简体中文 / English / 日本語, persisted in `IndexPSPAudioEditor.ini`
 - Detailed run log next to the exe (`IndexPSPAudioEditor.log`), plus a `diag` command
 
@@ -48,6 +52,11 @@ The same window opens `PSPBGM.BIN` — recognised by content as well — and swi
   decoded WAV
 - **Replace** an AT3/AT9 member (it is validated: RIFF/WAVE + ATRAC3plus GUID + `fact` + `data`),
   staged like PSPSND edits and written with a single rebuild of the container table
+- **Replace from a WAV** as well: the editor resamples the file to the track's rate (44100 Hz),
+  converts it to the 16-bit stereo pair `at3tool` wants, and encodes ATRAC3+ with **Sony's
+  `at3tool -e`**, carrying the loop points over with `-loop S E`.  ATRAC3+ has no free encoder, so
+  `at3tool.exe` is required for this path (the editor asks for it once and remembers it in the ini
+  file).  `ffmpeg` can decode ATRAC3+ but cannot write it — see [docs/ENCODE.md](docs/ENCODE.md)
 - The container is rebuilt with the original layout rules, so **an unedited file re-packs
   byte-identically** (`bgmrebuild` / `check` prove it)
 
