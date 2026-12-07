@@ -25,7 +25,7 @@ const wchar_t* kZh[] = {
     L"#",
     L"采样率",
     L"字节",
-    L"时长(s)",
+    L"时长",
     L"所有文件 (*.*)",
     L"PSPSND (*.BIN;*.PSPSND;*.SND)",
     L"WAV (*.wav)",
@@ -96,6 +96,11 @@ const wchar_t* kZh[] = {
     L"选择 ffmpeg.exe 或 at3tool.exe",
     L"已记住解码器：%s",
     L"播放失败（无可用的音频设备）",
+    L"前奏",
+    L"循环终点",
+    L"起点/终点可填采样数、秒或 0:01.714",
+    L"循环点已暂存：%ls − %ls（应用并保存后写入文件）",
+    L"前奏 %ls（%u 采样）· 循环体 %ls（%u 采样）· 起点/终点可填采样数、秒或 0:01.714",
 };
 
 const wchar_t* kEn[] = {
@@ -183,6 +188,11 @@ const wchar_t* kEn[] = {
     L"Select ffmpeg.exe or at3tool.exe",
     L"Decoder remembered: %s",
     L"Playback failed (no usable audio device)",
+    L"Intro",
+    L"Loop end",
+    L"Start/end accept samples, seconds or 0:01.714",
+    L"Loop staged: %ls - %ls (applied when you save)",
+    L"Intro %ls (%u samples) - loop body %ls (%u samples) - start/end accept samples, seconds or 0:01.714",
 };
 
 const wchar_t* kJa[] = {
@@ -199,7 +209,7 @@ const wchar_t* kJa[] = {
     L"#",
     L"サンプリング",
     L"バイト",
-    L"長さ(s)",
+    L"長さ",
     L"すべてのファイル (*.*)",
     L"PSPSND (*.BIN;*.PSPSND;*.SND)",
     L"WAV (*.wav)",
@@ -270,6 +280,11 @@ const wchar_t* kJa[] = {
     L"ffmpeg.exe または at3tool.exe を選択",
     L"デコーダーを保存しました：%s",
     L"再生に失敗しました（利用できる音声デバイスがありません）",
+    L"イントロ",
+    L"ループ終点",
+    L"開始/終点はサンプル数・秒・0:01.714 で入力できます",
+    L"ループ点を保留しました：%ls − %ls（保存時に書き込み）",
+    L"イントロ %ls（%u サンプル）・ループ本体 %ls（%u サンプル）・開始/終点はサンプル数/秒/0:01.714 で入力",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");
