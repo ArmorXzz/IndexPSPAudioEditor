@@ -1,5 +1,15 @@
 # Changelog
 
+## v0.6.2
+- Fix a string-table misalignment introduced in v0.6.1: the new "playback failed" string was appended
+  to the enum in the middle but to the tables at the top, so every id after it read the wrong text
+  (the first table column showed the "allow re-layout" checkbox label). The string now sits at the
+  end of both the enum and the three tables.
+- Preview scratch files are written next to the exe (falling back to `%TEMP%`), so preview also works
+  when `%TEMP%` is not writable.
+- Container-specific button labels are applied on every load, not only after a language change:
+  PSPSND shows "Export WAV…/Replace WAV…", PSPBGM shows "Export AT3…/Replace AT3…".
+
 ## v0.6.1
 - **PSPBGM preview actually works now.** The decoder is no longer hard-wired to ffmpeg: Sony's
   `at3tool.exe` is supported too and is preferred when present, because `at3tool -d -repeat 1`
