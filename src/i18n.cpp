@@ -1,3 +1,4 @@
+#include <map>
 #include "i18n.hpp"
 
 #include <windows.h>
@@ -12,6 +13,7 @@ namespace {
 // Column order: zh-Hans, en, ja.
 const wchar_t* kZh[] = {
     L"打开…",
+    L"播放失败（无可用的音频设备）",
     L"试听",
     L"停止",
     L"导出 WAV…",
@@ -91,9 +93,13 @@ const wchar_t* kZh[] = {
     L"AT3 / AT9",
     L"共 %d 轨；选中一行后可编辑备注与循环点（循环点用音乐坐标，与 at3tool -loop 相同）",
     L"替换 AT3…",
+    L"找不到 AT3 解码器",
+    L"选择 ffmpeg.exe 或 at3tool.exe",
+    L"已记住解码器：%s",
 };
 
 const wchar_t* kEn[] = {
+    L"Playback failed (no usable audio device)",
     L"Open PSPSND…",
     L"Preview",
     L"Stop",
@@ -174,10 +180,14 @@ const wchar_t* kEn[] = {
     L"AT3 / AT9",
     L"%d tracks; select one to edit its note and loop points (music coordinates, same as at3tool -loop)",
     L"Replace AT3...",
+    L"ATRAC3+ decoder required",
+    L"Select ffmpeg.exe or at3tool.exe",
+    L"Decoder remembered: %s",
 };
 
 const wchar_t* kJa[] = {
     L"開く…",
+    L"再生に失敗しました（利用できる音声デバイスがありません）",
     L"試聴",
     L"停止",
     L"WAV 書出…",
@@ -251,12 +261,15 @@ const wchar_t* kJa[] = {
     L"ステージ済み：トラック %d  %zu → %zu バイト（元 %u）",
     L"ループ位置を設定できません",
     L"音楽の操作に失敗しました",
-    L"ffmpeg.exe が見つかりません（試聴／WAV 書出に必要）：exe と同じ場所に置くか --ffmpeg で指定してください",
+    L"AT3 デコーダーが見つかりません：ffmpeg.exe か at3tool.exe を exe の隣に置くか、--decoder で指定してください",
     L"再生中：トラック %d  %u Hz  %.2f 秒",
     L"先に PSPBGM.BIN を開いてください",
     L"AT3 / AT9",
     L"全 %d トラック。行を選ぶとメモとループ位置を編集できます（ループは at3tool -loop と同じ音楽座標）",
     L"AT3 差し替え…",
+    L"ATRAC3+ デコーダーが必要です",
+    L"ffmpeg.exe または at3tool.exe を選択",
+    L"デコーダーを保存しました：%s",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");
@@ -320,33 +333,66 @@ Lang detect_lang() {
     }
 }
 
-void load_pref(const char* exePath) {
-    std::string path = ini_path(exePath);
+namespace {
+
+// The ini file holds simple key=value lines.  Keep it a map so extra keys (for
+// example the ATRAC3+ decoder path) survive a language change.
+void read_ini(const std::string& path, std::map<std::string, std::string>* out) {
     FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) {
-        set_lang(detect_lang());
-        return;
-    }
-    char line[256];
-    Lang found = detect_lang();
-    bool have = false;
+    if (fopen_s(&f, path.c_str(), "rb") != 0 || !f) return;
+    char line[1024];
     while (fgets(line, sizeof line, f)) {
-        std::string s = trim(line);
-        if (s.rfind("lang=", 0) == 0) {
-            found = lang_from_code(s.c_str() + 5);
-            have = true;
-        }
+        const std::string s = trim(line);
+        const std::size_t eq = s.find('=');
+        if (eq == std::string::npos || eq == 0) continue;
+        (*out)[s.substr(0, eq)] = s.substr(eq + 1);
     }
     fclose(f);
-    set_lang(have ? found : detect_lang());
+}
+
+void write_ini(const std::string& path, const std::map<std::string, std::string>& kv) {
+    FILE* f = nullptr;
+    if (fopen_s(&f, path.c_str(), "wb") != 0 || !f) return;
+    for (const auto& it : kv) std::fprintf(f, "%s=%s\n", it.first.c_str(), it.second.c_str());
+    fclose(f);
+}
+
+}  // namespace
+
+void load_pref(const char* exePath) {
+    std::map<std::string, std::string> kv;
+    read_ini(ini_path(exePath), &kv);
+    const auto it = kv.find("lang");
+    if (it != kv.end()) {
+        set_lang(lang_from_code(it->second.c_str()));
+    } else {
+        set_lang(detect_lang());
+    }
 }
 
 void save_pref(const char* exePath) {
-    std::string path = ini_path(exePath);
-    FILE* f = nullptr;
-    if (fopen_s(&f, path.c_str(), "wb") != 0 || !f) return;
-    std::fprintf(f, "lang=%s\n", lang_code(g_lang));
-    fclose(f);
+    std::map<std::string, std::string> kv;
+    read_ini(ini_path(exePath), &kv);
+    kv["lang"] = lang_code(g_lang);
+    write_ini(ini_path(exePath), kv);
+}
+
+std::string pref_get(const char* exePath, const char* key) {
+    std::map<std::string, std::string> kv;
+    read_ini(ini_path(exePath), &kv);
+    const auto it = kv.find(key);
+    return it == kv.end() ? std::string() : it->second;
+}
+
+void pref_set(const char* exePath, const char* key, const std::string& value) {
+    std::map<std::string, std::string> kv;
+    read_ini(ini_path(exePath), &kv);
+    if (value.empty()) {
+        kv.erase(key);
+    } else {
+        kv[key] = value;
+    }
+    write_ini(ini_path(exePath), kv);
 }
 
 }  // namespace ipsaudio
