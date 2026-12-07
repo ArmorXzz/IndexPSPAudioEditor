@@ -567,6 +567,19 @@ bool Psbgm::decode_wav(int index, const Decoder& dec, const std::string& out_wav
     if (!extract(index, src, err)) return false;
 #ifdef _WIN32
     std::vector<std::string> args;
+    if (dec.kind == DecoderKind::Embedded) {
+        // at3dec <in.at3> <out.wav>: the decoder shipped inside the editor.
+        // Cap at fact[0] samples: the RIFF image carries block padding past the
+        // musical end, and decoding it would append garbage to the preview.
+        const std::vector<std::string> dec_args = {src, out_wav,
+                                                  std::to_string(t->total_samples)};
+        std::string e;
+        const bool ok = run_tool(dec.path, dec_args, &e);
+        std::remove(src.c_str());
+        DeleteFileW(utf8_to_wide(src).c_str());
+        if (!ok && err) *err = e;
+        return ok;
+    }
     if (dec.kind == DecoderKind::At3Tool) {
         // "-repeat 1" makes at3tool write exactly fact[0] samples (the default
         // appends one loop iteration).
