@@ -96,6 +96,17 @@ with the container and stay editable in a text editor:
 - `PSPSND.BIN.marks.txt` — `# IndexPSPAudioEditor marks v1`, then `kind <TAB> index <TAB> sub <TAB> value`
   (1 = 待更改, 2 = 待探明, 3 = 有意思)
 
+```
+indexpspaudio other-list "E:\path\to\vaw"        # a folder or a single file
+  #  name          kind      rate   ch  bits   length      size
+  0  ame.vaw       VAW      22050    1    16   6.555s    289228
+  1  aruki1.vaw    VAW      22050    1    16   2.794s    123406
+indexpspaudio other-wav "E:\path\to\vaw\ame.vaw" -o ame.wav
+```
+In the web UI (`--web`) the tab lists the same files, the player previews them and
+`Export WAV…` writes the decoded audio.  Set `IPSAUDIO_WEB_PORT=18080` if you want
+a fixed port instead of a random one.
+
 ## Base files (original BINs)
 
 The unmodified retail containers are published as **release assets** so you can start from a clean

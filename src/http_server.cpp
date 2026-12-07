@@ -154,7 +154,7 @@ std::string HttpRequest::param(const std::string& name) const {
     return std::string();
 }
 
-int http_listen(HttpHandler handler, std::string* err) {
+int http_listen(HttpHandler handler, std::string* err, int port) {
     g_handler = std::move(handler);
     WSADATA wsa{};
     if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
@@ -169,7 +169,7 @@ int http_listen(HttpHandler handler, std::string* err) {
     sockaddr_in addr{};
     addr.sin_family = AF_INET;
     addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
-    addr.sin_port = 0;  // let the OS pick a free port
+    addr.sin_port = htons(static_cast<unsigned short>(port));  // 0 = let the OS pick
     if (::bind(g_listen, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) != 0) {
         if (err) *err = "bind() failed";
         return 0;
@@ -183,7 +183,7 @@ int http_listen(HttpHandler handler, std::string* err) {
         if (err) *err = "getsockname() failed";
         return 0;
     }
-    const int port = ntohs(addr.sin_port);
+    const int bound = ntohs(addr.sin_port);
     std::thread([] {
         while (!g_stop.load()) {
             SOCKET c = ::accept(g_listen, nullptr, nullptr);
@@ -194,8 +194,10 @@ int http_listen(HttpHandler handler, std::string* err) {
             std::thread(serve_conn, c).detach();
         }
     }).detach();
-    logf("http: listening on 127.0.0.1:%d", port);
-    return port;
+    logf("http: listening on 127.0.0.1:%d", bound);
+    std::printf("web: http://127.0.0.1:%d/\n", bound);
+    std::fflush(stdout);
+    return bound;
 }
 
 void http_serve_forever() {

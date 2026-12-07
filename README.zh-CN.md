@@ -83,6 +83,16 @@ PS-ADPCM 样本的循环点**不在记录表里**，而在**每一帧 16 字节�
 - `PSPSND.BIN.marks.txt` —— `# IndexPSPAudioEditor marks v1`，其后每行
   `类型 <TAB> 序号 <TAB> 子序号 <TAB> 值`（1 = 待更改，2 = 待探明，3 = 有意思）
 
+```
+indexpspaudio other-list "E:\路径\vaw"          # 可以是文件夹或单个文件
+  #  name          kind      rate   ch  bits   length      size
+  0  ame.vaw       VAW      22050    1    16   6.555s    289228
+  1  aruki1.vaw    VAW      22050    1    16   2.794s    123406
+indexpspaudio other-wav "E:\路径\vaw\ame.vaw" -o ame.wav
+```
+网页版（`--web`）的「其他」页签列出同样的文件，可直接试听，`导出 WAV…`
+写出解码后的音频。想固定端口而不是随机端口，设 `IPSAUDIO_WEB_PORT=18080`。
+
 ## 底包（原版 BIN）
 
 未修改的原版容器已作为 **Release 资产** 发布，便于从干净底包出发（同一样本反复重编码会有累积损失）：

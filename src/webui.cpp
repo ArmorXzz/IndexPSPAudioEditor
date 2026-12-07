@@ -670,11 +670,15 @@ int run_web_ui(const std::string& initial_file) {
         }
     }
     std::string err;
-    const int port = http_listen(handle, &err);
+    int want_port = 0;
+    if (const char* e = std::getenv("IPSAUDIO_WEB_PORT")) want_port = std::atoi(e);
+    const int port = http_listen(handle, &err, want_port);
     if (!port) {
         std::fprintf(stderr, "web: %s\n", err.c_str());
         return 1;
     }
+    std::printf("web: http://127.0.0.1:%d/  (Ctrl+C or POST /api/quit to stop)\n", port);
+    std::fflush(stdout);
     if (!launch_browser(port, &err)) {
         std::fprintf(stderr, "web: %s\n", err.c_str());
         std::printf("open http://127.0.0.1:%d/ in a browser\n", port);

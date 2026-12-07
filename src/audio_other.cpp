@@ -308,7 +308,7 @@ std::string OtherScan::to_json() const {
 bool other_scan(const std::string& path, OtherScan* out, std::string* err) {
     if (!out) return false;
     *out = OtherScan();
-    out->root = path;
+    out->root = u8(path_to_wide(path));  // keep the JSON API UTF-8 clean
     std::error_code ec;
     const bool is_dir = fs::is_directory(wpath(path), ec);
     if (ec) {

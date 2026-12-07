@@ -33,7 +33,7 @@ using HttpHandler = std::function<HttpResponse(const HttpRequest&)>;
 
 // Starts listening on 127.0.0.1 and returns the port that was actually bound
 // (0 on failure).  The handler runs on the connection thread.
-int http_listen(HttpHandler handler, std::string* err);
+int http_listen(HttpHandler handler, std::string* err, int port = 0);
 
 // Blocks until stop() is called (or the process exits).
 void http_serve_forever();

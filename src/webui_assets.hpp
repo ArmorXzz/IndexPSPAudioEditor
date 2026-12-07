@@ -13,7 +13,7 @@ inline const char* kIndexHtml = R"HTML(<!doctype html>
 <div id="shell">
   <header>
     <div class="brand"><span class="logo"></span><b>IndexPSP</b><i>Audio Editor</i></div>
-    <nav><button class="tab on" data-tab="snd">PSPSND</button><button class="tab" data-tab="bgm">PSPBGM</button><button class="tab" data-tab="other">Other</button></nav><div id="otherBar" style="display:none"><button id="oFolder">Open folder…</button><button id="oFile">Open file…</button></div>
+    <nav><button class="tab on" data-tab="snd">PSPSND</button><button class="tab" data-tab="bgm">PSPBGM</button><button class="tab" data-tab="other">Other</button></nav><div id="otherBar" style="display:none"><button id="oFolder">Open folder…</button><button id="oFile">Open file…</button><button id="oExport">Export WAV…</button></div>
     <div class="grow"></div>
     <input id="q" class="search" placeholder="filter by name…" />
     <button id="btnOpen" class="pill">Open…</button>
@@ -423,6 +423,13 @@ const otherOpen = async (folder) => {
 };
 $('#oFolder').onclick = () => otherOpen(true);
 $('#oFile').onclick = () => otherOpen(false);
+$('#oExport').onclick = async () => {
+  if (st.kind !== 'other' || st.sel < 0) return setStatus('select a file first');
+  const p = await api('/api/pick', { kind: 'save' });
+  if (!p.ok || !p.path) return;
+  const r = await api('/api/other/export', { index: st.sel, path: p.path });
+  setStatus(r.ok ? 'exported ' + p.path : 'error: ' + (r.error || 'export failed'));
+};
 $('#btnFs').onclick = () => { if (!document.fullscreenElement) document.documentElement.requestFullscreen(); else document.exitFullscreen(); };
 
 const bar = $('#bar');

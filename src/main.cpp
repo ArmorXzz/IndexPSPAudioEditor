@@ -424,6 +424,25 @@ int run_bgm(const std::string& file, const std::string& cmd, int argc, char** ar
 
 }  // namespace
 
+#ifdef _WIN32
+// Console output is ANSI; our strings are UTF-8 -> convert so CJK paths print.
+static std::string to_console(const std::string& utf8) {
+    if (utf8.empty()) return utf8;
+    const int wn = ::MultiByteToWideChar(CP_UTF8, MB_ERR_INVALID_CHARS, utf8.c_str(), (int)utf8.size(), nullptr, 0);
+    if (wn <= 0) return utf8;  // not UTF-8: already ANSI, print as-is
+    if (wn <= 0) return utf8;
+    std::wstring w((size_t)wn, L'\0');
+    ::MultiByteToWideChar(CP_UTF8, 0, utf8.c_str(), (int)utf8.size(), &w[0], wn);
+    const int an = ::WideCharToMultiByte(CP_ACP, 0, w.c_str(), (int)w.size(), nullptr, 0, nullptr, nullptr);
+    if (an <= 0) return utf8;
+    std::string a((size_t)an, '\0');
+    ::WideCharToMultiByte(CP_ACP, 0, w.c_str(), (int)w.size(), &a[0], an, nullptr, nullptr);
+    return a;
+}
+#else
+static std::string to_console(const std::string& s) { return s; }
+#endif
+
 int main(int argc, char** argv) {
     ipsaudio::log_init(argc ? argv[0] : "indexpspaudio");
     // Web UI: `indexpspaudio --web [container]` (starts a local server and opens a browser).
@@ -526,7 +545,9 @@ int main(int argc, char** argv) {
 
     const Kind kind = sniff(file);
     if (cmd == "other-list" || cmd == "other-wav") {
-        // "Other" tab: a folder or a single file of arbitrary audio formats.
+        
+
+// "Other" tab: a folder or a single file of arbitrary audio formats.
         ipsaudio::OtherScan scan;
         std::string err;
         if (!ipsaudio::other_scan(file, &scan, &err)) return fail(err);
@@ -535,12 +556,12 @@ int main(int argc, char** argv) {
                 std::printf("%s\n", scan.to_json().c_str());
                 return 0;
             }
-            std::printf("root      %s (%s)\nfiles     %zu (skipped %zu)\n", scan.root.c_str(),
+            std::printf("root      %s (%s)\nfiles     %zu (skipped %zu)\n", to_console(scan.root).c_str(),
                         scan.is_dir ? "folder" : "file", scan.entries.size(), scan.skipped.size());
             std::printf("%-28s %-7s %8s %7s %6s %5s %9s\n", "name", "format", "rate", "ch",
-                        "bits", "d", "duration");
+                        "bits", "off", "duration");
             for (const auto& e : scan.entries) {
-                std::printf("%-28s %-7s %8u %7u %6u %5u %9.3f\n", e.name.c_str(),
+                std::printf("%-28s %-7s %8u %7u %6u %5u %9.3f\n", to_console(e.name).c_str(),
                             e.kind_name.c_str(), e.rate, e.channels, e.bits, e.payload_off,
                             e.duration);
             }

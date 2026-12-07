@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.12.1
+
+Web mode finally connects, and the Other tab is complete.
+
+### Fixed
+- `--web` bound a port but the client could not connect (the listen socket was
+  closed by a shadowed local).  The port is now honoured and printed as
+  `web: http://127.0.0.1:PORT/`; set `IPSAUDIO_WEB_PORT` to pin it.
+- `other-list` headers (`off` instead of `d`), and CLI output is re-encoded to the
+  console code page so non-ASCII folder names print correctly.
+- `/api/other/rows` returns the scanned root as UTF-8 (JSON is valid again).
+
+### Added
+- `Export WAV…` button on the Other tab (writes decoded audio, never touches the
+  source).
+- `docs/OTHER_FORMATS.md` documenting the VAW layout and what the scanner accepts.
+
 ## v0.12.0
 
 Other audio formats, a much wider decoder, and real cue names for every sound.

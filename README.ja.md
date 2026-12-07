@@ -93,6 +93,17 @@ PS-ADPCM サンプルのループは記録テーブルには無く、**16 バイ
 - `PSPSND.BIN.marks.txt` — `# IndexPSPAudioEditor marks v1`、以降 `種別 <TAB> 番号 <TAB> 副番号 <TAB> 値`
   （1 = 待更改、2 = 待探明、3 = 有意思）
 
+```
+indexpspaudio other-list "E:\path\to\vaw"        # フォルダでも単一ファイルでも可
+  #  name          kind      rate   ch  bits   length      size
+  0  ame.vaw       VAW      22050    1    16   6.555s    289228
+  1  aruki1.vaw    VAW      22050    1    16   2.794s    123406
+indexpspaudio other-wav "E:\path\to\vaw\ame.vaw" -o ame.wav
+```
+Web UI（`--web`）の「その他」タブでも同じ一覧が出て、試聴と
+`Export WAV…` ができます。固定ポートにしたい場合は
+`IPSAUDIO_WEB_PORT=18080` を設定してください。
+
 ## ベースファイル（元の BIN）
 
 未変更の市販コンテナを **Release のアセット**として公開しています。半分編集したファイルからでは
