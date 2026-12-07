@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.10.1
+
+### Fixed
+- **Mark colours were invisible** (the row turned light blue instead). The list is now
+  owner-drawn (LVS_OWNERDRAWFIXED + WM_DRAWITEM), so a mark is painted by us and can
+  never be covered by the control's selection highlight. The number column gets the solid
+  mark colour, the rest of the row a pale tint of it, and the number text uses a darker
+  shade of the same hue. A selected row now shows a 1 px accent frame instead of a
+  full-row blue wash, which keeps both the mark and the selection readable.
+- **Window / taskbar icon was the generic application icon**. wWinMain now loads icon
+  resource 101 (
+es/app.ico) for wc.hIcon / wc.hIconSm and sends WM_SETICON,
+  which is what the taskbar button uses.
+
+### Changed
+- Removed the old NM_CUSTOMDRAW painting path and an unused helper.
+
 ## v0.10.0
 - **Two navigation tabs.** `PSPSND` and `PSPBGM` buttons in a tab row at the top switch the whole
   window between the two formats. Each side keeps its own document, selection, staged edits and

@@ -94,6 +94,7 @@ std::wstring g_selNote;
 const int kLangComboId = 1009;
 const int kNumColsMax = 9;
 int g_numCols = 0;
+std::vector<int> g_colW;
 
 // 1002/1003 (play/stop) live inside the transport card, not in this row.
 int ids[] = {1001, 1004, 1012, 1005, 1010, 1013, 1011, 1008};
@@ -140,6 +141,7 @@ ipsaudio::Marks g_marks;
 int g_markRow = -1;
 const COLORREF kRed = RGB(0xE5, 0x48, 0x4D);
 const COLORREF kGreen = RGB(0x2F, 0x9E, 0x67);
+const COLORREF kSelBg = RGB(0xC7, 0xDA, 0xFF);
 COLORREF mark_color(int m) {
     switch (m) {
         case 1: return RGB(0xFF, 0xD9, 0xD9);  // to change
@@ -149,10 +151,39 @@ COLORREF mark_color(int m) {
     return kCard;
 }
 
+// A washed-out version of the mark colour for the remaining columns of a marked row, so the
+// state reads at a glance without making the text hard to read.
+COLORREF mark_pale(int m) {
+    const COLORREF c = mark_color(m);
+    const auto mix = [](int v, int w) { return (v + 2 * w) / 3; };
+    return RGB(mix(GetRValue(c), 255), mix(GetGValue(c), 255), mix(GetBValue(c), 255));
+}
+
+// Saturated version, used as the text colour of the number when the row is selected: the
+// control paints its own selection background after this stage, so only the text survives.
+COLORREF mark_ink(int m) {
+    switch (m) {
+        case 1: return RGB(0xC0, 0x39, 0x2B);
+        case 2: return RGB(0xB9, 0x77, 0x0E);
+        case 3: return RGB(0x1E, 0x84, 0x49);
+    }
+    return kText;
+}
+
 void fill_color(HDC dc, const RECT& r, COLORREF c) {
     HBRUSH b = CreateSolidBrush(c);
     FillRect(dc, &r, b);
     DeleteObject(b);
+}
+
+void frame_color(HDC dc, const RECT& r, COLORREF color) {
+    HPEN pen = CreatePen(PS_SOLID, 1, color);
+    HGDIOBJ oldPen = SelectObject(dc, pen);
+    HGDIOBJ oldBrush = SelectObject(dc, GetStockObject(NULL_BRUSH));
+    Rectangle(dc, r.left, r.top, r.right, r.bottom);
+    SelectObject(dc, oldBrush);
+    SelectObject(dc, oldPen);
+    DeleteObject(pen);
 }
 
 void round_box(HDC dc, RECT r, int rad, COLORREF fill, COLORREF border) {
@@ -407,12 +438,6 @@ void seek_register_class(HINSTANCE inst) {
     done = true;
 }
 
-// Paints the flat white card behind a group of controls.
-void paint_card(HDC dc, HWND hwnd, const RECT& r) {
-    fill_color(dc, r, kCard);
-    (void)hwnd;
-}
-
 
 std::wstring widen(const std::string& s) { return ipsaudio::utf8_to_wide(s); }
 std::string narrow(const std::wstring& w) { return ipsaudio::wide_to_utf8(w); }
@@ -591,6 +616,7 @@ void rebuildColumns() {
                                   T(ipsaudio::S_COL_STATE),     T(ipsaudio::S_COL_OP)};
         const int widths[] = {52, 150, 78, 96, 112, 112, 100, 170, 40, 64};
         g_numCols = 10;
+        g_colW.assign(widths, widths + g_numCols);
         for (int i = 0; i < g_numCols; ++i) {
             LVCOLUMNW c{};
             c.mask = LVCF_TEXT | LVCF_WIDTH;
@@ -608,12 +634,72 @@ void rebuildColumns() {
                               T(ipsaudio::S_COL_OP)};
     const int widths[] = {52, 58, 50, 88, 82, 76, 108, 108, 140, 40, 64};
     g_numCols = 11;
+    g_colW.assign(widths, widths + g_numCols);
     for (int i = 0; i < g_numCols; ++i) {
         LVCOLUMNW c{};
         c.mask = LVCF_TEXT | LVCF_WIDTH;
         c.pszText = (LPWSTR)names[i];
         c.cx = widths[i];
         ListView_InsertColumn(g_list, i, &c);
+    }
+}
+
+void frame_color(HDC dc, const RECT& r, COLORREF color);
+bool row_modified(int a, int b);
+bool row_applied(int a, int b);
+int row_mark(int a, int b);
+
+// Owner-draw row painting.  The whole row is painted here, so a mark colour can
+// never be covered by the control's own selection highlight (which is what made
+// "right click a number -> pick a colour" look like a no-op).
+void paint_row(const DRAWITEMSTRUCT* di) {
+    const int row = (int)di->itemID;
+    if (row < 0 || row >= (int)g_rows.size()) return;
+    const std::pair<int, int> key = g_rows[row];
+    const int mk = row_mark(key.first, key.second);
+    const bool mod = row_modified(key.first, key.second);
+    const bool app = row_applied(key.first, key.second);
+    const bool sel =
+        (ListView_GetItemState(g_list, row, LVIS_SELECTED) & LVIS_SELECTED) != 0;
+    RECT r = di->rcItem;
+
+    COLORREF bg = sel ? kSelBg : kCard;
+    fill_color(di->hDC, r, bg);
+
+    int x = r.left;
+    for (int col = 0; col < g_numCols; ++col) {
+        const int w = (col < (int)g_colW.size()) ? g_colW[col] : 80;
+        RECT cell{x, r.top, x + w, r.bottom};
+        if (col == 0 && mk) fill_color(di->hDC, cell, mark_color(mk));
+        else if (mk) fill_color(di->hDC, cell, mark_pale(mk));
+        else if (sel) fill_color(di->hDC, cell, kSelBg);
+
+        wchar_t buf[512] = L"";
+        LVITEMW it{};
+        it.mask = LVIF_TEXT;
+        it.iItem = row;
+        it.iSubItem = col;
+        it.pszText = buf;
+        it.cchTextMax = 512;
+        SendMessageW(g_list, LVM_GETITEMTEXTW, (WPARAM)row, (LPARAM)&it);
+
+        COLORREF ink = kText;
+        if (mk) ink = (col == 0) ? mark_ink(mk) : kText;
+        else if (col == 0 && mod) ink = app ? kGreen : kRed;
+        SetBkMode(di->hDC, TRANSPARENT);
+        SetTextColor(di->hDC, ink);
+        RECT tr = cell;
+        tr.left += 6;
+        tr.right -= 4;
+        DrawTextW(di->hDC, buf, -1, &tr, DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+        x += w;
+    }
+
+    // A selected row keeps its mark colour, so the selection is drawn as a thin
+    // accent frame instead of a background wash.
+    if (sel) {
+        RECT fr = r;
+        frame_color(di->hDC, fr, kAccent);
     }
 }
 
@@ -1700,7 +1786,6 @@ void doSave(HWND hwnd) {
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"BIN";
     if (!GetSaveFileNameW(&ofn)) return;
-    const size_t n = pendingCount();
     std::string err;
     PlaySoundW(nullptr, nullptr, 0);
     bool ok = false;
@@ -1890,7 +1975,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 
             g_list = CreateWindowExW(0, WC_LISTVIEWW, L"",
                                      WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL |
-                                         LVS_SHOWSELALWAYS,
+                                         LVS_SHOWSELALWAYS | LVS_OWNERDRAWFIXED,
                                      0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
             ListView_SetExtendedListViewStyle(g_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
             ListView_SetBkColor(g_list, kCard);
@@ -1983,43 +2068,6 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 doPlay(hwnd);
                 return 0;
             }
-            if (nm->idFrom == 0 && nm->code == NM_CUSTOMDRAW) {
-                auto* cd = (LPNMLVCUSTOMDRAW)lp;
-                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
-                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
-                if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
-                    const int row = (int)cd->nmcd.dwItemSpec;
-                    if (row >= 0 && row < (int)g_rows.size()) {
-                        const std::pair<int, int> key = g_rows[row];
-                        const bool sel = (cd->nmcd.uItemState & CDIS_SELECTED) != 0;
-                        const bool mod = row_modified(key.first, key.second);
-                        const bool app = row_applied(key.first, key.second);
-                        const int mk = row_mark(key.first, key.second);
-                        if (sel) {
-                            // Keep the selection bar visible even when the list
-                            // loses the focus (LVS_SHOWSELALWAYS alone greys it out).
-                            cd->clrTextBk = RGB(0xD8, 0xE4, 0xFF);
-                            cd->clrText = kText;
-                            return CDRF_NEWFONT;
-                        }
-                        if (cd->iSubItem == 0 && mk) {
-                            cd->clrTextBk = mark_color(mk);
-                            cd->clrText = kText;
-                            return CDRF_NEWFONT;
-                        }
-                        if (cd->iSubItem == 0 && mod) {
-                            cd->clrText = app ? kGreen : kRed;
-                            return CDRF_NEWFONT;
-                        }
-                        if (cd->iSubItem == 0 && app) {
-                            cd->clrText = kGreen;
-                            return CDRF_NEWFONT;
-                        }
-                    }
-                    return CDRF_DODEFAULT;
-                }
-                return CDRF_DODEFAULT;
-            }
             if (nm->idFrom == 0 && nm->code == NM_CLICK) {
                 auto* nv = (LPNMITEMACTIVATE)lp;
                 if (nv->iItem >= 0 && nv->iSubItem == g_numCols - 1) {
@@ -2087,10 +2135,22 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_ERASEBKGND:
             return 1;
+        case WM_MEASUREITEM: {
+            auto* mi = (MEASUREITEMSTRUCT*)lp;
+            if (mi && mi->CtlType == ODT_LISTVIEW) {
+                mi->itemHeight = (UINT)rowHeight();
+                return TRUE;
+            }
+            break;
+        }
         case WM_DRAWITEM: {
             auto* di = (DRAWITEMSTRUCT*)lp;
             if (di && di->CtlType == ODT_BUTTON) {
                 paint_button(di);
+                return TRUE;
+            }
+            if (di && di->CtlType == ODT_LISTVIEW && di->hwndItem == g_list) {
+                paint_row(di);
                 return TRUE;
             }
             break;
@@ -2211,6 +2271,34 @@ void dumpUi(const wchar_t* file) {
         std::printf("marks  A=%s B=%s\n",
                     g_hasA ? u8(fmt_time((std::uint32_t)g_loopA, g_seekRate).c_str()).c_str() : "-",
                     g_hasB ? u8(fmt_time((std::uint32_t)g_loopB, g_seekRate).c_str()).c_str() : "-");
+        std::printf("marked %zu entry/entries", g_marks.size());
+        {
+            const auto ents = g_marks.entries();
+            for (size_t i = 0; i < ents.size() && i < 5; ++i) {
+                std::printf("  (%s %d/%d -> %d)", ents[i].kind.c_str(), ents[i].index,
+                            ents[i].sub, ents[i].value);
+            }
+        }
+        std::printf("\n");
+        std::printf("icon   window big=%p small=%p  class=%p\n",
+                    (void*)SendMessageW(g_hwnd, WM_GETICON, ICON_BIG, 0),
+                    (void*)SendMessageW(g_hwnd, WM_GETICON, ICON_SMALL, 0),
+                    (void*)GetClassLongPtrW(g_hwnd, GCLP_HICON));
+        for (int r = 0; r < 6 && r < (int)g_rows.size(); ++r) {
+            const auto k = g_rows[r];
+            wchar_t txt[64] = L"";
+            LVITEMW it{};
+            it.mask = LVIF_TEXT;
+            it.iItem = r;
+            it.iSubItem = 0;
+            it.pszText = txt;
+            it.cchTextMax = 64;
+            SendMessageW(g_list, LVM_GETITEMTEXTW, (WPARAM)r, (LPARAM)&it);
+            std::printf("row%d  key=%d/%d  mark=%d  sel=%d  num=[%s]\n", r, k.first, k.second,
+                        row_mark(k.first, k.second),
+                        (int)((ListView_GetItemState(g_list, r, LVIS_SELECTED) & LVIS_SELECTED) != 0),
+                        u8(txt).c_str());
+        }
     }
     for (int i = 0; i < g_numCols; ++i) {
         LVCOLUMNW c{};
@@ -2514,11 +2602,22 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     wc.hCursor = LoadCursor(nullptr, IDC_ARROW);
     wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
     wc.lpszClassName = L"IndexPSPAudioEditorWnd";
-    wc.hIcon = LoadIcon(nullptr, IDI_APPLICATION);
+    // Take the icon from our own resources (ICON group 101) so the title bar, the task bar
+    // and Alt+Tab all use the application icon instead of the generic Windows one.
+    wc.hIcon = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(101), IMAGE_ICON, 0, 0,
+                                 LR_DEFAULTSIZE | LR_SHARED | LR_DEFAULTCOLOR);
+    if (!wc.hIcon) wc.hIcon = LoadIconW(nullptr, IDI_APPLICATION);
+    wc.hIconSm = (HICON)LoadImageW(inst, MAKEINTRESOURCEW(101), IMAGE_ICON,
+                                   GetSystemMetrics(SM_CXSMICON),
+                                   GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     RegisterClassExW(&wc);
 
     HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"IndexPSPAudioEditor", WS_OVERLAPPEDWINDOW,
                                 60, 50, 1240, 700, nullptr, nullptr, inst, nullptr);
+    // The task bar button is created from the window icon, not from the class icon, so set
+    // both sizes explicitly once the window exists.
+    if (wc.hIcon) SendMessageW(hwnd, WM_SETICON, ICON_BIG, (LPARAM)wc.hIcon);
+    if (wc.hIconSm) SendMessageW(hwnd, WM_SETICON, ICON_SMALL, (LPARAM)wc.hIconSm);
     ShowWindow(hwnd, shotPath.empty() ? show : SW_SHOWNORMAL);
     UpdateWindow(hwnd);
 
