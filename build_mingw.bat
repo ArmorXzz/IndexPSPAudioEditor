@@ -46,7 +46,7 @@ echo [3/6] bgm tests
 echo [4/6] cli
 "%GXX%" %FLAGS% -o build\indexpspaudio.exe src\main.cpp %CORE% build\decoder_res.o -static || exit /b 1
 echo [5/6] gui
-"%GXX%" %FLAGS% -mwindows -municode -DIPSAUDIO_GUI -o build\indexpspaudio-gui.exe src\gui_win32.cpp src\ui_font.cpp %CORE% build\decoder_res.o -lcomctl32 -lole32 -lcomdlg32 -lgdi32 -lwinmm || exit /b 1
+"%GXX%" %FLAGS% -mwindows -municode -DIPSAUDIO_GUI -o build\indexpspaudio-gui.exe src\gui_win32.cpp src\ui_font.cpp src\audio_out.cpp %CORE% build\decoder_res.o -lcomctl32 -lole32 -lcomdlg32 -lgdi32 -lwinmm || exit /b 1
 echo [6/6] run tests
 build\tests.exe
 build\bgm_test.exe
