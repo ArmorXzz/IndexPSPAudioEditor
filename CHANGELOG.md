@@ -1,5 +1,30 @@
 # Changelog
 
+## v0.7.0
+- **Preview needs no external program.** The ATRAC3+ decoder is now built into both executables:
+  FFmpeg 7.1 configured with `--disable-everything` plus the `atrac3p` decoder, the `wav` demuxer,
+  the `file` protocol and `swresample`, linked into a ~1.2 MB `at3dec.exe`, embedded as Win32
+  `RCDATA` resource `1` and extracted next to the exe on first use. Removing every external decoder
+  still previews and exports WAV. An external `ffmpeg.exe`/`at3tool.exe` remains supported as an
+  optional override (`--decoder`, `decoder=` in the ini, or the one-time picker).
+- The preview is truncated to the track's `fact[0]` sample count. The RIFF member carries ATRAC3+
+  block padding past the musical end (up to 5,526 extra frames on the 4-second track), which used to
+  be decoded as garbage and produced a click right after the tune.
+- **BGM panel shows musical time instead of raw sample indices.** `时长`/`循环起点`/`循环终点` are
+  rendered as `m:ss.mmm` (e.g. `0:01.714`, `0:30.857`), the new `循环体` column shows the loop body
+  in seconds, and a summary line reads `前奏 0:01.714（75588 采样）· 循环体 0:29.143（1285211 采样）`.
+  Loop point inputs accept samples, seconds (`1.714`) or clock form (`0:01.714`) — the three used to
+  be indistinguishable. The redundant `前奏` column is gone and the panel is 9 columns wide.
+- Decoder kind `Embedded` added to `Psbgm::DecoderKind`; `embedded.{hpp,cpp}` exposes
+  `has_embedded_decoder()` / `extract_embedded_decoder()`.
+- New strings: loop hint, loop-end column, loop summary, loop-saved status (`%ls` on mingw).
+- Build: `build_mingw.bat`/`build_msvc.bat` compile `src/embedded.cpp`, run `windres`/`rc` on
+  `res/decoder.rc` and link the object into both executables; CMake gains an optional RC step
+  (`-DIPSAUDIO_DECODER=` picks a different decoder). `tools/build_at3dec.sh` reproduces the decoder
+  build end to end.
+- Licensing: FFmpeg is LGPL-2.1-or-later and ships as `licenses/FFMPEG_LGPLv2.1.txt` inside the
+  archive; the editor keeps its MIT licence.
+
 ## v0.6.2
 - Fix a string-table misalignment introduced in v0.6.1: the new "playback failed" string was appended
   to the enum in the middle but to the tables at the top, so every id after it read the wrong text
