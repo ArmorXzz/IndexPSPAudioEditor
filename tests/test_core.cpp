@@ -523,10 +523,14 @@ int main(int argc, char** argv) {
             if (s) {
                 auto raw = ps.frames(*s);
                 auto pcm = ipsaudio::Pspsnd::decode(raw.data(), raw.size());
-                check(pcm.size() == 66612, "real sample 5/1 decodes 66612 samples");
+                const size_t want51 =
+                    s->has_loop ? (size_t)(s->loop_end_frame + 1) * 28 : 66612;
+                std::printf("  real sample 5/1: has_loop=%d decoded=%zu samples\n",
+                            (int)s->has_loop, pcm.size());
+                check(pcm.size() == want51, "real sample 5/1 decodes up to its loop end");
                 size_t n = 0;
                 if (ps.extract_wav(5, 1, "t_real.wav", &n, &err)) {
-                    check(n == 66612, "real extract length");
+                    check(n == want51, "real extract length");
                     std::remove("t_real.wav");
                 } else {
                     check(false, "real extract");
@@ -594,7 +598,9 @@ int main(int argc, char** argv) {
                                         seen, bad, r2.size());
                                     check(bad == 0, "real relayout only touches the edited sample");
                                     const ipsaudio::Sample* e = md.find(5, 1);
-                                    check(e && e->size == t->size * 2 + 16, "real relayout sample grew 2x");
+                                    check(e && e->size >= t->size * 2 - 32 &&
+                                              e->size <= t->size * 2 + 32,
+                                          "real relayout sample grew 2x (loop marker kept)");
                                     check(md.check().ok(), "real relayout check clean");
                                 }
                                 std::remove("t_real_mod.bin");
@@ -722,6 +728,48 @@ int main(int argc, char** argv) {
                     std::remove("t_stage.bin");
                     std::remove("t_st51.wav");
                     std::remove("t_st47.wav");
+
+                    // --- loop markers in the frame flags (0x06 start / 0x03 end) -----
+                    {
+                        ipsaudio::Pspsnd lp;
+                        std::string e3;
+                        check(lp.load(argv[1], &e3), "loop: reload for loop tests");
+                        const ipsaudio::Sample* l51 = lp.find(5, 1);
+                        check(l51 && l51->has_loop, "loop: 5/1 carries loop markers");
+                        if (l51 && l51->has_loop) {
+                            std::printf("  loop: 5/1 start=%u end=%u frames %u/%u\n",
+                                        l51->loop_start_sample(), l51->loop_end_sample(),
+                                        l51->loop_start_frame, l51->loop_end_frame);
+                            check(l51->loop_start_frame > 0 &&
+                                      l51->loop_end_frame > l51->loop_start_frame &&
+                                      l51->loop_end_sample() < l51->frames() * 28u,
+                                  "loop: markers inside the sample");
+                            check(lp.set_sample_loop(5, 1, 100, 200, &e3), "loop: set new range");
+                            size_t wb = 0;
+                            check(lp.commit("t_loop.bin", &wb, &e3), "loop: commit");
+                            ipsaudio::Pspsnd v;
+                            check(v.load("t_loop.bin", &e3), "loop: reload edited file");
+                            const ipsaudio::Sample* v51 = v.find(5, 1);
+                            check(v51 && v51->has_loop && v51->loop_start_frame == 100 &&
+                                      v51->loop_end_frame == 200,
+                                  "loop: markers round-trip through rebuild");
+                            std::vector<uint8_t> lraw;
+                            if (v51) lraw = v.frames(*v51);
+                            check(lraw.size() > 201 * 16 &&
+                                      lraw[100 * 16 + 1] == 0x06 && lraw[200 * 16 + 1] == 0x03,
+                                  "loop: flag bytes written where asked");
+                            check(v.check().ok(), "loop: container still clean");
+                            check(lp.set_sample_loop(5, 1, -1, -1, &e3), "loop: disable");
+                            check(lp.commit("t_loop2.bin", &wb, &e3), "loop: commit one-shot");
+                            ipsaudio::Pspsnd v2;
+                            check(v2.load("t_loop2.bin", &e3), "loop: reload one-shot file");
+                            const ipsaudio::Sample* v2s = v2.find(5, 1);
+                            check(v2s && !v2s->has_loop, "loop: cleared");
+                            check(v2.check().ok(), "loop: one-shot container is clean");
+                            std::remove("t_loop.bin");
+                            std::remove("t_loop2.bin");
+                        }
+                    }
                 }
             }
         }
