@@ -1,5 +1,22 @@
 # Changelog
 
+## v0.8.0
+- **Loop playback.** A `遵循循环点播放` / `循环播放` checkbox makes the preview repeat the
+  selected item between its loop points instead of playing it once.  Playback now runs on a
+  `waveOut` streaming backend (`src/audio_out.cpp`) because `PlaySound` cannot loop a sub-range;
+  it handles both stereo music and mono PS-ADPCM, and hard-clips to the requested range.
+- **PSPSND loop points are first-class.** `Sample` gained `has_loop / loop_start_frame /
+  loop_end_frame`, `loop_start_sample() / loop_end_sample()`, `scan_loop()` and
+  `set_sample_loop()`; the list shows `循环起点` / `循环终点`, the fields accept samples, seconds or
+  `m:ss.mmm`, and clearing both fields restores the one-shot `0x07` terminator.  Replacing the audio
+  of a looping sample keeps the loop by scaling the old range into the new frame count.
+- **Decoding stops on the loop end marker** (`0x03`): the frames after it are padding, so exported
+  WAVs and the reported duration no longer include trailing silence (sample 5/1: 66612 → 66584).
+- `--previewsnd <file> <seg> <idx>` headless check of the PSPSND preview path, printing rate,
+  frames, decoded samples and the loop range.
+- Tests: loop round-trip (set → rebuild → reload → flag bytes), loop disable, and "replacing a
+  looped sample keeps a loop" are covered; `test_core` prints `loop: 5/1 start=… end=…`.
+
 ## v0.7.0
 - **Preview needs no external program.** The ATRAC3+ decoder is now built into both executables:
   FFmpeg 7.1 configured with `--disable-everything` plus the `atrac3p` decoder, the `wav` demuxer,
