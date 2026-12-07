@@ -428,14 +428,15 @@ std::vector<uint8_t> Pspsnd::encode(const std::vector<int16_t>& pcm, int filt, i
         for (int k = 0; k < 28; ++k) {
             int pred = (hist1 * c1 + hist2 * c2) >> 6;
             int diff = (int)v[p + (size_t)k] - pred;
-            int x = diff << shiftv;
-            if (x > 32767) x = 32767;
-            if (x < -32768) x = -32768;
-            int n0 = (x >> 12) & 0x0F;
-            int sv = n0 << 12;
-            if (sv & 0x8000) sv -= 0x10000;
-            sv >>= shiftv;
-            sv += pred;
+            // Quantisation step is (1 << (12 - shiftv)): the decoder reconstructs
+            // pred + ((code << 12) >> shiftv).  Round to nearest, then clamp to -8..7
+            // (a wrapped code would decode as a large step of the wrong sign).
+            int qs = 12 - shiftv;
+            int n0 = qs <= 0 ? diff : (diff + (1 << (qs - 1))) >> qs;
+            if (n0 > 7) n0 = 7;
+            if (n0 < -8) n0 = -8;
+            int sv = pred + ((n0 << 12) >> shiftv);
+            n0 &= 0x0F;
             if (sv > 32767) sv = 32767;
             if (sv < -32768) sv = -32768;
             hist2 = hist1;
@@ -480,14 +481,15 @@ std::vector<uint8_t> Pspsnd::encode_best(const std::vector<int16_t>& pcm) {
                 for (int k = 0; k < 28; ++k) {
                     int pred = (h1 * c1 + h2 * c2) >> 6;
                     int diff = (int)v[p + (size_t)k] - pred;
-                    int x = diff << sh;
-                    if (x > 32767) x = 32767;
-                    if (x < -32768) x = -32768;
-                    int n0 = (x >> 12) & 0x0F;
-                    int sv = n0 << 12;
-                    if (sv & 0x8000) sv -= 0x10000;
-                    sv >>= sh;
-                    sv += pred;
+                    // Quantisation step is (1 << (12 - sh)): the decoder reconstructs
+                    // pred + ((code << 12) >> sh).  Round to nearest, then clamp to -8..7
+                    // (a wrapped code would decode as a large step of the wrong sign).
+                    int qs = 12 - sh;
+                    int n0 = qs <= 0 ? diff : (diff + (1 << (qs - 1))) >> qs;
+                    if (n0 > 7) n0 = 7;
+                    if (n0 < -8) n0 = -8;
+                    int sv = pred + ((n0 << 12) >> sh);
+                    n0 &= 0x0F;
                     if (sv > 32767) sv = 32767;
                     if (sv < -32768) sv = -32768;
                     double d = (double)v[p + (size_t)k] - (double)sv;
