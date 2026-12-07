@@ -13,7 +13,7 @@ namespace {
 // Column order: zh-Hans, en, ja.
 const wchar_t* kZh[] = {
     L"打开…",
-    L"试听",
+    L"播放",
     L"停止",
     L"导出 WAV…",
     L"替换 WAV…",
@@ -91,7 +91,7 @@ const wchar_t* kZh[] = {
     L"请先打开一个 PSPBGM.BIN",
     L"AT3 / AT9",
     L"共 %d 轨；选中一行后可编辑备注与循环点（循环点用音乐坐标，与 at3tool -loop 相同）",
-    L"替换 AT3…",
+    L"替换音频…",
     L"找不到 AT3 解码器",
     L"选择 ffmpeg.exe 或 at3tool.exe",
     L"已记住解码器：%s",
@@ -105,11 +105,17 @@ const wchar_t* kZh[] = {
     L"循环播放（按采样循环点）",
     L"无循环点（%u 采样，单次播放）· 在下方填写起点/终点即可创建循环",
     L"已取消循环（改为单次播放）",
+    L"暂停",
+    L"继续",
+    L"循环点模式（在进度条上点 A，再点 B）",
+    L"A 点：%ls　再点一次设置 B 点",
+    L"循环区间：%ls − %ls（点“保存循环”生效）",
+    L"已用 at3tool 编码为 ATRAC3+（%u 帧，%zu 字节）",
 };
 
 const wchar_t* kEn[] = {
-    L"Open PSPSND…",
-    L"Preview",
+    L"Open…",
+    L"Play",
     L"Stop",
     L"Export WAV…",
     L"Replace WAV…",
@@ -201,11 +207,17 @@ const wchar_t* kEn[] = {
     L"Loop at the sample's loop points",
     L"No loop points (%u samples, plays once) - fill in start/end below to create one",
     L"Loop removed (plays once)",
+    L"Pause",
+    L"Resume",
+    L"Loop-point mode (click A, then B on the bar)",
+    L"A: %ls  - click again to set B",
+    L"Loop: %ls - %ls (press Save loop to apply)",
+    L"Encoded with at3tool as ATRAC3+ (%u frames, %zu bytes)",
 };
 
 const wchar_t* kJa[] = {
     L"開く…",
-    L"試聴",
+    L"再生",
     L"停止",
     L"WAV 書出…",
     L"WAV 置換…",
@@ -297,6 +309,12 @@ const wchar_t* kJa[] = {
     L"ループ位置で繰り返す",
     L"ループ位置なし（%u サンプル・1 回再生）— 下の開始/終了で作成できます",
     L"ループを解除しました（1 回再生）",
+    L"一時停止",
+    L"再開",
+    L"ループ点モード（バー上で A、次に B）",
+    L"A: %ls - もう一度クリックで B",
+    L"ループ: %ls - %ls（「ループ保存」で確定）",
+    L"at3tool で ATRAC3+ にエンコード（%u フレーム、%zu バイト）",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");
