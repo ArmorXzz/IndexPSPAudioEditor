@@ -614,16 +614,23 @@ int main(int argc, char** argv) {
                 if (s51 && s470) {
                     auto before51 = ps.frames(*s51);
                     auto before470 = ps.frames(*s470);
+                    // commit() reloads the container, so every Sample pointer above dangles
+                    // afterwards; remember what has to survive the round-trip.
+                    const uint32_t orig_rate = s51->rate;
+                    const uint32_t orig_size = s51->size;
                     const ipsnd::Sample* s00 = ps.find(0, 0);
                     std::vector<uint8_t> before00 = s00 ? ps.frames(*s00) : std::vector<uint8_t>();
                     auto pcm51 = ipsnd::Pspsnd::decode(before51.data(), before51.size());
 
-                    // 44.1 kHz stereo 16-bit source: exercises resample and downmix.
+                    // 44.1 kHz stereo 16-bit source: exercises resample and downmix. Both
+                    // channels carry the same signal so the 16-bit mono downmix stays
+                    // bit-equivalent to the source and the SNR below measures the codec only
+                    // (the averaging itself is covered by the synthetic down-mix test above).
                     auto up = ipsnd::Pspsnd::resample(pcm51, s51->rate, 44100);
                     std::vector<int16_t> st(up.size() * 2);
                     for (size_t i = 0; i < up.size(); ++i) {
                         st[i * 2] = up[i];
-                        st[i * 2 + 1] = (int16_t)(up[i] / 2);
+                        st[i * 2 + 1] = up[i];
                     }
                     std::vector<uint8_t> w(44 + st.size() * 2, 0);
                     auto p16 = [&](size_t off, uint16_t v) { w[off] = (uint8_t)v; w[off + 1] = (uint8_t)(v >> 8); };
@@ -654,7 +661,7 @@ int main(int argc, char** argv) {
                     std::string e2;
                     check(ps.stage_wav(5, 1, "t_st51.wav", &si, &e2), "stage: 44.1k stereo -> 5/1");
                     check(si.src_rate == 44100 && si.src_channels == 2 && si.src_bits == 16 &&
-                              si.dst_rate == s51->rate,
+                              si.dst_rate == orig_rate,
                           "stage: reports source format and target rate");
                     check(si.dst_frames > 0 &&
                               si.raw_bytes == ((si.dst_frames + 27) / 28) * 16 + 16,
@@ -662,6 +669,26 @@ int main(int argc, char** argv) {
                     check(ps.pending() == 1 && ps.staged(5, 1), "stage: pending bookkeeping");
                     check(ps.frames(*s51) == before51, "stage: container bytes untouched");
                     check(!ps.staged(5, 0), "stage: neighbour not marked");
+                    {
+                        // Quality of the whole pipeline on real audio: 44.1 kHz stereo source
+                        // -> downmix -> 22.045 kHz -> PS-ADPCM -> decode.
+                        auto it = ps.over.find({5, 1});
+                        if (it != ps.over.end()) {
+                            auto back = ipsnd::Pspsnd::decode(it->second.data(), it->second.size());
+                            size_t n = std::min(back.size(), pcm51.size());
+                            double sig = 0.0, err = 0.0;
+                            for (size_t i = 0; i < n; ++i) {
+                                double a = (double)pcm51[i], b = (double)back[i];
+                                sig += a * a;
+                                err += (a - b) * (a - b);
+                            }
+                            double snr = (err > 1e-9 && sig > 1e-9) ? 10.0 * std::log10(sig / err) : 99.0;
+                            std::printf("  stage: real sample pipeline SNR %.1f dB (%zu samples)\n", snr, n);
+                            check(snr > 11.0, "stage: pipeline keeps real audio recognisable");
+                        } else {
+                            check(false, "stage: staged bytes present");
+                        }
+                    }
 
                     check(ps.stage_wav(47, 0, "t_st47.wav", &si, &e2), "stage: 47/0");
                     check(ps.pending() == 2, "stage: two pending");
@@ -677,7 +704,8 @@ int main(int argc, char** argv) {
                     check(ps.pending() == 0 && !ps.staged(5, 1), "commit: pending cleared");
                     check(ps.sections.size() == 2124, "commit: reloaded container");
                     const ipsnd::Sample* n51 = ps.find(5, 1);
-                    check(n51 && n51->rate == s51->rate, "commit: sample keeps original rate");
+                    check(n51 && n51->rate == orig_rate, "commit: sample keeps original rate");
+                    (void)orig_size;
                     if (n51) {
                         auto raw = ps.frames(*n51);
                         auto pcm = ipsnd::Pspsnd::decode(raw.data(), raw.size());
