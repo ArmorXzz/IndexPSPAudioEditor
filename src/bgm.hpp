@@ -109,13 +109,25 @@ public:
     bool commit(const std::string& out_path, std::string* err = nullptr);
     std::vector<std::uint8_t> rebuild() const;
 
-    // Decodes one track to a 16-bit PCM WAV using an external ffmpeg (the tool
-    // ships no ATRAC3+ decoder).  Returns false and sets err when ffmpeg is
-    // missing or failed.
-    bool decode_wav(int index, const std::string& ffmpeg, const std::string& out_wav,
+    // ATRAC3+ needs an external decoder; the tool ships none.  ffmpeg and
+    // Sony's at3tool are both accepted (at3tool already produces exactly
+    // fact[0] samples with "-repeat 1").
+    enum class DecoderKind { None, Ffmpeg, At3Tool };
+    struct Decoder {
+        std::string path;
+        DecoderKind kind = DecoderKind::None;
+        bool ok() const { return kind != DecoderKind::None && !path.empty(); }
+    };
+    // Guesses the backend from the file name ("at3tool" vs everything else).
+    static DecoderKind kind_of(const std::string& path);
+    // Search order: `preferred` (from the ini file), next to the executable,
+    // PATH, then the usual AT9/AT3 converter install folders.
+    static Decoder find_decoder(const std::string& exe_dir, const std::string& preferred);
+
+    // Decodes one track to a 16-bit PCM WAV.  Returns false and sets err when
+    // no decoder is available or the tool failed.
+    bool decode_wav(int index, const Decoder& dec, const std::string& out_wav,
                     std::string* err = nullptr) const;
-    // Looks for ffmpeg next to the executable, then on PATH.
-    static std::string find_ffmpeg(const std::string& exe_dir);
 
     // Empty string when the container is consistent, otherwise one line per
     // problem.
