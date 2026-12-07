@@ -14,7 +14,8 @@ add_library(ipsaudio_core STATIC
   src/bgm.cpp
   src/notes.cpp
   src/log.cpp
-  src/i18n.cpp)
+  src/i18n.cpp
+  src/embedded.cpp)
 target_include_directories(ipsaudio_core PUBLIC src)
 
 # ui_font.cpp is GUI-only (GDI/user32), keep it out of the core library so the
@@ -23,11 +24,30 @@ add_library(ipsaudio_ui STATIC src/ui_font.cpp)
 target_include_directories(ipsaudio_ui PUBLIC src)
 target_link_libraries(ipsaudio_ui PUBLIC ipsaudio_core gdi32)
 
-add_executable(indexpspaudio src/main.cpp)
+# Prefer the prebuilt decoder that build_mingw.bat / MSVC link in; fall back to the
+# staged copy under tools/ so `cmake --build` works from a fresh checkout too.
+set(IPSAUDIO_DECODER
+    "${CMAKE_CURRENT_SOURCE_DIR}/tools/at3dec.exe"
+    CACHE FILEPATH "at3dec.exe to embed as the built-in ATRAC3+ decoder")
+
+if(WIN32 AND EXISTS "${IPSAUDIO_DECODER}")
+  enable_language(RC)
+  # RCDATA resolves its file name through the resource compiler's include path,
+  # so point it at the directory that holds the decoder and keep the .rc generic.
+  get_filename_component(_ipsaudio_decoder_dir "${IPSAUDIO_DECODER}" DIRECTORY)
+  set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} -I \"${_ipsaudio_decoder_dir}\"")
+  set(IPSAUDIO_EMBED_RES "${CMAKE_CURRENT_SOURCE_DIR}/res/decoder.rc")
+else()
+  message(WARNING "tools/at3dec.exe not found: the GUI and CLI will build without the "
+                  "built-in decoder and preview will require an external ffmpeg/at3tool.")
+  set(IPSAUDIO_EMBED_RES "")
+endif()
+
+add_executable(indexpspaudio src/main.cpp ${IPSAUDIO_EMBED_RES})
 target_link_libraries(indexpspaudio PRIVATE ipsaudio_core)
 
 if(WIN32)
-  add_executable(indexpspaudio-gui WIN32 src/gui_win32.cpp)
+  add_executable(indexpspaudio-gui WIN32 src/gui_win32.cpp ${IPSAUDIO_EMBED_RES})
   target_compile_definitions(indexpspaudio-gui PRIVATE IPSAUDIO_GUI UNICODE _UNICODE)
   target_link_libraries(indexpspaudio-gui PRIVATE ipsaudio_core ipsaudio_ui comctl32 ole32 comdlg32 gdi32 winmm)
 endif()
