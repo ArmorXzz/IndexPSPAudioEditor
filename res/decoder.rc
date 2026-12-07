@@ -1,0 +1,2 @@
+// Embeds the ATRAC3+ decoder so preview works out of the box.
+1 RCDATA "at3dec.exe"
