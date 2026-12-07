@@ -13,6 +13,7 @@ add_library(ipsaudio_core STATIC
   src/pspsnd.cpp
   src/bgm.cpp
   src/notes.cpp
+  src/marks.cpp
   src/log.cpp
   src/i18n.cpp
   src/embedded.cpp)
@@ -35,8 +36,9 @@ if(WIN32 AND EXISTS "${IPSAUDIO_DECODER}")
   # RCDATA resolves its file name through the resource compiler's include path,
   # so point it at the directory that holds the decoder and keep the .rc generic.
   get_filename_component(_ipsaudio_decoder_dir "${IPSAUDIO_DECODER}" DIRECTORY)
-  set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} -I \"${_ipsaudio_decoder_dir}\"")
-  set(IPSAUDIO_EMBED_RES "${CMAKE_CURRENT_SOURCE_DIR}/res/decoder.rc")
+  set(CMAKE_RC_FLAGS "${CMAKE_RC_FLAGS} -I \"${_ipsaudio_decoder_dir}\" -I \"${CMAKE_CURRENT_SOURCE_DIR}/res\"")
+  set(IPSAUDIO_EMBED_RES "${CMAKE_CURRENT_SOURCE_DIR}/res/decoder.rc"
+                       "${CMAKE_CURRENT_SOURCE_DIR}/res/icon.rc")
 else()
   message(WARNING "tools/at3dec.exe not found: the GUI and CLI will build without the "
                   "built-in decoder and preview will require an external ffmpeg/at3tool.")

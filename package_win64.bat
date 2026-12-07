@@ -16,7 +16,7 @@ if not exist "build\fonts\OPPO Sans 4.0.ttf" (
   echo [warn] build\fonts\OPPO Sans 4.0.ttf missing - the archive will fall back to system fonts.
 )
 
-set "REL=v0.9.0"
+set "REL=v0.10.0"
 set "NAME=IndexPSPAudioEditor_%REL%_win64"
 if exist "dist\%NAME%" rd /s /q "dist\%NAME%"
 mkdir "dist\%NAME%"
@@ -25,6 +25,8 @@ mkdir "dist\%NAME%\fonts"
 copy /y build\indexpspaudio.exe      "dist\%NAME%\" >nul
 copy /y build\indexpspaudio-gui.exe  "dist\%NAME%\" >nul
 copy /y README.md                    "dist\%NAME%\" >nul
+copy /y README.zh-CN.md              "dist\%NAME%\" >nul
+copy /y README.ja.md                 "dist\%NAME%\" >nul
 copy /y CHANGELOG.md                 "dist\%NAME%\" >nul
 copy /y LICENSE                      "dist\%NAME%\" >nul
 if exist "build\fonts\OPPO Sans 4.0.ttf" copy /y "build\fonts\OPPO Sans 4.0.ttf" "dist\%NAME%\fonts\" >nul

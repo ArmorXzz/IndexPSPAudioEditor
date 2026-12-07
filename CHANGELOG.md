@@ -1,5 +1,47 @@
 # Changelog
 
+## v0.10.0
+- **Two navigation tabs.** `PSPSND` and `PSPBGM` buttons in a tab row at the top switch the whole
+  window between the two formats. Each side keeps its own document, selection, staged edits and
+  applied set, so a sound file and a music file can stay open at the same time.  The tab row also
+  made the action row overlap the transport card; `layout()` and `card_rect()` were moved down by
+  the tab height.
+- **Marks (coloured row states).** Right-click a row number for 待更改 (to change) / 待探明 (to
+  investigate) / 有意思 (interesting) / clear, or 元に戻す for that single row.  Marks live in a
+  sidecar file `<data>.marks.txt` (`# IndexPSPAudioEditor marks v1`, one `kind<TAB>index<TAB>sub<TAB>
+  value` line per mark), so they survive restarts and can be edited by hand.  New module
+  `src/marks.{hpp,cpp}`.
+- **Per-row Revert.** The last column of every staged row carries a `还原` / Revert button (the same
+  action is in the right-click menu).  It unstages exactly one entry (`Pspsnd::unstage`,
+  `Psbgm::unstage`), clears its applied flag and refreshes the list.
+- **Red / green row numbers.** A modified but not yet applied entry is drawn in red, an applied one
+  in green, a staged one keeps the `*` prefix.  Custom draw (`NM_CUSTOMDRAW`) paints the number
+  column with the mark colour when a mark is set, and the selected row keeps a blue background even
+  when the list loses focus (`LVS_SHOWSELALWAYS` plus an explicit `clrTextBk`).
+- **Apply and Save are separate.** *Apply* now only marks the staged entries green — the container is
+  not touched.  A new *Save and export* button (id `1013`, hidden until something is applied) does
+  the rebuild-and-write step: `commit()` rebuilds the index once, reloads the file, and saves the
+  notes and marks next to the new path.  This is what the user asked for: edit many entries, inspect
+  them, and only then pay for one index rebuild.
+- **A/B loop picking and preview before saving.** With loop-point mode on, clicking the seek bar sets
+  A then B (they are sorted) and the values land in the loop editors.  `doPlay()` now reads the loop
+  editors *first* (`read_loop_edits()`), so an unsaved A/B region is what gets previewed; it falls
+  back to the stored loop only when the fields are empty or invalid.  Arrow keys on the bar nudge a
+  point by ±1 frame (±10 with Shift, ±100 with Ctrl) through `WM_APP+10` with `wp=4`.
+- **No flicker.** The seek bar paints into a memory DC and blits once, and the elapsed/total clock
+  label is no longer erased on every 33 ms tick.
+- **Rounded play button and a real icon.** The transport button uses a 10 px corner radius (the other
+  buttons keep 6 px).  `res/app.ico` (7 sizes, 16…256 px) is compiled through `res/icon.rc` and
+  linked into both executables, so the window and the task bar show the app icon.
+- **Three-language documentation.** `README.md` (English, the repository default), `README.zh-CN.md`
+  and `README.ja.md`, cross-linked at the top of each file.  `docs/ENCODE.md` documents the WAV →
+  `at3tool` → ATRAC3plus chain, `docs/PSPSND.md` gained the apply/save and marks-sidecar sections.
+- The original retail `PSPSND.BIN` and `PSPBGM.BIN` are published as release assets so edits start
+  from a clean base (re-encoding the same sample repeatedly is lossy).
+- Build: `marks.cpp` added to the core sources; `res/icon.rc` compiled with `--include-dir res` and
+  linked; CMake gained the matching `RC` inputs.  Internal tests unchanged and green
+  (`2124 / 2923 / 0`, `rebuild 2923 samples 0 differ`, `bgm_test 55 checks`).
+
 ## v0.9.0
 - **Player style, flat UI.** The window is now laid out like an audio player: an action row, a white
   rounded transport card (big play/pause button, stop, elapsed/total clock, one full-width seek

@@ -28,25 +28,30 @@ set "TMP=%~dp0build\tmp"
 set "TEMP=%~dp0build\tmp"
 
 if not exist build mkdir build
-set "CORE=src\pspsnd.cpp src\bgm.cpp src\notes.cpp src\log.cpp src\i18n.cpp src\embedded.cpp"
+set "CORE=src\pspsnd.cpp src\bgm.cpp src\notes.cpp src\marks.cpp src\log.cpp src\i18n.cpp src\embedded.cpp"
 set "FLAGS=-std=c++17 -O2 -Wall -Wextra -I src"
 
-echo [1/6] embed decoder resource
+echo [1/6] embed decoder + icon resources
 if not exist tools\at3dec.exe (
   echo [error] tools\at3dec.exe is missing. Run tools\build_at3dec.sh, or drop a
   echo         prebuilt at3dec.exe there; it gets embedded into the GUI and CLI.
   exit /b 1
 )
 "%WINDIRES%" --include-dir tools -i res\decoder.rc -o build\decoder_res.o || exit /b 1
+if not exist res\app.ico (
+  echo [error] res\app.ico is missing; it provides the application icon.
+  exit /b 1
+)
+"%WINDIRES%" --include-dir res -i res\icon.rc -o build\icon_res.o || exit /b 1
 
 echo [2/6] core tests
 "%GXX%" %FLAGS% -o build\tests.exe tests\test_core.cpp %CORE% || exit /b 1
 echo [3/6] bgm tests
 "%GXX%" %FLAGS% -o build\bgm_test.exe tests\bgm_test.cpp %CORE% || exit /b 1
 echo [4/6] cli
-"%GXX%" %FLAGS% -o build\indexpspaudio.exe src\main.cpp %CORE% build\decoder_res.o -static || exit /b 1
+"%GXX%" %FLAGS% -o build\indexpspaudio.exe src\main.cpp %CORE% build\decoder_res.o build\icon_res.o -static || exit /b 1
 echo [5/6] gui
-"%GXX%" %FLAGS% -mwindows -municode -DIPSAUDIO_GUI -o build\indexpspaudio-gui.exe src\gui_win32.cpp src\ui_font.cpp src\audio_out.cpp %CORE% build\decoder_res.o -lcomctl32 -lole32 -lcomdlg32 -lgdi32 -lwinmm || exit /b 1
+"%GXX%" %FLAGS% -mwindows -municode -DIPSAUDIO_GUI -o build\indexpspaudio-gui.exe src\gui_win32.cpp src\ui_font.cpp src\audio_out.cpp %CORE% build\decoder_res.o build\icon_res.o -lcomctl32 -lole32 -lcomdlg32 -lgdi32 -lwinmm || exit /b 1
 echo [6/6] run tests
 build\tests.exe
 build\bgm_test.exe

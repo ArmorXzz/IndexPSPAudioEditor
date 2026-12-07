@@ -32,6 +32,9 @@
 #include "embedded.hpp"
 #include "i18n.hpp"
 #include "log.hpp"
+#include <set>
+
+#include "marks.hpp"
 #include "notes.hpp"
 #include "audio_out.hpp"
 #include "pspsnd.hpp"
@@ -74,6 +77,10 @@ std::vector<char> g_playBuf;              // must stay alive while playing
 std::wstring g_playFile;                  // BGM preview file, deleted on exit
 std::string g_exePath;
 void applyKindLabels(HWND hwnd);   // per-container button labels
+void layout(HWND hwnd);
+void fillList();
+void updateEditors(bool forceRow);
+void doStop();
 std::string exeDir();   // directory of the executable (for tool lookup)
 ipsaudio::Psbgm::Decoder g_decoder;   // ATRAC3+ backend (ffmpeg or at3tool)
 
@@ -89,7 +96,7 @@ const int kNumColsMax = 9;
 int g_numCols = 0;
 
 // 1002/1003 (play/stop) live inside the transport card, not in this row.
-int ids[] = {1001, 1004, 1012, 1005, 1010, 1011, 1008};
+int ids[] = {1001, 1004, 1012, 1005, 1010, 1013, 1011, 1008};
 
 // ---------------------------------------------------------------- flat theme
 // The player uses a flat, light palette: white cards on a light grey page, one
@@ -124,6 +131,24 @@ bool g_hasA = false;
 bool g_hasB = false;
 bool g_dragging = false;
 
+// ---- tabs: the PSPSND page and the PSPBGM page hold independent documents
+int g_tab = 0;  // 0 = PSPSND page, 1 = PSPBGM page
+Kind g_kind_snd = KIND_NONE, g_kind_bgm = KIND_NONE;
+std::vector<std::pair<int, int>> g_rows_snd, g_rows_bgm;
+std::set<std::pair<int, int>> g_applied, g_applied_snd, g_applied_bgm;
+ipsaudio::Marks g_marks;
+int g_markRow = -1;
+const COLORREF kRed = RGB(0xE5, 0x48, 0x4D);
+const COLORREF kGreen = RGB(0x2F, 0x9E, 0x67);
+COLORREF mark_color(int m) {
+    switch (m) {
+        case 1: return RGB(0xFF, 0xD9, 0xD9);  // to change
+        case 2: return RGB(0xFF, 0xE9, 0xC2);  // to investigate
+        case 3: return RGB(0xD6, 0xF2, 0xDE);  // interesting
+    }
+    return kCard;
+}
+
 void fill_color(HDC dc, const RECT& r, COLORREF c) {
     HBRUSH b = CreateSolidBrush(c);
     FillRect(dc, &r, b);
@@ -153,6 +178,7 @@ void paint_button(const DRAWITEMSTRUCT* d) {
     RECT r = d->rcItem;
     wchar_t text[128] = L"";
     GetWindowTextW(d->hwndItem, text, 128);
+    const bool tabBtn = (d->CtlID == 1040 || d->CtlID == 1041);
     const bool primary = (d->CtlID == 1002);
     const bool pressed = (d->itemState & ODS_SELECTED) != 0;
     const bool disabled = (d->itemState & ODS_DISABLED) != 0;
@@ -160,6 +186,12 @@ void paint_button(const DRAWITEMSTRUCT* d) {
     COLORREF bg = primary ? kAccent : kCard;
     COLORREF fg = primary ? RGB(255, 255, 255) : kText;
     COLORREF border = primary ? kAccent : kLine;
+    if (tabBtn) {
+        const bool activeTab = (d->CtlID == 1040) == (g_tab == 0);
+        bg = activeTab ? kAccentSoft : kCard;
+        fg = activeTab ? kAccent : kMuted;
+        border = activeTab ? kAccentSoft : kLine;
+    }
     if (primary && pressed) bg = RGB(0x24, 0x55, 0xCC);
     if (!primary && pressed) bg = RGB(0xE9, 0xEE, 0xF7);
     if (disabled) {
@@ -168,7 +200,7 @@ void paint_button(const DRAWITEMSTRUCT* d) {
         border = kLine;
     }
     fill_color(d->hDC, r, kBg);  // clear the corners of the rounded box
-    round_box(d->hDC, r, 6, bg, border);
+    round_box(d->hDC, r, (d->CtlID == 1002) ? 10 : 6, bg, border);
     RECT tr = r;
     draw_text(d->hDC, tr, text, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     if (focus) {
@@ -213,9 +245,17 @@ size_t x_to_frame(HWND h, int x) {
 
 void seek_paint(HWND h) {
     PAINTSTRUCT ps;
-    HDC dc = BeginPaint(h, &ps);
+    HDC hdc = BeginPaint(h, &ps);
     RECT rc;
     GetClientRect(h, &rc);
+    if (rc.right <= 0 || rc.bottom <= 0) {
+        EndPaint(h, &ps);
+        return;
+    }
+    // Double buffering: the bar is repainted ~30x per second, it must not flicker.
+    HDC dc = CreateCompatibleDC(hdc);
+    HBITMAP bmp = CreateCompatibleBitmap(hdc, rc.right, rc.bottom);
+    HGDIOBJ oldBmp = SelectObject(dc, bmp);
     fill_color(dc, rc, kCard);
     const int cy = (rc.bottom + rc.top) / 2;
     RECT track{seek_left(), cy - 4, seek_right(h), cy + 4};
@@ -268,6 +308,10 @@ void seek_paint(HWND h) {
             draw_text(dc, br, L"B", kMuted, DT_CENTER | DT_BOTTOM | DT_SINGLELINE);
         }
     }
+    BitBlt(hdc, 0, 0, rc.right, rc.bottom, dc, 0, 0, SRCCOPY);
+    SelectObject(dc, oldBmp);
+    DeleteObject(bmp);
+    DeleteDC(dc);
     EndPaint(h, &ps);
 }
 
@@ -330,6 +374,18 @@ LRESULT CALLBACK seek_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 InvalidateRect(h, nullptr, FALSE);
             }
+            return 0;
+        }
+        case WM_GETDLGCODE:
+            return DLGC_WANTARROWS;
+        case WM_KEYDOWN: {
+            int dir = 0;
+            if (wp == VK_LEFT) dir = -1;
+            else if (wp == VK_RIGHT) dir = 1;
+            if (!dir) break;
+            if (GetKeyState(VK_SHIFT) < 0) dir *= 10;
+            if (GetKeyState(VK_CONTROL) < 0) dir *= 100;
+            SendMessageW(GetParent(h), WM_APP + 10, 4, (LPARAM)dir);
             return 0;
         }
         case WM_SETCURSOR:
@@ -532,9 +588,9 @@ void rebuildColumns() {
                                   T(ipsaudio::S_COL_RATE),     T(ipsaudio::S_COL_DUR),
                                   T(ipsaudio::S_COL_LOOP_START), T(ipsaudio::S_COL_LOOP_END),
                                   T(ipsaudio::S_COL_LOOP_BODY), T(ipsaudio::S_COL_NOTE),
-                                  T(ipsaudio::S_COL_STATE)};
-        const int widths[] = {52, 150, 78, 96, 112, 112, 100, 190, 40};
-        g_numCols = 9;
+                                  T(ipsaudio::S_COL_STATE),     T(ipsaudio::S_COL_OP)};
+        const int widths[] = {52, 150, 78, 96, 112, 112, 100, 170, 40, 64};
+        g_numCols = 10;
         for (int i = 0; i < g_numCols; ++i) {
             LVCOLUMNW c{};
             c.mask = LVCF_TEXT | LVCF_WIDTH;
@@ -548,9 +604,10 @@ void rebuildColumns() {
                               T(ipsaudio::S_COL_IDX),        T(ipsaudio::S_COL_RATE),
                               T(ipsaudio::S_COL_BYTES),      T(ipsaudio::S_COL_DUR),
                               T(ipsaudio::S_COL_LOOP_START), T(ipsaudio::S_COL_LOOP_END),
-                              T(ipsaudio::S_COL_NOTE),       T(ipsaudio::S_COL_STATE)};
-    const int widths[] = {52, 58, 50, 88, 82, 76, 108, 108, 160, 40};
-    g_numCols = 10;
+                              T(ipsaudio::S_COL_NOTE),       T(ipsaudio::S_COL_STATE),
+                              T(ipsaudio::S_COL_OP)};
+    const int widths[] = {52, 58, 50, 88, 82, 76, 108, 108, 140, 40, 64};
+    g_numCols = 11;
     for (int i = 0; i < g_numCols; ++i) {
         LVCOLUMNW c{};
         c.mask = LVCF_TEXT | LVCF_WIDTH;
@@ -716,6 +773,7 @@ void fillList() {
                 ListView_SetItemText(g_list, i, 7, &le[0]);
                 ListView_SetItemText(g_list, i, 8, note.empty() ? (LPWSTR)L"" : &note[0]);
                 if (st) ListView_SetItemText(g_list, i, 9, (LPWSTR)T(ipsaudio::S_ST_MARK));
+                if (st) ListView_SetItemText(g_list, i, 10, (LPWSTR)T(ipsaudio::S_OP_REVERT));
                 g_rows.emplace_back(s.seg, s.index);
                 ++row;
             }
@@ -753,6 +811,7 @@ void fillList() {
             ListView_SetItemText(g_list, i, 6, &lbody[0]);
             ListView_SetItemText(g_list, i, 7, note.empty() ? (LPWSTR)L"" : &note[0]);
             if (st) ListView_SetItemText(g_list, i, 8, (LPWSTR)T(ipsaudio::S_ST_MARK));
+            if (st) ListView_SetItemText(g_list, i, 9, (LPWSTR)T(ipsaudio::S_OP_REVERT));
             g_rows.emplace_back(t.index, -1);
         }
     }
@@ -794,6 +853,97 @@ size_t pendingCount() {
 
 int rowHeight() { return ipsaudio::ui_font_height() + 10; }
 
+// ------------------------------------------------------------------ tabs
+const char* kind_key() { return g_tab == 0 ? "pspsnd" : "bgm"; }
+
+std::string current_path() {
+    if (g_kind == KIND_BGM) return g_bg.path();
+    if (g_kind == KIND_SND) return g_ps.path;
+    return std::string();
+}
+
+bool row_modified(int a, int b) {
+    if (g_kind == KIND_BGM) return g_bg.staged(a);
+    if (g_kind == KIND_SND) return g_ps.staged(a, b);
+    return false;
+}
+bool row_applied(int a, int b) { return g_applied.count(std::make_pair(a, b)) > 0; }
+int row_mark(int a, int b) { return g_marks.get(kind_key(), a, b); }
+
+void switchTab(int tab) {
+    if (tab == g_tab) return;
+    flushNote();
+    doStop();
+    if (g_tab == 0) {
+        g_kind_snd = g_kind;
+        g_rows_snd = g_rows;
+        g_applied_snd = g_applied;
+    } else {
+        g_kind_bgm = g_kind;
+        g_rows_bgm = g_rows;
+        g_applied_bgm = g_applied;
+    }
+    g_tab = tab;
+    g_kind = (tab == 0) ? g_kind_snd : g_kind_bgm;
+    g_rows = (tab == 0) ? g_rows_snd : g_rows_bgm;
+    g_applied = (tab == 0) ? g_applied_snd : g_applied_bgm;
+    g_marks = ipsaudio::Marks();
+    g_notes = Notes();
+    const std::string p = current_path();
+    if (!p.empty()) {
+        g_marks.load(p);
+        g_notes.load(p);
+    }
+    g_selKind.clear();
+    g_selA = g_selB = -1;
+    g_selNote.clear();
+    if (g_hwnd) {
+        ShowWindow(GetDlgItem(g_hwnd, 1012), (g_kind == KIND_BGM) ? SW_SHOW : SW_HIDE);
+        applyKindLabels(g_hwnd);
+        layout(g_hwnd);
+    }
+    fillList();
+    InvalidateRect(g_hwnd, nullptr, FALSE);
+    logf("gui: tab -> %d (kind=%d)", g_tab, (int)g_kind);
+}
+
+// Puts one row back into its original, unmodified state.
+void revertRow(int row) {
+    if (row < 0 || row >= (int)g_rows.size()) return;
+    const std::pair<int, int> key = g_rows[row];
+    if (g_kind == KIND_BGM) {
+        g_bg.unstage(key.first);
+    } else if (g_kind == KIND_SND) {
+        g_ps.unstage(key.first, key.second);
+    }
+    g_applied.erase(key);
+    fillList();
+    std::wstring what = std::to_wstring(key.first);
+    if (g_kind == KIND_SND) what += L" #" + std::to_wstring(key.second);
+    wchar_t st[300];
+    swprintf(st, 300, T(ipsaudio::S_ST_REVERTED), what.c_str());
+    setStatus(st);
+    logf("gui: revert row %d", row);
+}
+
+// Reads the two loop editors.  Returns true when both parse and B >= A.
+bool read_loop_edits(std::uint32_t rate, std::size_t* a, std::size_t* b) {
+    wchar_t sa[64] = L"", sb[64] = L"";
+    if (g_loopStartEdit) GetWindowTextW(g_loopStartEdit, sa, 64);
+    if (g_loopEndEdit) GetWindowTextW(g_loopEndEdit, sb, 64);
+    if (!sa[0] || !sb[0]) return false;
+    std::uint32_t va = 0, vb = 0;
+    if (!parse_span(sa, rate, &va) || !parse_span(sb, rate, &vb)) return false;
+    if (vb < va) {
+        const std::uint32_t t = va;
+        va = vb;
+        vb = t;
+    }
+    *a = va;
+    *b = vb;
+    return true;
+}
+
 RECT card_rect(HWND hwnd);
 
 void layout(HWND hwnd) {
@@ -803,15 +953,26 @@ void layout(HWND hwnd) {
     const int btnH = rowHeight() + 12;
     const int btnW = 104;
 
+    // ---- tab row: the PSPSND page and the PSPBGM page
+    const int tabH = rowHeight() + 8;
+    int tx = pad;
+    for (int id : {1040, 1041}) {
+        HWND b = GetDlgItem(hwnd, id);
+        if (!b) continue;
+        MoveWindow(b, tx, pad, 108, tabH, TRUE);
+        tx += 108 + gap;
+    }
+    const int actionY = pad + tabH + 8;
+
     // ---- action row
     int bx = pad;
     for (int id : ids) {
         HWND b = GetDlgItem(hwnd, id);
         if (!b || !IsWindowVisible(b)) continue;
-        MoveWindow(b, bx, pad, btnW, btnH, TRUE);
+        MoveWindow(b, bx, actionY, btnW, btnH, TRUE);
         bx += btnW + gap;
     }
-    MoveWindow(g_langBox, rc.right - pad - 124, pad + 4, 124, 220, TRUE);
+    MoveWindow(g_langBox, rc.right - pad - 124, actionY + 4, 124, 220, TRUE);
 
     // ---- transport card: big play + stop, elapsed/total, then the seek bar
     const RECT card = card_rect(hwnd);
@@ -918,6 +1079,18 @@ void doOpen(HWND hwnd) {
         return;
     }
     g_kind = kind;
+    g_tab = (kind == KIND_BGM) ? 1 : 0;
+    if (g_tab == 0) {
+        g_kind_snd = kind;
+        g_applied_snd.clear();
+    } else {
+        g_kind_bgm = kind;
+        g_applied_bgm.clear();
+    }
+    g_applied.clear();
+    g_rows.clear();
+    g_marks = ipsaudio::Marks();
+    g_marks.load(kind == KIND_BGM ? g_bg.path() : g_ps.path);
     g_notes.load(kind == KIND_BGM ? g_bg.path() : g_ps.path);
     logf("gui: opened kind=%d notes=%zu", (int)kind, g_notes.size());
 
@@ -1038,7 +1211,8 @@ RECT card_rect(HWND hwnd) {
     const int pad = 14;
     const int btnH = rowHeight() + 12;
     const int cardH = rowHeight() * 3 + 64;
-    RECT r{pad, pad + btnH + 10, rc.right - pad, pad + btnH + 10 + cardH};
+    const int top = pad + (rowHeight() + 8) + 8 + btnH + 10;
+    RECT r{pad, top, rc.right - pad, top + cardH};
     return r;
 }
 
@@ -1049,7 +1223,7 @@ void updateTimeLabel() {
     const std::wstring b = fmt_time((std::uint32_t)g_seekTotal, rate);
     std::wstring line = a + L" / " + b;
     SetWindowTextW(g_timeLabel, line.c_str());
-    InvalidateRect(g_timeLabel, nullptr, TRUE);
+    InvalidateRect(g_timeLabel, nullptr, FALSE);
 }
 
 void updatePlayButton() {
@@ -1116,10 +1290,20 @@ void doPlay(HWND hwnd) {
             MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
             return;
         }
-        if (t->has_smpl && g_loopPlay) {
-            clip.loop = true;
-            clip.loop_begin = t->music_loop_start();
-            clip.loop_end = (size_t)t->music_loop_end() + 1;
+        if (g_loopPlay) {
+            std::size_t ea = 0, eb = 0;
+            if (read_loop_edits(t->rate, &ea, &eb) && eb < clip.frames) {
+                // Preview the points currently typed in, even before saving them.
+                clip.loop = true;
+                clip.loop_begin = ea;
+                clip.loop_end = eb + 1;
+            } else if (t->has_smpl) {
+                clip.loop = true;
+                clip.loop_begin = t->music_loop_start();
+                clip.loop_end = (size_t)t->music_loop_end() + 1;
+            }
+            if (clip.loop_end > clip.frames) clip.loop_end = clip.frames;
+            if (clip.loop_begin >= clip.loop_end) clip.loop = false;
         }
         if (!ipsaudio::ao_play(clip, &err)) {
             logf("play(bgm %d): %s", idx, err.c_str());
@@ -1144,10 +1328,19 @@ void doPlay(HWND hwnd) {
     clip.rate = s->rate;
     clip.channels = 1;
     clip.frames = pcm.size();
-    if (s->has_loop && g_loopPlay) {
-        clip.loop = true;
-        clip.loop_begin = s->loop_start_sample();
-        clip.loop_end = (size_t)s->loop_end_sample() + 1;
+    if (g_loopPlay) {
+        std::size_t ea = 0, eb = 0;
+        if (read_loop_edits(s->rate, &ea, &eb) && eb < clip.frames) {
+            clip.loop = true;
+            clip.loop_begin = ea;
+            clip.loop_end = eb + 1;
+        } else if (s->has_loop) {
+            clip.loop = true;
+            clip.loop_begin = s->loop_start_sample();
+            clip.loop_end = (size_t)s->loop_end_sample() + 1;
+        }
+        if (clip.loop_end > clip.frames) clip.loop_end = clip.frames;
+        if (clip.loop_begin >= clip.loop_end) clip.loop = false;
     }
     if (!ipsaudio::ao_play(clip, &err)) {
         logf("play(seg %d #%d): %s", s->seg, s->index, err.c_str());
@@ -1464,8 +1657,32 @@ void doSaveLoop(HWND hwnd) {
 }
 
 
-// Everything staged so far is written in one pass: rebuild index -> write -> reload.
+// "Apply" validates the staged edits and paints them green; nothing is written
+// and the container is left untouched - the index is rebuilt only by "Save".
 void doApply(HWND hwnd) {
+    flushNote();
+    if (g_kind == KIND_NONE) return;
+    const size_t pending = pendingCount();
+    if (!pending) {
+        MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOPENDING), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
+        return;
+    }
+    g_applied.clear();
+    if (g_kind == KIND_BGM) {
+        for (const auto& t : g_bg.tracks())
+            if (g_bg.staged(t.index)) g_applied.insert(std::make_pair(t.index, -1));
+    } else {
+        for (const auto& kv : g_ps.over) g_applied.insert(kv.first);
+    }
+    fillList();
+    wchar_t st[300];
+    swprintf(st, 300, T(ipsaudio::S_ST_APPLY_PENDING), (int)g_applied.size());
+    setStatus(st);
+    logf("gui: applied %d item(s), not saved yet", (int)g_applied.size());
+}
+
+// "Save" rebuilds the index once and writes the whole container.
+void doSave(HWND hwnd) {
     flushNote();
     if (g_kind == KIND_NONE) return;
     if (!pendingCount()) {
@@ -1499,11 +1716,13 @@ void doApply(HWND hwnd) {
         fillList();
         return;
     }
-    // Labels belong to the file that was just written.
+    // Labels and marks belong to the file that was just written.
     g_notes.save(narrow(file));
+    g_marks.save(narrow(file));
+    g_applied.clear();
     fillList();
     wchar_t st[600];
-    swprintf(st, 600, T(ipsaudio::S_ST_APPLIED), (int)n, file, bytes);
+    swprintf(st, 600, T(ipsaudio::S_ST_SAVED_FILE), file, bytes);
     setStatus(st);
 }
 
@@ -1519,6 +1738,7 @@ void doRevert(HWND hwnd) {
     if (MessageBoxW(hwnd, q, T(ipsaudio::S_TITLE_CONFIRM), MB_ICONWARNING | MB_YESNO) != IDYES) return;
     g_ps.clear_pending();
     g_bg.clear_pending();
+    g_applied.clear();
     fillList();
     wchar_t st[256];
     swprintf(st, 256, T(ipsaudio::S_ST_DISCARDED), (int)n);
@@ -1539,6 +1759,15 @@ HWND makeEdit(HWND hwnd, int id) {
 
 void applyKindLabels(HWND hwnd) {
     const bool bgm = (g_kind == KIND_BGM);
+    SetWindowTextW(GetDlgItem(hwnd, 1040), T(ipsaudio::S_TAB_SND));
+    SetWindowTextW(GetDlgItem(hwnd, 1041), T(ipsaudio::S_TAB_BGM));
+    if (HWND b = GetDlgItem(hwnd, 1013)) {
+        SetWindowTextW(b, T(ipsaudio::S_SAVE_EXPORT));
+        ShowWindow(b, (g_kind == KIND_NONE) ? SW_HIDE : SW_SHOW);
+    }
+    for (int id : {1040, 1041}) {
+        if (HWND b = GetDlgItem(hwnd, id)) InvalidateRect(b, nullptr, TRUE);
+    }
     SetWindowTextW(GetDlgItem(hwnd, 1001), T(ipsaudio::S_OPEN));
     SetWindowTextW(GetDlgItem(hwnd, 1004), T(bgm ? ipsaudio::S_EXPORT_AT3 : ipsaudio::S_EXPORT));
     SetWindowTextW(GetDlgItem(hwnd, 1005), T(bgm ? ipsaudio::S_REPLACE_AT3 : ipsaudio::S_REPLACE));
@@ -1601,6 +1830,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             makeButton(hwnd, 1010, T(ipsaudio::S_APPLY));
             makeButton(hwnd, 1011, T(ipsaudio::S_REVERT));
             makeButton(hwnd, 1008, T(ipsaudio::S_LOG));
+            makeButton(hwnd, 1013, T(ipsaudio::S_SAVE_EXPORT));
+            makeButton(hwnd, 1040, T(ipsaudio::S_TAB_SND));
+            makeButton(hwnd, 1041, T(ipsaudio::S_TAB_BGM));
+            ShowWindow(GetDlgItem(hwnd, 1013), SW_HIDE);
             ShowWindow(GetDlgItem(hwnd, 1012), SW_HIDE);
             g_langBox = CreateWindowExW(0, L"COMBOBOX", L"",
                                         WS_CHILD | WS_VISIBLE | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0,
@@ -1655,11 +1888,14 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             SendMessageW(g_noteEdit, EM_SETLIMITTEXT, 512, 0);
 
-            g_list = CreateWindowExW(WS_EX_CLIENTEDGE, WC_LISTVIEWW, L"",
-                                     WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL, 0, 0, 0, 0,
-                                     hwnd, nullptr, nullptr, nullptr);
-            ListView_SetExtendedListViewStyle(
-                g_list, LVS_EX_FULLROWSELECT | LVS_EX_GRIDLINES | LVS_EX_DOUBLEBUFFER);
+            g_list = CreateWindowExW(0, WC_LISTVIEWW, L"",
+                                     WS_CHILD | WS_VISIBLE | LVS_REPORT | LVS_SINGLESEL |
+                                         LVS_SHOWSELALWAYS,
+                                     0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
+            ListView_SetExtendedListViewStyle(g_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+            ListView_SetBkColor(g_list, kCard);
+            ListView_SetTextBkColor(g_list, kCard);
+            ListView_SetTextColor(g_list, kText);
             rebuildColumns();
             g_status = CreateWindowExW(0, STATUSCLASSNAMEW, T(ipsaudio::S_NOFILE), WS_CHILD | WS_VISIBLE,
                                        0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
@@ -1729,6 +1965,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     ShellExecuteW(nullptr, L"open", lp2.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
                     break;
                 }
+                case 1013: doSave(hwnd); break;
+                case 1040: switchTab(0); break;
+                case 1041: switchTab(1); break;
             }
             return 0;
         case WM_NOTIFY: {
@@ -1740,7 +1979,99 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 return 0;
             }
-            if (nm->idFrom == 0 && nm->code == NM_DBLCLK) doPlay(hwnd);
+            if (nm->idFrom == 0 && nm->code == NM_DBLCLK) {
+                doPlay(hwnd);
+                return 0;
+            }
+            if (nm->idFrom == 0 && nm->code == NM_CUSTOMDRAW) {
+                auto* cd = (LPNMLVCUSTOMDRAW)lp;
+                if (cd->nmcd.dwDrawStage == CDDS_PREPAINT) return CDRF_NOTIFYITEMDRAW;
+                if (cd->nmcd.dwDrawStage == CDDS_ITEMPREPAINT) return CDRF_NOTIFYSUBITEMDRAW;
+                if (cd->nmcd.dwDrawStage == (CDDS_ITEMPREPAINT | CDDS_SUBITEM)) {
+                    const int row = (int)cd->nmcd.dwItemSpec;
+                    if (row >= 0 && row < (int)g_rows.size()) {
+                        const std::pair<int, int> key = g_rows[row];
+                        const bool sel = (cd->nmcd.uItemState & CDIS_SELECTED) != 0;
+                        const bool mod = row_modified(key.first, key.second);
+                        const bool app = row_applied(key.first, key.second);
+                        const int mk = row_mark(key.first, key.second);
+                        if (sel) {
+                            // Keep the selection bar visible even when the list
+                            // loses the focus (LVS_SHOWSELALWAYS alone greys it out).
+                            cd->clrTextBk = RGB(0xD8, 0xE4, 0xFF);
+                            cd->clrText = kText;
+                            return CDRF_NEWFONT;
+                        }
+                        if (cd->iSubItem == 0 && mk) {
+                            cd->clrTextBk = mark_color(mk);
+                            cd->clrText = kText;
+                            return CDRF_NEWFONT;
+                        }
+                        if (cd->iSubItem == 0 && mod) {
+                            cd->clrText = app ? kGreen : kRed;
+                            return CDRF_NEWFONT;
+                        }
+                        if (cd->iSubItem == 0 && app) {
+                            cd->clrText = kGreen;
+                            return CDRF_NEWFONT;
+                        }
+                    }
+                    return CDRF_DODEFAULT;
+                }
+                return CDRF_DODEFAULT;
+            }
+            if (nm->idFrom == 0 && nm->code == NM_CLICK) {
+                auto* nv = (LPNMITEMACTIVATE)lp;
+                if (nv->iItem >= 0 && nv->iSubItem == g_numCols - 1) {
+                    revertRow(nv->iItem);
+                    return 0;
+                }
+            }
+            if (nm->idFrom == 0 && nm->code == NM_RCLICK) {
+                POINT pt;
+                GetCursorPos(&pt);
+                POINT cl = pt;
+                ScreenToClient(g_list, &cl);
+                LVHITTESTINFO ht{};
+                ht.pt = cl;
+                ListView_SubItemHitTest(g_list, &ht);
+                const int row = ht.iItem;
+                if (row < 0 || row >= (int)g_rows.size()) return 0;
+                ListView_SetItemState(g_list, row, LVIS_SELECTED | LVIS_FOCUSED,
+                                      LVIS_SELECTED | LVIS_FOCUSED);
+                updateEditors(false);
+                const std::pair<int, int> key = g_rows[row];
+                HMENU menu = CreatePopupMenu();
+                AppendMenuW(menu, MF_STRING, 3001, T(ipsaudio::S_MARK_NONE));
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, 3002, T(ipsaudio::S_MARK_TODO));
+                AppendMenuW(menu, MF_STRING, 3003, T(ipsaudio::S_MARK_CHECK));
+                AppendMenuW(menu, MF_STRING, 3004, T(ipsaudio::S_MARK_IDEA));
+                const int cur = row_mark(key.first, key.second);
+                if (cur >= 1 && cur <= 3) CheckMenuRadioItem(menu, 3001, 3004, 3001 + cur, MF_BYCOMMAND);
+                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                AppendMenuW(menu, MF_STRING, 3005, T(ipsaudio::S_OP_REVERT));
+                g_markRow = row;
+                const int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y,
+                                                   0, hwnd, nullptr);
+                DestroyMenu(menu);
+                if (cmd >= 3001 && cmd <= 3004) {
+                    const int val = (cmd == 3001) ? 0 : (cmd - 3001);
+                    if (val)
+                        g_marks.set(kind_key(), key.first, key.second, val);
+                    else
+                        g_marks.erase(kind_key(), key.first, key.second);
+                    const std::string cp = current_path();
+                    if (!cp.empty()) g_marks.save(cp);
+                    fillList();
+                    ListView_SetItemState(g_list, row, LVIS_SELECTED | LVIS_FOCUSED,
+                                          LVIS_SELECTED | LVIS_FOCUSED);
+                    logf("gui: mark row %d -> %d", row, val);
+                } else if (cmd == 3005) {
+                    revertRow(row);
+                }
+                return 0;
+            }
             return 0;
         }
         case WM_PAINT: {
@@ -1800,6 +2131,29 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 swprintf(st, 256, T(ipsaudio::S_ST_LOOP_A), fmt_time((std::uint32_t)g_loopA, rate).c_str());
                 setStatus(st);
                 if (g_seek) InvalidateRect(g_seek, nullptr, FALSE);
+            } else if (wp == 4) {
+                // Arrow keys on the seek bar nudge the last loop edge by frames.
+                if (!g_hasA) return 0;
+                long long v = (long long)(g_hasB ? g_loopB : g_loopA) + (long long)lp;
+                const long long lim = (long long)g_seekTotal;
+                if (v < 0) v = 0;
+                if (lim > 0 && v >= lim) v = lim - 1;
+                if (g_hasB)
+                    g_loopB = (std::size_t)v;
+                else
+                    g_loopA = (std::size_t)v;
+                if (g_hasB && g_loopB < g_loopA) {
+                    const std::size_t t = g_loopA;
+                    g_loopA = g_loopB;
+                    g_loopB = t;
+                }
+                pushLoopEdgesToEdits();
+                wchar_t st[256];
+                swprintf(st, 256, T(ipsaudio::S_ST_LOOP_B),
+                         fmt_time((std::uint32_t)g_loopA, rate).c_str(),
+                         fmt_time((std::uint32_t)g_loopB, rate).c_str());
+                setStatus(st);
+                if (g_seek) InvalidateRect(g_seek, nullptr, FALSE);
             } else if (wp == 3) {
                 g_hasB = true;
                 pushLoopEdgesToEdits();
@@ -1831,6 +2185,18 @@ void dumpUi(const wchar_t* file) {
     if (g_kind == KIND_SND) kind = "PSPSND";
     if (g_kind == KIND_BGM) kind = "PSPBGM";
     std::printf("file   %s\nkind   %s\nrows   %d\n", u8(file).c_str(), kind, (int)g_rows.size());
+    {
+        wchar_t t1[64] = L"", t2[64] = L"", sv[64] = L"";
+        if (HWND b = GetDlgItem(g_hwnd, 1040)) GetWindowTextW(b, t1, 64);
+        if (HWND b = GetDlgItem(g_hwnd, 1041)) GetWindowTextW(b, t2, 64);
+        if (HWND b = GetDlgItem(g_hwnd, 1013)) GetWindowTextW(b, sv, 64);
+        std::printf("tab    %d  snd=%d bgm=%d\n", g_tab, (int)g_kind_snd, (int)g_kind_bgm);
+        std::printf("tabs   [%s] active=%d  [%s] active=%d\n", u8(t1).c_str(), g_tab == 0,
+                    u8(t2).c_str(), g_tab == 1);
+        std::printf("save   [%s] vis=%d  applied=%d\n", u8(sv).c_str(),
+                    (HWND)GetDlgItem(g_hwnd, 1013) ? (int)IsWindowVisible(GetDlgItem(g_hwnd, 1013)) : 0,
+                    (int)g_applied.size());
+    }
     {
         wchar_t tl[128] = L"", lm[256] = L"";
         if (g_timeLabel) GetWindowTextW(g_timeLabel, tl, 128);
@@ -2173,6 +2539,18 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         }
         if (kind != KIND_NONE) {
             g_kind = kind;
+            g_tab = (kind == KIND_BGM) ? 1 : 0;
+            if (g_tab == 0) {
+                g_kind_snd = kind;
+                g_applied_snd.clear();
+            } else {
+                g_kind_bgm = kind;
+                g_applied_bgm.clear();
+            }
+            g_applied.clear();
+            g_rows.clear();
+            g_marks = ipsaudio::Marks();
+            g_marks.load(kind == KIND_BGM ? g_bg.path() : g_ps.path);
             g_notes.load(kind == KIND_BGM ? g_bg.path() : g_ps.path);
             const BOOL bgm = (g_kind == KIND_BGM);
             for (int id : {1012, 1023, 1024, 1025}) {

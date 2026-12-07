@@ -168,3 +168,38 @@ python pspsnd2.py <PSPSND.BIN> repl  --seg 5 --idx 1 --wav new.wav -o out/_mod.B
 代码侧：`Sample::scan_loop()` 解析标志，`decode()` 在解到 `0x03` 帧后停止（其后是填充），
 `set_sample_loop(seg, index, startFrame, endFrame)` 重写整段标志（`start<0` = 取消循环，
 写回单个 `0x07`），`stage_wav()` 会用新帧数等比换算旧循环区间以保住循环。
+
+## 11. 「应用」与「保存」的语义（v0.10.0）
+
+界面把「改完」拆成两步，目的是**只重建一次索引**：
+
+| 动作 | 内部行为 | 界面表现 |
+|---|---|---|
+| 替换 WAV / 替换 AT3 / 保存循环点 | `stage_*()` 只写 `over[{seg,index}]`（暂存），不碰 `data` | 序号前加 `*`、序号红色 |
+| 应用（Apply） | 只收集当前暂存集合进 `g_applied`，不写盘 | 序号变绿、状态栏「已应用 N 项（尚未保存）」 |
+| 保存并导出（Save） | `commit(path)` = `rebuild()` → 写盘 → 重新 `load()` → `over.clear()`，随后保存 notes/marks | 序号恢复正常、状态栏「已保存：…（N 字节）」 |
+| 还原（每行） | `unstage()` 单条 + 清该条 applied | 该行回到原状 |
+| 放弃修改（全部） | `clear_pending()` + 清 applied | 全部回到原状 |
+
+不变式（由 `tests/test_core.cpp` 的 loop/stage 块覆盖）：
+- `commit()` 之后文件里未暂存的样本逐字节不变（`relayout: 2922 other samples, 0 changed`）
+- 一次 `commit()` 与「逐个条目分别 `commit()`」的最终字节相同（顺序无关）
+- `commit()` 会重新 `load()`，所以**旧的 `const Sample*` 全部失效**；调用方需先缓存 `rate/size` 等值
+
+## 12. 备注与标记的侧车文件格式
+
+侧车文件放在数据文件旁边，随容器一起移动，也能用文本编辑器直接改：
+
+```
+PSPSND.BIN.notes.txt     # IndexPSPAudioEditor notes v1
+                          pspsnd<TAB>5<TAB>1<TAB>菜单点击音
+
+PSPSND.BIN.marks.txt     # IndexPSPAudioEditor marks v1
+                          pspsnd<TAB>5<TAB>1<TAB>1
+```
+
+- 四列：`kind` / `index` / `sub` / 值，TAB 分隔，UTF-8（读入时也接受 BOM 与 CRLF）
+- `kind` 取 `pspsnd`（`index`=段、`sub`=样本序号）或 `bgm`（`index`=轨、`sub`=-1）
+- notes 的第 4 列是自由文本，转义规则 `\\` `\t` `\n` `\r`
+- marks 的第 4 列是 `1`=待更改（红）、`2`=待探明（黄）、`3`=有意思（绿），其它值视为无标记
+- 写入按 key 排序，保证 diff 稳定；`load()` 缺文件不算错

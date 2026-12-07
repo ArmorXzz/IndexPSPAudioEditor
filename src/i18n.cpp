@@ -114,6 +114,19 @@ const wchar_t* kZh[] = {
     L"A 点：%ls　再点一次设置 B 点",
     L"循环区间：%ls − %ls（点“保存循环”生效）",
     L"已用 at3tool 编码为 ATRAC3+（%u 帧，%zu 字节）",
+    L"PSPSND",
+    L"PSPBGM",
+    L"操作",
+    L"还原",
+    L"保存并导出…",
+    L"已应用 %d 项（尚未保存，序号为绿色）",
+    L"已保存：%ls（%zu 字节）",
+    L"已还原：%ls",
+    L"颜色标记",
+    L"清除标记",
+    L"待更改",
+    L"待探明",
+    L"有意思",
 };
 
 const wchar_t* kEn[] = {
@@ -216,6 +229,19 @@ const wchar_t* kEn[] = {
     L"A: %ls  - click again to set B",
     L"Loop: %ls - %ls (press Save loop to apply)",
     L"Encoded with at3tool as ATRAC3+ (%u frames, %zu bytes)",
+    L"PSPSND",
+    L"PSPBGM",
+    L"Action",
+    L"Revert",
+    L"Save and export…",
+    L"Applied %d item(s) - not saved yet (green = applied)",
+    L"Saved: %ls (%zu bytes)",
+    L"Reverted: %ls",
+    L"Colour mark",
+    L"Clear mark",
+    L"To change",
+    L"To investigate",
+    L"Interesting",
 };
 
 const wchar_t* kJa[] = {
@@ -318,6 +344,19 @@ const wchar_t* kJa[] = {
     L"A: %ls - もう一度クリックで B",
     L"ループ: %ls - %ls（「ループ保存」で確定）",
     L"at3tool で ATRAC3+ にエンコード（%u フレーム、%zu バイト）",
+    L"PSPSND",
+    L"PSPBGM",
+    L"操作",
+    L"元に戻す",
+    L"保存して書き出し…",
+    L"%d 件を適用しました（未保存・緑は適用済み）",
+    L"保存しました：%ls（%zu バイト）",
+    L"元に戻しました：%ls",
+    L"カラーマーク",
+    L"マークを消す",
+    L"変更予定",
+    L"調査予定",
+    L"興味あり",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");

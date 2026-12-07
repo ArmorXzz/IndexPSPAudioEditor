@@ -109,6 +109,19 @@ enum StrId {
     S_ST_LOOP_A,
     S_ST_LOOP_B,
     S_ST_BGM_ENCODED,
+    S_TAB_SND,
+    S_TAB_BGM,
+    S_COL_OP,
+    S_OP_REVERT,
+    S_SAVE_EXPORT,
+    S_ST_APPLY_PENDING,
+    S_ST_SAVED_FILE,
+    S_ST_REVERTED,
+    S_MARK_MENU,
+    S_MARK_NONE,
+    S_MARK_TODO,
+    S_MARK_CHECK,
+    S_MARK_IDEA,
     S_COUNT
 };
 

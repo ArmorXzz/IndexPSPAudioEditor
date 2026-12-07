@@ -105,6 +105,8 @@ public:
     bool staged(int index) const;
     std::size_t pending() const { return over_.size(); }
     void clear_pending();
+    // Drops the staged replacement of one track (no-op when there is none).
+    void unstage(int index);
 
     // Writes the rebuilt container (all staged changes applied at once) and
     // reloads it.

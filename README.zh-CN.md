@@ -1,0 +1,239 @@
+# IndexPSPAudioEditor
+
+[![ci](https://github.com/ArmorXzz/IndexPSPAudioEditor/actions/workflows/ci.yml/badge.svg)](https://github.com/ArmorXzz/IndexPSPAudioEditor/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/ArmorXzz/IndexPSPAudioEditor)](https://github.com/ArmorXzz/IndexPSPAudioEditor/releases)
+
+[English](README.md) | **简体中文** | [日本語](README.ja.md)
+
+《魔法禁书目录 PSP》音频查看 / 修改工具：**PSPSND**（`PSP SOUND`，音效与语音）与
+**PSPBGM**（背景音乐，RIFF 容器内的 ATRAC3plus，带循环点）。
+单个 `.exe`，无需任何运行库。
+
+![PSPSND](docs/img/gui_snd_zh.png)
+![PSPBGM](docs/img/gui_bgm_zh.png)
+
+## 功能
+
+- 按容器真实的索引表解析（`count / chunk 2048 / shift 15`），不依赖写死的偏移
+- 可打开整份 `PSPSND.BIN` / `PSPBGM.BIN`，也可打开**单独一段**或任意改名的文件 —— 按内容识别，
+  不看文件名与扩展名
+- 顶部有 **两个导航页**（`PSPSND` / `PSPBGM`）：两边各自保留自己的文档、选中行与暂存修改，
+  可以同时处理一个音效文件和一个音乐文件，随时来回切换，不用重新打开
+- 列出每个段 / 样本 / 轨的采样率、字节数、时长与**循环点**
+- **试听**：PS-ADPCM 走 `waveOut` 流式后端播放；ATRAC3+ 由**编进程序内部**的解码器解（约 1.2 MB，
+  FFmpeg 7.1 只保留 `atrac3p`，作为 Win32 资源嵌入，首次使用时释放），**不需要安装任何东西**
+- **播放器式传输条**：扁平浅色界面，大号圆角播放/暂停按钮、停止按钮、已播放/总时长时钟，以及一条
+  占满宽度的进度条。拖动进度条可跳转正在播放的音频；打开**循环点模式**后直接在进度条上点 A、点 B
+  即可设点，数值会同步到循环编辑框与列表，**并且可以在保存之前试听这段 A/B 区间**
+- **键盘微调**：焦点在进度条上时，←/→ 为 ±1 帧，Shift 为 ±10，Ctrl 为 ±100
+- 无闪烁绘制（进度条与按钮行双缓冲，时钟标签不再逐帧擦除重绘）
+- **导入任意 WAV**（PSPSND）：读取源格式（8/16/24/32 位整数、32/64 位浮点、单/双声道），
+  下混为 **16 位单声道**，重采样到**该样本自身的采样率**，再编码为 **PS-ADPCM**，只替换裸音频流
+- **「应用」与「保存」分离**：*替换* 只是暂存，*应用* 只做标记（**序号变绿**），
+  *保存并导出* 才一次性重建索引并写出 BIN。已改但未应用的行序号为**红色**，暂存行带 `*`。
+  每行末尾有 **还原** 按钮（右键菜单里也有），可单独把该条目恢复原状
+- **标记**：右键行序号可用颜色标记 —— **待更改**、**待探明**、**有意思**，写在侧车文件里，
+  重启后仍在
+- 被选中的行即使列表失去焦点也**保持蓝色高亮**
+- `check` 校验每个段与样本（越过段尾检测、content-length / audio-base 不变式）
+- 运行时切换语言：English / 简体中文 / 日本語，记在 `IndexPSPAudioEditor.ini`
+- 详细运行日志写在 exe 旁（`IndexPSPAudioEditor.log`），另有 `diag` 命令
+
+### PSPBGM（背景音乐）
+
+同一个窗口也能打开 `PSPBGM.BIN`（同样按内容识别），`PSPBGM` 页显示：
+
+- 40 条轨道，每条都是完整的 RIFF/WAVE ATRAC3plus 文件；逐轨列出采样率、时长、采样数、
+  循环起点、循环终点与循环体长度
+- **循环点可编辑**（`循环起点` / `循环终点`，使用*音乐坐标*，即 `at3tool -loop S E` 接受的那套数字）。
+  编辑器按 `loop = music + fact[1]` 写进 RIFF 的 `smpl` 块，游戏的 `sceAtracSetLoopNum(-1)`
+  照常生效并循环新区间 —— **不需要改 EBOOT**
+- **试听**用内置解码器解码并按 `fact[0]` 截断后播放，RIFF 块尾填充不会进扬声器。
+  *导出 AT3* 写原始成员，*导出 WAV* 写解码后的 WAV
+- **替换** AT3 成员（会校验 RIFF/WAVE + ATRAC3plus GUID + `fact` + `data`），与 PSPSND 一样先暂存，
+  最后统一重建一次容器表
+- **也可从 WAV 替换**：先把文件重采样到该轨的采样率（44100 Hz），转成 `at3tool` 要的 16 位立体声，
+  再用 **Sony 的 `at3tool -e`** 编码 ATRAC3+，并用 `-loop S E` 带过循环点。ATRAC3+ 没有免费编码器，
+  所以这条路径必须提供 `at3tool.exe`（只需指定一次，之后记在 ini 里）；`ffmpeg` 能解 ATRAC3+ 但
+  不能编码 —— 见 [docs/ENCODE.md](docs/ENCODE.md)
+- 容器按原版布局规则重建，**未编辑过的文件重封后逐字节相同**（`bgmrebuild` / `check` 可验证）
+
+### PSPSND 的循环点
+
+PS-ADPCM 样本的循环点**不在记录表里**，而在**每一帧 16 字节的标志字节**（`frame[1]`）：
+
+| 标志 | 含义 |
+|---|---|
+| `0x02` | 属于循环样本（从第 0 帧到循环终点） |
+| `0x06` | **循环起点**（每个循环样本恰一个） |
+| `0x03` | **循环终点**（恰一个，其后 1–3 帧 `0x00` 填充） |
+| `0x00` | 循环之外 / 填充 |
+| `0x07` | **单次播放终结帧**（恰一个，落在最后一帧） |
+
+共 `2923` 条样本，其中 `10` 条带循环，其余 `2913` 条各有一个 `0x07`。编辑器用音乐时间显示循环点，
+支持三种输入（采样数 / 秒 / `m:ss.mmm`），保存时写回标志字节；替换带循环样本的音频时会按新旧帧数
+等比保留循环。两个框都清空即改回单次播放。
+
+### 备注与标记（侧车文件）
+
+备注（自定义名称）与标记（颜色状态）都存在数据文件旁边，随容器一起走，也能用文本编辑器手改：
+
+- `PSPSND.BIN.notes.txt` —— `# IndexPSPAudioEditor notes v1`，其后每行
+  `类型 <TAB> 序号 <TAB> 子序号 <TAB> 文本`
+- `PSPSND.BIN.marks.txt` —— `# IndexPSPAudioEditor marks v1`，其后每行
+  `类型 <TAB> 序号 <TAB> 子序号 <TAB> 值`（1 = 待更改，2 = 待探明，3 = 有意思）
+
+## 底包（原版 BIN）
+
+未修改的原版容器已作为 **Release 资产** 发布，便于从干净底包出发（同一样本反复重编码会有累积损失）：
+
+<https://github.com/ArmorXzz/IndexPSPAudioEditor/releases/latest>
+
+请仅配合你合法拥有的游戏副本使用；包内只有音频容器，不含任何代码。
+
+## 运行要求
+
+- 无运行时依赖：PSPSND 编辑、PSPBGM 试听、WAV 导出、循环点编辑、容器重建在干净系统上即可用 ——
+  ATRAC3+ 解码器已嵌进两个 exe。
+- 可选：PSPBGM 的「从 WAV 替换」需要 Sony 的 `at3tool.exe`；也可用自己的 `ffmpeg.exe` 替代内置
+  解码器（`--decoder <路径>`，或在试听对话框里选一次，记作 ini 的 `decoder=<路径>`）。
+
+## 字体
+
+界面中文与英文用 **OPPO Sans 4.0**，日文用系统日文字体（**Yu Gothic UI** → *Meiryo UI* →
+*MS Gothic* 回退），使 CJK 字形符合各自语言习惯。
+
+按 OPPO Sans 授权要求，`OPPO Sans 4.0` 以**未修改**形式随包放在 `fonts/` 并附授权文件；程序在
+运行时用 `AddFontResourceExW(FR_PRIVATE)` 私有加载，绝不做修改、实例化或子集化。字体文件缺失时
+回退到 `Microsoft YaHei UI`（中文）/ `Segoe UI`（英文），并记录到日志。
+
+本软件使用了 OPPO Sans。Copyright © OPPO. All rights reserved.
+详见 `fonts/OPPO Sans 4.0 License Notice.txt`。
+
+## 构建
+
+```bat
+:: MinGW-w64（w64devkit）—— 产出 build\indexpspaudio.exe 与 build\indexpspaudio-gui.exe
+build_mingw.bat
+
+:: 或 MSVC
+build_msvc.bat
+
+:: 或 CMake
+cmake -S . -B build
+cmake --build build --config Release
+ctest --test-dir build -C Release
+```
+
+## 命令行
+
+```
+indexpspaudio check  PSPSND.BIN
+indexpspaudio list   PSPSND.BIN
+indexpspaudio dump   PSPSND.BIN --seg 5 --idx 1 -o out.wav
+indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav -o mod.BIN     :: 长度不同则重建
+indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav --same -o mod.BIN :: 仅原地
+indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --silence -o mod.BIN
+indexpspaudio rebuild PSPSND.BIN -o canon.BIN        :: 规范重排，不做修改
+indexpspaudio vag    PSPSND.BIN --seg 5 --idx 1 -o sample.vag
+indexpspaudio diag   PSPSND.BIN                      :: 打不开时的诊断信息
+
+indexpspaudio info       PSPBGM.BIN                  :: 容器类型 + 轨道数
+indexpspaudio bgmlist    PSPBGM.BIN [--json]         :: 逐轨采样率 / 采样数 / 循环点
+indexpspaudio bgmcheck   PSPBGM.BIN
+indexpspaudio bgmextract PSPBGM.BIN --idx 15 -o t15.at3
+indexpspaudio bgmwav     PSPBGM.BIN --idx 15 -o t15.wav [--decoder ffmpeg.exe|at3tool.exe]
+indexpspaudio bgmloop    PSPBGM.BIN --idx 15 --start 26473 --end 202871 -o mod.BIN
+indexpspaudio bgmreplace PSPBGM.BIN --idx 15 --at3 new.at3 -o mod.BIN
+indexpspaudio bgmreplace PSPBGM.BIN --idx 15 --wav in.wav --loop 26473 202871 -o mod.BIN
+indexpspaudio bgmencode  --wav in.wav --loop 0 132299 --at3tool at3tool.exe -o out.at3
+indexpspaudio bgmrebuild PSPBGM.BIN -o canon.BIN
+
+indexpspaudio notes      PSPSND.BIN                  :: 列出该容器的备注
+indexpspaudio note-set   PSPSND.BIN 5 1 "菜单点击"
+indexpspaudio note-get   PSPSND.BIN 5 1
+```
+
+界面：运行 `indexpspaudio-gui.exe`。*替换* 只暂存，*应用* 只标绿，*保存并导出* 才重建索引并写盘一次，
+*还原*（单行）或 *放弃修改*（全部）用于回滚。
+
+## 实测数字
+
+| 项目 | 数值 |
+|---|---|
+| 原版 `PSPSND.BIN` | 149,792,768 字节 |
+| 段 / 样本 / 问题 | **2124 / 2923 / 0** |
+| `seg 5 #1` | 22,045 Hz，38,064 字节 → **66,612 采样** |
+| `dump` 的 WAV | 133,268 字节，多次构建逐字节相同 |
+| 规范 `rebuild` | 2923/2923 样本逐字节相同，幂等 |
+| 长度 2× 的替换 | 仅 1 条变化，2922 条不动，`check` 干净 |
+| 真实音频导入 | 44.1 kHz 立体声 → 22.045 kHz PS-ADPCM，对源 **14.0 dB** SNR |
+| 编码→解码往返 SNR | 固定预测 21.2 dB，逐帧搜索 **46.9 dB** |
+| 带循环样本 | 2923 条中 10 条（其余各有一个 `0x07` 终结帧） |
+| 原版 `PSPBGM.BIN` | 22,953,984 字节，**40 轨**，`bgmcheck` 干净 |
+| PSPBGM 重封 | 未编辑时重建与原文件**逐字节相同** |
+| PSPBGM 改循环点 | 只差 2 个循环字段，邻轨与文件大小不变 |
+| 核心 + BGM 测试 | `test_core` 全绿，`bgm_test` **55 项 / 0 失败** |
+
+## 格式说明
+
+- 头 `0x14` 字节小端：`count / chunk(2048) / scale(64) / shift(15) / mask(0x7FFF)`
+- 表在 `0x14`，`count * u32`，`段起始 = (entry >> 15) * 2048`
+- 段：32 字节前缀，`+0x20` 是 `PPHD`（56 B），`+0x14`→`PPTN`，`+0x18`→`PPVA`
+- `PPVA`：`+0x04` 长度，`+0x08` = 16（记录长度），`+0x10` 元记录 `(0, last, -1, -1)`，
+  `+0x20` 起 `(last+1)` 条 16 字节记录 `(off, rate, size, -1)`
+- **音频基址 = 段起始 + (content_len − max(off+size))**，`content_len` 为表项低位 × 64。
+  全部 **2124** 段验证：基址始终 16 字节对齐。每条记录 `off/size` 都是 16 的倍数，因此重建时可在
+  记录表与音频之间（0…63 字节）补空隙，让 `content_len` 变成 64 的倍数而保持
+  `content_len − maxend == audio_off` —— 这正是 `rebuild` 能逐字节幂等、且未编辑样本不受影响的
+  原因。
+- 音频 = 裸 PS-ADPCM：16 字节 = 头（shift/filter）+ 标志 + 14 字节 = 28 采样
+- 样本音频之后有一帧终结帧 `00 07` + 14 × `0x77`；它永不被解码（否则是满幅噪声），写盘时重新生成
+
+### PSPBGM 格式说明
+
+- 头 `0x14` 字节小端：`count / chunk(2048) / scale(16) / shift(18) / mask(0x3FFFF)`；
+  `成员偏移 = (entry >> 18) * 2048`，`成员容量 = (entry & 0x3FFFF) * 16`
+- 每个成员是完整 RIFF/WAVE：`fmt `（52 B，`0xFFFE` 扩展格式，GUID
+  `{E923AABF-CB58-4471-A119-FFFA01E4CE62}` = ATRAC3plus，block align 744 = 2048 采样）→
+  `fact` → `smpl` → `data`
+- `fact` = `(总采样数, bias)`；`smpl` 的循环区间是**闭区间 (start, end)**，位于*解码流坐标*：
+  `start = 音乐起点 + bias`，`end = 音乐终点 + bias`。故 **`音乐坐标 = smpl − fact[1]`** —— bias
+  由 Sony 编码器写入、每次编码都不同（本作实测 2048…4042），所以读时减、写时加
+- 11 / 14 / 16 没有 `smpl`（单次播放），其余循环。15/29/30/35–39 是同一首，12 ≡ 13，25 ≡ 34
+- 布局规则（40 轨全部精确成立）：首槽 `align2048(0x14 + 4*(count+1))`，下一槽
+  `align2048(off + align16(riff_size+8))`，文件长 `align2048(末槽 off + cap)` ——
+  这是未编辑重建能逐字节相同的原因
+
+## 已知限制
+
+1. 段 2 与段 4 有些记录的 `off + size` 略微越过段尾，已被过滤
+2. `frame[1] == 7` 会出现在流中间（与普通 VAG 不同），所以解码只在终结帧之前停，绝不在中途标志处停
+3. ADPCM 舍入与 MFAudio 相差 ≤ 1 LSB（MFAudio 用浮点 + 0.5）
+4. `check` 把样本按*记录*计数，所以界面的行数等于记录数
+5. 重编码有损：同一样本每过一遍都会略微劣化，请保留原版 BIN（见 *底包*）并从它重新改，
+   不要在改过的文件上继续改
+6. 内置 ATRAC3+ 解码器是 FFmpeg 7.1（LGPL-2.1-or-later），以独立进程运行。
+   `at3tool.exe` **不**随包分发（Sony 工具不可再分发）
+7. `fact[1]`（循环偏置）由 Sony 编码器内部产生；编辑器只读取它并做 `音乐 = smpl − bias`。
+   替换进来的 AT3 会自带它的 bias
+
+早期 Python 原型在 `python-legacy` 分支（编辑器不使用）。
+
+## 第三方组件
+
+| 组件 | 版本 | 许可 | 用途 |
+| --- | --- | --- | --- |
+| OPPO Sans 4.0 | 4.0 | OPPO Sans 授权（未修改随包，见 `fonts/`） | 中英文界面字体 |
+| Yu Gothic UI / Meiryo UI / MS Gothic | 系统 | Microsoft | 日文界面字体（系统字体，不随包） |
+| FFmpeg，作为 `at3dec.exe` | 7.1 | LGPL-2.1-or-later | ATRAC3+ 解码器，作为资源嵌入 |
+
+FFmpeg 为最小构建（`--disable-everything` 只留 `atrac3p` 解码器、`wav` 解封装、`file` 协议与
+`swresample`），并以**独立进程**运行，因此编辑器保持 MIT 许可而 FFmpeg 仍可替换 —— LGPL 第 6 条
+通过「说明源码位置 + 提供精确构建脚本（`tools/build_at3dec.sh`）」满足。许可全文随包
+`licenses/FFMPEG_LGPLv2.1.txt`；FFmpeg 源码见 <https://ffmpeg.org/download.html>。FFmpeg 本身未修改。
+
+## 致谢
+
+格式先后与 `MFAudio.exe`（UPX 解壳；解码函数 `0x402110`）、`PSound.exe`、以及
+`at3tool.exe`（SCEI ATRAC3plus Codec Tool 2.0.0.0）交叉验证，尤其是 ATRAC3plus 的循环/偏置行为。

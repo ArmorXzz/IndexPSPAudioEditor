@@ -1,0 +1,260 @@
+# IndexPSPAudioEditor
+
+[![ci](https://github.com/ArmorXzz/IndexPSPAudioEditor/actions/workflows/ci.yml/badge.svg)](https://github.com/ArmorXzz/IndexPSPAudioEditor/actions/workflows/ci.yml)
+[![release](https://img.shields.io/github/v/release/ArmorXzz/IndexPSPAudioEditor)](https://github.com/ArmorXzz/IndexPSPAudioEditor/releases)
+
+[English](README.md) | [简体中文](README.zh-CN.md) | **日本語**
+
+『とある魔術の禁書目録 PSP』の音声閲覧・編集ツールです。**PSPSND**（`PSP SOUND`、効果音とボイス）と
+**PSPBGM**（BGM、RIFF 内の ATRAC3plus、ループ点付き）を扱えます。
+単体の `.exe` で、ランタイムの依存はありません。
+
+![PSPSND](docs/img/gui_snd_ja.png)
+![PSPBGM](docs/img/gui_bgm_ja.png)
+
+## 機能
+
+- コンテナを実際の索引テーブルで解析します（`count / chunk 2048 / shift 15`）。固定オフセットには依存しません
+- `PSPSND.BIN` / `PSPBGM.BIN` 全体を開けます。**1 セクションだけ**のファイルや、名前を変えたファイルも
+  開けます（ファイル名や拡張子ではなく内容で判定）
+- ウィンドウ上部に **2 つのナビゲーションページ**（`PSPSND` / `PSPBGM`）。左右それぞれが独自の
+  ドキュメント・選択行・保留中の編集を保持するので、効果音と BGM を同時に開いたまま切り替えられます
+- 各セクション／サンプル／トラックのサンプリング周波数、バイト数、長さ、**ループ点**を一覧表示
+- **試聴**：PS-ADPCM は `waveOut` のストリーミングで再生します。ATRAC3plus は**プログラムに組み込み**の
+  デコーダ（約 1.2 MB、FFmpeg 7.1 の `atrac3p` のみ、Win32 リソースとして埋め込み、初回に展開）で
+  デコードするので、**何もインストールする必要はありません**
+- **プレイヤー風のトランスポートバー**：フラットな明色 UI、大きな角丸の再生／一時停止ボタン、停止、
+  経過／合計時間、そして横幅いっぱいのシークバー。再生中の音声はバーをドラッグして移動できます。
+  **ループ点モード**を入れると、バー上をクリックして A、もう一度クリックして B を設定でき、値は
+  ループ入力欄と一覧に反映され、**保存前のまま A/B 区間を試聴できます**
+- **キーボードで微調整**：シークバーにフォーカスして ←/→ で ±1 フレーム、Shift で ±10、Ctrl で ±100
+- ちらつきのない描画（シークバーとボタン行はダブルバッファ、時計ラベルは毎フレーム消去しません）
+- **任意の WAV を取り込み**（PSPSND）：入力形式（8/16/24/32 bit 整数、32/64 bit 浮動小数点、モノラル／
+  ステレオ）を読み、**16 bit モノラル**にダウンミックスし、**そのサンプル自身の周波数**へリサンプルして
+  **PS-ADPCM** に符号化します。置き換えるのは生の音声ストリームだけです
+- **「適用」と「保存」を分離**：*置換* は保留、*適用* は印だけ（**行番号が緑**）、
+  *保存して書き出し* で初めて索引を 1 回だけ再構築して BIN を書き出します。変更済みで未適用の行番号は
+  **赤**、保留中の行には `*` が付きます。行ごとの **元に戻す**（最終列、右クリックメニューにもあり）で
+  その 1 件だけ元の状態に戻せます
+- **マーク**：行番号を右クリックして色を付けられます — **待更改**（変更予定）、**待探明**（要調査）、
+  **有意思**（興味あり）。サイドカーファイルに保存されるので再起動後も残ります
+- 選択行は一覧がフォーカスを失っても**青いハイライトを維持**します
+- `check` が全セクション・全サンプルを検証します（セクション末尾の越え検出、content-length /
+  audio-base の不変条件）
+- 実行中の言語切り替え：English / 简体中文 / 日本語（`IndexPSPAudioEditor.ini` に保存）
+- 詳細な実行ログを exe の隣に出力（`IndexPSPAudioEditor.log`）。`diag` コマンドもあります
+
+### PSPBGM（BGM）
+
+同じウィンドウで `PSPBGM.BIN` も開けます（こちらも内容で判定）。`PSPBGM` ページの表示：
+
+- 40 トラック。各トラックは完全な RIFF/WAVE ATRAC3plus ファイルです。周波数、長さ、サンプル数、
+  ループ開始、ループ終了、ループ本体の長さを並べます
+- **ループ点を編集できます**（`ループ開始` / `ループ終了`、*音楽座標*、つまり `at3tool -loop S E` が
+  受け取る数値）。`loop = music + fact[1]` の式で RIFF の `smpl` チャンクへ書き込むので、ゲーム側の
+  `sceAtracSetLoopNum(-1)` はそのまま動作し、新しい区間をループします — **EBOOT の変更は不要**
+- **試聴**は内蔵デコーダでデコードし `fact[0]` サンプルに切り詰めて再生します（RIFF ブロックの
+  パディングがスピーカーに届きません）。*AT3 を書き出し* は生のメンバー、*WAV を書き出し* は
+  デコード済み WAV を出力します
+- AT3 メンバーの**置換**（RIFF/WAVE + ATRAC3plus GUID + `fact` + `data` を検証）。PSPSND と同じく
+  保留し、最後にコンテナ表を 1 回だけ再構築して書き込みます
+- **WAV からの置換**も可能：そのトラックの周波数（44100 Hz）へリサンプルし、`at3tool` が要求する
+  16 bit ステレオへ変換して、**Sony の `at3tool -e`** で ATRAC3plus に符号化します（ループ点は
+  `-loop S E` で引き継ぎ）。ATRAC3plus に無料のエンコーダは無いため、この経路では `at3tool.exe` が
+  必要です（一度指定すれば ini に記憶されます）。`ffmpeg` は ATRAC3plus をデコードできますが
+  エンコードはできません — [docs/ENCODE.md](docs/ENCODE.md) を参照
+- コンテナは元のレイアウト規則で再構築されるため、**未編集のファイルは再パックしてもバイト単位で
+  同一**です（`bgmrebuild` / `check` で確認できます）
+
+### PSPSND のループ点
+
+PS-ADPCM サンプルのループは記録テーブルには無く、**16 バイトフレームごとのフラグバイト**
+（`frame[1]`）に入っています。
+
+| フラグ | 意味 |
+|---|---|
+| `0x02` | ループするサンプルの内側（フレーム 0 からループ終了まで） |
+| `0x06` | **ループ開始**（ループするサンプルにちょうど 1 つ） |
+| `0x03` | **ループ終了**（ちょうど 1 つ。直後に 1〜3 個の `0x00` パディング） |
+| `0x00` | ループの外／パディング |
+| `0x07` | **1 回再生の終端フレーム**（ちょうど 1 つ、最終フレーム） |
+
+全 `2923` サンプルのうち `10` 個がループし、残り `2913` 個は `0x07` を 1 つ持ちます。エディタは
+ループを音楽時間で表示し、3 通りの入力（サンプル数／秒／`m:ss.mmm`）を受け付け、保存時にフラグ
+バイトへ書き戻します。ループするサンプルの音声を置換した場合は、新旧のフレーム数に応じて比率を
+保ったままループを維持します。両方の欄を空にすると 1 回再生に戻ります。
+
+### メモとマーク（サイドカーファイル）
+
+メモ（独自の名前）とマーク（色の状態）はデータファイルの隣に保存されるので、コンテナと一緒に
+移動でき、テキストエディタでも編集できます：
+
+- `PSPSND.BIN.notes.txt` — `# IndexPSPAudioEditor notes v1`、以降 `種別 <TAB> 番号 <TAB> 副番号 <TAB> テキスト`
+- `PSPSND.BIN.marks.txt` — `# IndexPSPAudioEditor marks v1`、以降 `種別 <TAB> 番号 <TAB> 副番号 <TAB> 値`
+  （1 = 待更改、2 = 待探明、3 = 有意思）
+
+## ベースファイル（元の BIN）
+
+未変更の市販コンテナを **Release のアセット**として公開しています。半分編集したファイルからでは
+なく、きれいなベースから始められます（同じサンプルを何度も再エンコードすると少しずつ劣化します）：
+
+<https://github.com/ArmorXzz/IndexPSPAudioEditor/releases/latest>
+
+合法に所有しているゲームのコピーと組み合わせてのみ使用してください。中身は音声コンテナだけで、
+コードは含みません。
+
+## 動作要件
+
+- ランタイム依存なし：PSPSND の編集、PSPBGM の試聴、WAV 書き出し、ループ点編集、コンテナ再構築は
+  クリーンな環境でそのまま動きます — ATRAC3plus デコーダは両方の exe に埋め込まれています。
+- 任意：PSPBGM の「WAV から置換」には Sony の `at3tool.exe`。内蔵デコーダの代わりに自前の
+  `ffmpeg.exe` も使えます（`--decoder <パス>`、または試聴ダイアログで一度選ぶと ini に
+  `decoder=<パス>` として記憶）。
+
+## フォント
+
+UI は中国語と英語に **OPPO Sans 4.0**、日本語には標準の日本語システムフォント
+（**Yu Gothic UI** → *Meiryo UI* → *MS Gothic* の順にフォールバック）を使い、CJK の字形が各言語に
+合うようにしています。
+
+OPPO Sans のライセンス条件に従い、`OPPO Sans 4.0` は**未改変**のまま `fonts/` にライセンス告知と
+ともに同梱しています。エディタは実行時に `AddFontResourceExW(FR_PRIVATE)` で私的に読み込むだけで、
+改変・インスタンス化・サブセット化は行いません。フォントファイルが無い場合は
+`Microsoft YaHei UI`（中国語）/ `Segoe UI`（英語）へフォールバックし、ログに記録します。
+
+本ソフトウェアは OPPO Sans を使用しています。Copyright © OPPO. All rights reserved.
+詳細は `fonts/OPPO Sans 4.0 License Notice.txt` を参照してください。
+
+## ビルド
+
+```bat
+:: MinGW-w64（w64devkit）— build\indexpspaudio.exe と build\indexpspaudio-gui.exe を生成
+build_mingw.bat
+
+:: または MSVC
+build_msvc.bat
+
+:: または CMake
+cmake -S . -B build
+cmake --build build --config Release
+ctest --test-dir build -C Release
+```
+
+## コマンドライン
+
+```
+indexpspaudio check  PSPSND.BIN
+indexpspaudio list   PSPSND.BIN
+indexpspaudio dump   PSPSND.BIN --seg 5 --idx 1 -o out.wav
+indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav -o mod.BIN      :: 長さが違えば再構築
+indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav --same -o mod.BIN :: その場のみ
+indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --silence -o mod.BIN
+indexpspaudio rebuild PSPSND.BIN -o canon.BIN        :: 正規化して再配置（編集なし）
+indexpspaudio vag    PSPSND.BIN --seg 5 --idx 1 -o sample.vag
+indexpspaudio diag   PSPSND.BIN                      :: 開けないときの診断
+
+indexpspaudio info       PSPBGM.BIN                  :: コンテナ種別 + トラック数
+indexpspaudio bgmlist    PSPBGM.BIN [--json]         :: トラックごとの周波数／サンプル数／ループ点
+indexpspaudio bgmcheck   PSPBGM.BIN
+indexpspaudio bgmextract PSPBGM.BIN --idx 15 -o t15.at3
+indexpspaudio bgmwav     PSPBGM.BIN --idx 15 -o t15.wav [--decoder ffmpeg.exe|at3tool.exe]
+indexpspaudio bgmloop    PSPBGM.BIN --idx 15 --start 26473 --end 202871 -o mod.BIN
+indexpspaudio bgmreplace PSPBGM.BIN --idx 15 --at3 new.at3 -o mod.BIN
+indexpspaudio bgmreplace PSPBGM.BIN --idx 15 --wav in.wav --loop 26473 202871 -o mod.BIN
+indexpspaudio bgmencode  --wav in.wav --loop 0 132299 --at3tool at3tool.exe -o out.at3
+indexpspaudio bgmrebuild PSPBGM.BIN -o canon.BIN
+
+indexpspaudio notes      PSPSND.BIN                  :: このコンテナのメモ一覧
+indexpspaudio note-set   PSPSND.BIN 5 1 "メニュー音"
+indexpspaudio note-get   PSPSND.BIN 5 1
+```
+
+GUI：`indexpspaudio-gui.exe` を実行。*置換* は保留、*適用* は緑で印、*保存して書き出し* で索引を
+1 回だけ再構築して書き込み、*元に戻す*（行単位）または *編集を破棄*（全体）で取り消します。
+
+## 検証済みの数値
+
+| 項目 | 値 |
+|---|---|
+| 実物の `PSPSND.BIN` | 149,792,768 バイト |
+| セクション / サンプル / 問題 | **2124 / 2923 / 0** |
+| `seg 5 #1` | 22,045 Hz、38,064 バイト → **66,612 サンプル** |
+| `dump` の WAV | 133,268 バイト、ビルド間でバイト単位に同一 |
+| 正規化 `rebuild` | 2923/2923 サンプルがバイト単位で同一、冪等 |
+| 2 倍長の置換 | 変化は 1 サンプルのみ、2922 はそのまま、`check` もクリーン |
+| 実音声の取り込み | 44.1 kHz ステレオ → 22.045 kHz PS-ADPCM、元に対して **14.0 dB** SNR |
+| 符号化→復号の往復 SNR | 固定予測 21.2 dB、フレームごと探索で **46.9 dB** |
+| ループするサンプル | 2923 中 10（残りはすべて `0x07` 終端） |
+| 実物の `PSPBGM.BIN` | 22,953,984 バイト、**40 トラック**、`bgmcheck` クリーン |
+| PSPBGM の再パック | 未編集なら元ファイルと**バイト単位で同一** |
+| PSPBGM のループ編集 | 差分はループ 2 フィールドのみ、隣接トラックとサイズは不変 |
+| コア + BGM テスト | `test_core` 全緑、`bgm_test` **55 項目 / 0 失敗** |
+
+## 形式のメモ
+
+- ヘッダ `0x14` バイト LE：`count / chunk(2048) / scale(64) / shift(15) / mask(0x7FFF)`
+- 表は `0x14`、`count * u32`、`セクション開始 = (entry >> 15) * 2048`
+- セクション：32 バイトの前置き、`+0x20` が `PPHD`（56 B）、`+0x14`→`PPTN`、`+0x18`→`PPVA`
+- `PPVA`：`+0x04` 長さ、`+0x08` = 16（レコード長）、`+0x10` メタ `(0, last, -1, -1)`、
+  `+0x20` から `(last+1)` 個の 16 バイトレコード `(off, rate, size, -1)`
+- **音声ベース = セクション開始 + (content_len − max(off+size))**。`content_len` は表エントリの下位
+  × 64。全 **2124** セクションで検証済みで、ベースは常に 16 バイト境界に揃います。各レコードの
+  `off/size` は 16 の倍数なので、再構築時はレコード表と音声の間（0〜63 バイト）を詰めて
+  `content_len` を 64 の倍数にしつつ `content_len − maxend == audio_off` を保てます。これが
+  `rebuild` のバイト冪等性と、未編集サンプルが壊れない理由です。
+- 音声 = 生の PS-ADPCM：16 バイト = ヘッダ（shift/filter）+ フラグ + 14 バイト = 28 サンプル
+- サンプルの音声の後ろに終端フレーム `00 07` + 14 × `0x77` があります。これは決してデコードされず
+  （フルスケールのノイズになります）、書き込み時に再生成されます
+
+### PSPBGM の形式メモ
+
+- ヘッダ `0x14` バイト LE：`count / chunk(2048) / scale(16) / shift(18) / mask(0x3FFFF)`；
+  `メンバー位置 = (entry >> 18) * 2048`、`メンバー容量 = (entry & 0x3FFFF) * 16`
+- 各メンバーは完全な RIFF/WAVE：`fmt `（52 B、`0xFFFE` 拡張、GUID
+  `{E923AABF-CB58-4471-A119-FFFA01E4CE62}` = ATRAC3plus、block align 744 = 2048 サンプル）→
+  `fact` → `smpl` → `data`
+- `fact` = `(総サンプル数, bias)`。`smpl` のループ区間は**閉区間 (start, end)** で、*デコード後の
+  座標*です：`start = 音楽開始 + bias`、`end = 音楽終了 + bias`。したがって
+  **`音楽座標 = smpl − fact[1]`**。bias は Sony のエンコーダが書き込む値で、エンコードごとに異なります
+  （本作の実測で 2048〜4042）。読むときは引き、書くときは足します
+- 11 / 14 / 16 は `smpl` を持たず 1 回再生、他はループ。15/29/30/35–39 は同じ曲、12 ≡ 13、25 ≡ 34
+- レイアウト規則（40 トラックすべてで厳密に成立）：先頭スロットは `align2048(0x14 + 4*(count+1))`、
+  次のスロットは `align2048(off + align16(riff_size+8))`、ファイル長は
+  `align2048(最終スロットの off + cap)`。これが未編集の再構築をバイト単位で同一にします
+
+## 既知の制限
+
+1. セクション 2 と 4 には `off + size` がセクション末尾をわずかに超えるレコードがあり、除外しています
+2. `frame[1] == 7` はストリームの途中にも現れます（通常の VAG と違います）。そのため復号は終端
+   フレームの直前でのみ止まり、途中のフラグでは止まりません
+3. ADPCM の丸めは MFAudio と最大 1 LSB 異なります（MFAudio は浮動小数点 + 0.5）
+4. `check` はサンプルを*レコード*として数えるため、GUI の行数はレコード数と同じです
+5. 再エンコードは非可逆です。同じサンプルを繰り返すたびに少しずつ劣化するので、元の BIN
+   （*ベースファイル* 参照）を保管し、そこから編集し直してください
+6. 内蔵の ATRAC3plus デコーダは FFmpeg 7.1（LGPL-2.1-or-later）で、別プロセスとして動作します。
+   `at3tool.exe` は**同梱していません**（Sony のツールは再配布できません）
+7. `fact[1]`（ループのバイアス）は Sony のエンコーダ内部で生成されます。エディタは読むだけで
+   `音楽 = smpl − bias` を適用します。置換した AT3 は自身のバイアスを伴って入ります
+
+初期の Python プロトタイプは `python-legacy` ブランチにあります（エディタでは使いません）。
+
+## サードパーティ
+
+| コンポーネント | バージョン | ライセンス | 用途 |
+| --- | --- | --- | --- |
+| OPPO Sans 4.0 | 4.0 | OPPO Sans ライセンス（未改変で同梱、`fonts/` 参照） | 中国語・英語の UI フォント |
+| Yu Gothic UI / Meiryo UI / MS Gothic | システム | Microsoft | 日本語の UI フォント（システムフォント、同梱せず） |
+| FFmpeg（`at3dec.exe` として） | 7.1 | LGPL-2.1-or-later | ATRAC3plus デコーダ、リソースとして埋め込み |
+
+FFmpeg は最小構成（`--disable-everything` に `atrac3p` デコーダ、`wav` デマルチプレクサ、`file`
+プロトコル、`swresample` のみ）で、**別プロセス**として動くため、エディタは MIT のまま、FFmpeg は
+差し替え可能です。LGPL 第 6 条は「対応ソースの場所の明示 + 正確なビルド手順
+（`tools/build_at3dec.sh`）の提供」で満たしています。ライセンス全文は
+`licenses/FFMPEG_LGPLv2.1.txt` に同梱。FFmpeg のソースは
+<https://ffmpeg.org/download.html> から入手できます。FFmpeg 自体は未改変です。
+
+## 謝辞
+
+形式は `MFAudio.exe`（UPX 展開済み、デコーダは `0x402110`）、`PSound.exe`、そして
+`at3tool.exe`（SCEI ATRAC3plus Codec Tool 2.0.0.0）と突き合わせて検証しました。特に ATRAC3plus の
+ループ／バイアスの挙動についてお世話になっています。

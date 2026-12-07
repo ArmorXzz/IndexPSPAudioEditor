@@ -436,6 +436,8 @@ bool Psbgm::staged(int index) const { return over_.find(index) != over_.end(); }
 
 void Psbgm::clear_pending() { over_.clear(); }
 
+void Psbgm::unstage(int index) { over_.erase(index); }
+
 std::vector<std::uint8_t> Psbgm::rebuild() const {
     const std::size_t n = tracks_.size();
     if (n == 0) return std::vector<std::uint8_t>();
