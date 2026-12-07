@@ -94,6 +94,11 @@ enum StrId {
     S_PICK_DECODER,
     S_DECODER_SAVED,
     S_ST_PLAYFAIL,
+    S_COL_INTRO,
+    S_COL_LOOP_END,
+    S_LOOP_HINT,
+    S_ST_LOOP_TIME,
+    S_LOOP_INFO,  // intro/body summary
     S_COUNT
 };
 
