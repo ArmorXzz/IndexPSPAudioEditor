@@ -245,6 +245,7 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
             sp.rate = r;
             sp.size = sz;
             sp.abs_off = sec.audio_base + o;
+            scan_loop(&data[sp.abs_off], sp.size, &sp);
             sec.samples.push_back(sp);
         }
         sections.push_back(std::move(sec));
@@ -352,6 +353,7 @@ bool Pspsnd::load_raw_section() {
         sp.rate = r;
         sp.size = sz;
         sp.abs_off = sec.audio_base + o;
+        scan_loop(&data[sp.abs_off], sp.size, &sp);
         sec.samples.push_back(sp);
     }
     if (sec.samples.empty()) return false;
@@ -389,6 +391,7 @@ std::vector<int16_t> Pspsnd::decode(const uint8_t* raw, size_t n) {
         // samples carry it 3-4 frames before the record end, 825 on the last frame,
         // 10 samples have none.  Stop *before* it.
         if (raw[p + 1] == 0x07) break;
+        const bool loop_end_frame = (raw[p + 1] == 0x03);
         uint8_t head = raw[p];
         int sh = head & 0x0F;
         int filt = (head >> 4) & 0x0F;
@@ -409,8 +412,80 @@ std::vector<int16_t> Pspsnd::decode(const uint8_t* raw, size_t n) {
                 out.push_back((int16_t)s);
             }
         }
+        if (loop_end_frame) break;  // 0x03 = loop end marker, the sample stops here
     }
     return out;
+}
+
+void Pspsnd::scan_loop(const uint8_t* raw, size_t n, Sample* sample) {
+    sample->has_loop = false;
+    sample->loop_start_frame = 0;
+    sample->loop_end_frame = 0;
+    if (!raw || n < 32) return;
+    const uint32_t frames = (uint32_t)(n / 16);
+    int64_t start = -1, end = -1;
+    for (uint32_t f = 0; f < frames; ++f) {
+        const uint8_t flag = raw[f * 16 + 1];
+        if (flag == 0x06 && start < 0) start = f;
+        if (flag == 0x03 && start >= 0) { end = f; break; }
+    }
+    if (start < 0 || end < start) return;
+    sample->has_loop = true;
+    sample->loop_start_frame = (uint32_t)start;
+    sample->loop_end_frame = (uint32_t)end;
+}
+
+namespace {
+// Flag layout observed on the retail file (see docs/PSPSND.md section 4):
+//   0x02 = part of the looping sample, 0x06 = loop start, 0x03 = loop end,
+//   0x00 = padding after the loop, 0x07 = one-shot terminator.
+void write_loop_flags(std::vector<uint8_t>& raw, int64_t start, int64_t end) {
+    const int64_t n = (int64_t)(raw.size() / 16);
+    for (int64_t f = 0; f < n; ++f) {
+        uint8_t flag = 0x00;
+        if (f < start) flag = 0x02;
+        else if (f == start) flag = 0x06;
+        else if (f < end) flag = 0x02;
+        else if (f == end) flag = 0x03;
+        raw[(size_t)f * 16 + 1] = flag;
+    }
+}
+}  // namespace
+
+bool Pspsnd::set_sample_loop(int seg, int index, int64_t startFrame, int64_t endFrame,
+                             std::string* err) {
+    const Sample* found = find(seg, index);
+    if (!found) {
+        if (err) *err = "sample not found";
+        return false;
+    }
+    std::vector<uint8_t> raw = frames(*found);
+    if (raw.size() < 32) {
+        if (err) *err = "sample is too short for loop markers";
+        return false;
+    }
+    const int64_t n = (int64_t)(raw.size() / 16);
+    if (startFrame < 0 || endFrame < 0) {
+        // Disable: plain one-shot, single 0x07 terminator on the last frame.
+        for (int64_t f = 0; f < n; ++f) raw[(size_t)f * 16 + 1] = 0x00;
+        raw[(size_t)(n - 1) * 16 + 1] = 0x07;
+        over[std::make_pair(seg, index)] = std::move(raw);
+        const_cast<Sample*>(found)->has_loop = false;
+        const_cast<Sample*>(found)->loop_start_frame = 0;
+        const_cast<Sample*>(found)->loop_end_frame = 0;
+        return true;
+    }
+    if (startFrame > endFrame || endFrame >= n) {
+        if (err) *err = "loop range is outside the sample";
+        return false;
+    }
+    write_loop_flags(raw, startFrame, endFrame);
+    over[std::make_pair(seg, index)] = std::move(raw);
+    Sample* mut = const_cast<Sample*>(found);
+    mut->has_loop = true;
+    mut->loop_start_frame = (uint32_t)startFrame;
+    mut->loop_end_frame = (uint32_t)endFrame;
+    return true;
 }
 
 std::vector<uint8_t> Pspsnd::encode(const std::vector<int16_t>& pcm, int filt, int shiftv) {
@@ -975,6 +1050,20 @@ bool Pspsnd::stage_wav(int seg, int index, const std::string& wav, StageInfo* in
     if (fr.size() < 16) fr.resize(16, 0);
     fr.resize((fr.size() + 15) / 16 * 16, 0);
     si.raw_bytes = fr.size();
+    if (sp->has_loop && fr.size() >= 32) {
+        // Re-apply the loop markers, scaled into the new frame count, so replacing the
+        // audio of a looping sample keeps looping instead of silently turning one-shot.
+        const int64_t oldn = (int64_t)(sp->size / 16);
+        const int64_t newn = (int64_t)(fr.size() / 16);
+        int64_t ns = oldn > 1 ? (int64_t)(((int64_t)sp->loop_start_frame * newn + oldn / 2) / oldn) : 0;
+        int64_t ne = oldn > 1 ? (int64_t)(((int64_t)sp->loop_end_frame * newn + oldn / 2) / oldn) : newn - 1;
+        if (ns < 0) ns = 0;
+        if (ne >= newn) ne = newn - 1;
+        if (ne < ns) ne = ns;
+        write_loop_flags(fr, ns, ne);
+        logf("stage: kept loop %lld..%lld -> %lld..%lld frames", (long long)sp->loop_start_frame,
+             (long long)sp->loop_end_frame, (long long)ns, (long long)ne);
+    }
     over[{seg, index}] = std::move(fr);
     if (info) *info = si;
     logf("stage: seg %d #%d %u Hz %u ch %u bit -> %u Hz, %zu -> %zu frames, %zu bytes (was %u)",
