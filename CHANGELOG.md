@@ -1,3 +1,49 @@
+## v0.13.5
+
+### Other page: only audio is listed, and two more wrappers are understood
+
+Scanning a game folder used to list files that are obviously not audio: Chinese
+`.txt` files showed up as MP3, `.log`, `.ini`, images and save files were offered
+to the decoder as well.
+
+* MP3 detection is no longer a loose `FF Ex` test. A candidate must form a real
+  MPEG frame header (version / layer / bitrate / sample-rate indices all valid)
+  **and** a second sync word must sit exactly one frame length later. The old test
+  matched UTF-16LE text, whose BOM is `FF FE`.
+* New `surely_not_audio()` extension denylist (`.txt .log .md .ini .json .xml
+  .html .csv .bat .ps1 .py .js .c .cpp .exe .dll .ttf .png .jpg .zip .iso .sav
+  .pdf .doc …`). It is consulted **only when magic sniffing is inconclusive**, so a
+  `.dat` that really starts with `RIFF` is still accepted.
+* Measured on `狂之血\SDB`: 1,934 accepted / 238 skipped, histogram
+  **1,788 OGG + 146 VAW**, no MP3 from text files any more.
+
+### Other page: VPK packs and WGQ files
+
+* `.vpk` (`SDB\cdvaw\{aa,bb,cc}.vpk`) is a concatenation of letterheaded Ogg
+  Vorbis streams — 108 bytes of header per record (64 bytes of ASCII
+  `IF PACKTYPE==2 …` plus a 44-byte fake RIFF/WAVE whose `data` size is
+  `2 × granule`, i.e. the decoded size, not the stream size). The scanner walks
+  the Ogg pages, turns every record into a row `<file>#<n>` and slices exactly
+  that stream on play / export. Measured: 856 + 501 + 401 = **1,758 tracks**, each
+  record ending exactly on EOF.
+* `.wgq` files are 64 bytes of letterhead (16 spaces + `"OGG "`) followed by an
+  Ogg Vorbis stream; duration comes from the granule of the last page in the
+  final 128 KiB, so scanning never decodes.
+
+### PSPSND / PSPBGM: the DAT names are finally shown
+
+`src/snd_names.hpp` (DAT12 names + DAT10 cue table + PPTN program table, CSV
+export, `sndnames` CLI) existed since v0.12 but **only the command line used it**.
+The GUI now has a `Name` column on both pages:
+
+* PSPSND — 12 columns; the new first column is resolved through
+  `snd_index_build()` + `snd_sample_names(section, record)` (e.g.
+  `SE_SYS_CMN_OK2`, `A / B / C` when several cues share a sample, `-` when
+  unnamed).
+* PSPBGM — 11 columns; `bgm_name_at(track)` (`BGM_INDEX_TITLE`, …).
+* Verified with `--uiprobe`: `rows 2923` on PSPSND, `rows 40` on PSPBGM, and the
+  `row0` dump contains `SE_SYS_CMN_CURSOR` / `BGM_INDEX_TITLE`.
+
 ## v0.13.4
 
 ### Layout: the transport card follows the branch row

@@ -42,6 +42,7 @@
 #include "audio_out.hpp"
 #include "audio_other.hpp"
 #include "pspsnd.hpp"
+#include "snd_names.hpp"
 #include "ui_font.hpp"
 
 using ipsaudio::Lang;
@@ -686,13 +687,14 @@ void rebuildColumns() {
         return;
     }
     if (g_kind == KIND_BGM) {
-        const wchar_t* names[] = {T(ipsaudio::S_COL_ORD),      T(ipsaudio::S_COL_TRACK),
-                                  T(ipsaudio::S_COL_RATE),     T(ipsaudio::S_COL_DUR),
-                                  T(ipsaudio::S_COL_LOOP_START), T(ipsaudio::S_COL_LOOP_END),
-                                  T(ipsaudio::S_COL_LOOP_BODY), T(ipsaudio::S_COL_NOTE),
-                                  T(ipsaudio::S_COL_STATE),     T(ipsaudio::S_COL_OP)};
-        const int widths[] = {52, 150, 78, 96, 112, 112, 100, 170, 40, 64};
-        g_numCols = 10;
+        const wchar_t* names[] = {T(ipsaudio::S_COL_ORD),      T(ipsaudio::S_COL_NAME),
+                                  T(ipsaudio::S_COL_TRACK),    T(ipsaudio::S_COL_RATE),
+                                  T(ipsaudio::S_COL_DUR),      T(ipsaudio::S_COL_LOOP_START),
+                                  T(ipsaudio::S_COL_LOOP_END), T(ipsaudio::S_COL_LOOP_BODY),
+                                  T(ipsaudio::S_COL_NOTE),     T(ipsaudio::S_COL_STATE),
+                                  T(ipsaudio::S_COL_OP)};
+        const int widths[] = {52, 230, 96, 78, 96, 112, 112, 100, 170, 40, 64};
+        g_numCols = 11;
         g_colW.assign(widths, widths + g_numCols);
         for (int i = 0; i < g_numCols; ++i) {
             LVCOLUMNW c{};
@@ -703,14 +705,14 @@ void rebuildColumns() {
         }
         return;
     }
-    const wchar_t* names[] = {T(ipsaudio::S_COL_ORD),        T(ipsaudio::S_COL_SEG),
-                              T(ipsaudio::S_COL_IDX),        T(ipsaudio::S_COL_RATE),
-                              T(ipsaudio::S_COL_BYTES),      T(ipsaudio::S_COL_DUR),
-                              T(ipsaudio::S_COL_LOOP_START), T(ipsaudio::S_COL_LOOP_END),
-                              T(ipsaudio::S_COL_NOTE),       T(ipsaudio::S_COL_STATE),
-                              T(ipsaudio::S_COL_OP)};
-    const int widths[] = {52, 58, 50, 88, 82, 76, 108, 108, 140, 40, 64};
-    g_numCols = 11;
+    const wchar_t* names[] = {T(ipsaudio::S_COL_ORD),        T(ipsaudio::S_COL_NAME),
+                              T(ipsaudio::S_COL_SEG),        T(ipsaudio::S_COL_IDX),
+                              T(ipsaudio::S_COL_RATE),       T(ipsaudio::S_COL_BYTES),
+                              T(ipsaudio::S_COL_DUR),        T(ipsaudio::S_COL_LOOP_START),
+                              T(ipsaudio::S_COL_LOOP_END),   T(ipsaudio::S_COL_NOTE),
+                              T(ipsaudio::S_COL_STATE),      T(ipsaudio::S_COL_OP)};
+    const int widths[] = {52, 260, 58, 50, 88, 82, 76, 108, 108, 140, 40, 64};
+    g_numCols = 12;
     g_colW.assign(widths, widths + g_numCols);
     for (int i = 0; i < g_numCols; ++i) {
         LVCOLUMNW c{};
@@ -946,6 +948,8 @@ void fillList() {
             g_rows.emplace_back((int)row, 0);
         }
     } else if (g_kind == KIND_SND) {
+        // DAT10/DAT12 cue table -> per-sample names (empty when nothing points here).
+        ipsaudio::snd_index_build(g_ps);
         int row = 0;
         for (const auto& sec : g_ps.sections) {
             for (const auto& s : sec.samples) {
@@ -962,6 +966,11 @@ void fillList() {
                 wchar_t dbuf[32];
                 swprintf(dbuf, 32, L"%.2f", dur);
                 std::wstring note = g_notes.get("pspsnd", s.seg, s.index);
+                std::wstring cname;
+                {
+                    const std::string nm = ipsaudio::snd_sample_names(s.seg, s.index);
+                    if (!nm.empty()) cname = widen(nm);
+                }
                 std::wstring ls = L"-", le = L"-";
                 if (s.has_loop) {
                     ls = fmt_time(s.loop_start_sample(), s.rate);
@@ -972,16 +981,17 @@ void fillList() {
                 it.iItem = row;
                 it.pszText = &ord[0];
                 int i = (int)SendMessageW(g_list, LVM_INSERTITEMW, 0, (LPARAM)&it);
-                ListView_SetItemText(g_list, i, 1, &seg[0]);
-                ListView_SetItemText(g_list, i, 2, &idx[0]);
-                ListView_SetItemText(g_list, i, 3, &rate[0]);
-                ListView_SetItemText(g_list, i, 4, &bytes[0]);
-                ListView_SetItemText(g_list, i, 5, dbuf);
-                ListView_SetItemText(g_list, i, 6, &ls[0]);
-                ListView_SetItemText(g_list, i, 7, &le[0]);
-                ListView_SetItemText(g_list, i, 8, note.empty() ? (LPWSTR)L"" : &note[0]);
-                if (st) ListView_SetItemText(g_list, i, 9, (LPWSTR)T(ipsaudio::S_ST_MARK));
-                if (st) ListView_SetItemText(g_list, i, 10, (LPWSTR)T(ipsaudio::S_OP_REVERT));
+                ListView_SetItemText(g_list, i, 1, cname.empty() ? (LPWSTR)L"" : &cname[0]);
+                ListView_SetItemText(g_list, i, 2, &seg[0]);
+                ListView_SetItemText(g_list, i, 3, &idx[0]);
+                ListView_SetItemText(g_list, i, 4, &rate[0]);
+                ListView_SetItemText(g_list, i, 5, &bytes[0]);
+                ListView_SetItemText(g_list, i, 6, dbuf);
+                ListView_SetItemText(g_list, i, 7, &ls[0]);
+                ListView_SetItemText(g_list, i, 8, &le[0]);
+                ListView_SetItemText(g_list, i, 9, note.empty() ? (LPWSTR)L"" : &note[0]);
+                if (st) ListView_SetItemText(g_list, i, 10, (LPWSTR)T(ipsaudio::S_ST_MARK));
+                if (st) ListView_SetItemText(g_list, i, 11, (LPWSTR)T(ipsaudio::S_OP_REVERT));
                 g_rows.emplace_back(s.seg, s.index);
                 ++row;
             }
@@ -1006,20 +1016,23 @@ void fillList() {
                 lbody = b;
             }
             std::wstring note = g_notes.get("bgm", t.index, -1);
+            std::wstring bname;
+            if (const char* bn = ipsaudio::bgm_name_at(t.index)) bname = widen(bn);
             LVITEMW it{};
             it.mask = LVIF_TEXT;
             it.iItem = (int)row;
             it.pszText = &ord[0];
             int i = (int)SendMessageW(g_list, LVM_INSERTITEMW, 0, (LPARAM)&it);
-            ListView_SetItemText(g_list, i, 1, &trk[0]);
-            ListView_SetItemText(g_list, i, 2, &rate[0]);
-            ListView_SetItemText(g_list, i, 3, &dur[0]);
-            ListView_SetItemText(g_list, i, 4, &lstart[0]);
-            ListView_SetItemText(g_list, i, 5, &lend[0]);
-            ListView_SetItemText(g_list, i, 6, &lbody[0]);
-            ListView_SetItemText(g_list, i, 7, note.empty() ? (LPWSTR)L"" : &note[0]);
-            if (st) ListView_SetItemText(g_list, i, 8, (LPWSTR)T(ipsaudio::S_ST_MARK));
-            if (st) ListView_SetItemText(g_list, i, 9, (LPWSTR)T(ipsaudio::S_OP_REVERT));
+            ListView_SetItemText(g_list, i, 1, bname.empty() ? (LPWSTR)L"" : &bname[0]);
+            ListView_SetItemText(g_list, i, 2, &trk[0]);
+            ListView_SetItemText(g_list, i, 3, &rate[0]);
+            ListView_SetItemText(g_list, i, 4, &dur[0]);
+            ListView_SetItemText(g_list, i, 5, &lstart[0]);
+            ListView_SetItemText(g_list, i, 6, &lend[0]);
+            ListView_SetItemText(g_list, i, 7, &lbody[0]);
+            ListView_SetItemText(g_list, i, 8, note.empty() ? (LPWSTR)L"" : &note[0]);
+            if (st) ListView_SetItemText(g_list, i, 9, (LPWSTR)T(ipsaudio::S_ST_MARK));
+            if (st) ListView_SetItemText(g_list, i, 10, (LPWSTR)T(ipsaudio::S_OP_REVERT));
             g_rows.emplace_back(t.index, -1);
         }
     }

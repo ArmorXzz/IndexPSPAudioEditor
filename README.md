@@ -20,7 +20,8 @@ Single `.exe`, no runtime dependencies.
 - **Two navigation tabs** (`PSPSND` / `PSPBGM`) at the top of the window: each side keeps its own
   document, selection and staged edits, so you can work on a sound file and a music file at the same
   time and switch back and forth without reopening anything
-- List every section / sample / track with sample rate, size, duration and its **loop points**
+- List every section / sample / track with its **DAT12 name**, sample rate, size, duration and
+  its **loop points**
 - **Preview**: PS-ADPCM is decoded and played through a `waveOut` streaming backend; ATRAC3+ is
   decoded by an ATRAC3+ decoder compiled **into the editor** (~1.2 MB, FFmpeg 7.1 `atrac3p` only,
   embedded as a Win32 resource and extracted on first use) — nothing has to be installed
@@ -173,6 +174,22 @@ Double-click / `Play` listens to the selected file: plain WAV and YuzuSoft-style
 everything else goes through the embedded FFmpeg build (26 demuxers: OGG, MP3,
 FLAC, M4A/AAC, WMA, AIFF, AU, CAF, ADX, VAG, HCA, TTA, APE, WV, DSF, raw
 PS-ADPCM, ...).  `Export WAV…` writes a plain WAV and never touches the source.
+
+Only audio is listed. Recognition is content-first: an MP3 must form a real MPEG
+frame header (plus a second sync word one frame later), and an extension denylist
+(`.txt`, `.log`, `.ini`, images, executables, archives, …) is consulted only when
+the magic is inconclusive — so UTF-16 text files no longer appear as MP3.
+
+Two more wrappers are supported out of the box:
+
+* **`.vpk`** (`SDB\cdvaw\aa.vpk` …) — a concatenation of letterheaded Ogg Vorbis
+  streams: each record is 108 bytes of header (64 bytes ASCII `IF PACKTYPE==2 …`
+  plus a 44-byte *fake* RIFF whose `data` size is the decoded size) followed by a
+  complete Ogg stream. Every record becomes one row (`aa.vpk#1`), and playback
+  slices exactly that stream. The three packs of *狂之血* hold 856 + 501 + 401 =
+  **1,758 tracks**.
+* **`.wgq`** — 64 bytes of letterhead (`"OGG "`) followed by an Ogg stream;
+  duration is read from the last page, without decoding.
 
 When the chosen folder contains sub-folders, they appear as a row of **branch tabs** above the
 list: the first one (`← parent`) goes up a level, the rest open that sub-folder, so a bank such as
