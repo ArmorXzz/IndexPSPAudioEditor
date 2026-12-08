@@ -33,6 +33,9 @@ Single `.exe`, no runtime dependencies.
   Ctrl for ±100
 - **Play from the list**: **Space** pauses / resumes whatever is playing, **Enter** plays the selected
   row — no need to reach for the mouse
+- **Loop-aware WAV export**: when the selection has loop points, *Export WAV…* asks
+  *"repeat the loop body N times"* (default 0 = export once) and remembers the answer in the ini
+  file; the CLI takes `--loop N` (`dump`, `bgmwav`)
 - **Keep the WAV's own sample rate** (`--keep-rate`): a 16 kHz or 22 kHz effect can be replaced by a
   44.1 kHz recording instead of being resampled back down
 - Flicker-free drawing (the seek bar and the button row are double buffered; the clock label is not
@@ -256,7 +259,7 @@ indexpspaudio info       PSPBGM.BIN                 :: container kind + track co
 indexpspaudio bgmlist    PSPBGM.BIN [--json]        :: per-track rate / samples / loop points
 indexpspaudio bgmcheck   PSPBGM.BIN
 indexpspaudio bgmextract PSPBGM.BIN --idx 15 -o t15.at3
-indexpspaudio bgmwav     PSPBGM.BIN --idx 15 -o t15.wav [--decoder ffmpeg.exe|at3tool.exe]
+indexpspaudio bgmwav     PSPBGM.BIN --idx 15 -o t15.wav [--decoder ffmpeg.exe|at3tool.exe] [--loop N]
 indexpspaudio bgmloop    PSPBGM.BIN --idx 15 --start 26473 --end 202871 -o mod.BIN
 indexpspaudio bgmreplace PSPBGM.BIN --idx 15 --at3 new.at3 -o mod.BIN
 indexpspaudio bgmreplace PSPBGM.BIN --idx 15 --wav in.wav --loop 26473 202871 -o mod.BIN

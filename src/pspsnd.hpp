@@ -139,6 +139,11 @@ public:
     static int16_t int16_of(const uint8_t* p, uint32_t format, uint32_t bits);
 
     bool extract_wav(int seg, int index, const std::string& out, size_t* nsamples, std::string* err);
+    // Same as extract_wav(), but repeats the loop body `loops` times:
+    //   [0, loop_start) + [loop_start, loop_end] * loops + (loop_end, end]
+    // `loops` <= 0 (or a sample without loop points) behaves like extract_wav().
+    bool extract_wav_looped(int seg, int index, const std::string& out, int loops,
+                            size_t* nsamples, std::string* err);
     bool replace_wav(int seg, int index, const std::string& wav, size_t* written, std::string* err);
     bool replace_silence(int seg, int index, size_t* written, std::string* err);
     // Same length -> in-place (replace_wav); different length -> full rebuild + index refresh.

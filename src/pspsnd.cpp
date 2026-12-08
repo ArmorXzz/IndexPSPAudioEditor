@@ -842,6 +842,35 @@ bool Pspsnd::extract_wav(int seg, int index, const std::string& out, size_t* ns,
     return dump(out, wav_bytes(pcm, s->rate), err);
 }
 
+bool Pspsnd::extract_wav_looped(int seg, int index, const std::string& out, int loops,
+                                size_t* ns, std::string* err) {
+    if (loops <= 0) return extract_wav(seg, index, out, ns, err);
+    const Sample* s = find(seg, index);
+    if (!s) {
+        if (err) *err = "sample not found";
+        return false;
+    }
+    auto raw = frames(*s);
+    auto pcm = decode(raw.data(), raw.size());
+    if (s->has_loop) {
+        const size_t b = s->loop_start_sample();
+        const size_t e = (size_t)s->loop_end_sample() + 1;  // exclusive
+        if (b < e && e <= pcm.size()) {
+            std::vector<int16_t> out_pcm;
+            out_pcm.reserve(pcm.size() + (e - b) * (size_t)loops);
+            out_pcm.insert(out_pcm.end(), pcm.begin(), pcm.begin() + (std::ptrdiff_t)b);
+            for (int k = 0; k < loops; ++k) {
+                out_pcm.insert(out_pcm.end(), pcm.begin() + (std::ptrdiff_t)b,
+                               pcm.begin() + (std::ptrdiff_t)e);
+            }
+            out_pcm.insert(out_pcm.end(), pcm.begin() + (std::ptrdiff_t)e, pcm.end());
+            pcm.swap(out_pcm);
+        }
+    }
+    if (ns) *ns = pcm.size();
+    return dump(out, wav_bytes(pcm, s->rate), err);
+}
+
 bool Pspsnd::replace_wav(int seg, int index, const std::string& wav, size_t* written, std::string* err) {
     const Sample* s = find(seg, index);
     if (!s) {

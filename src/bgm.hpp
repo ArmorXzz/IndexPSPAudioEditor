@@ -132,6 +132,11 @@ public:
     // no decoder is available or the tool failed.
     bool decode_wav(int index, const Decoder& dec, const std::string& out_wav,
                     std::string* err = nullptr) const;
+    // Same as decode_wav(), but the loop body is repeated `loops` times before
+    // the tail: intro + body*loops + tail.  `loops` <= 0 or a track without a
+    // `smpl` chunk behaves like decode_wav().
+    bool decode_wav_looped(int index, const Decoder& dec, const std::string& out_wav, int loops,
+                           std::string* err) const;
 
     // Decode an arbitrary audio file (not necessarily a track of this container)
     // to 16-bit PCM WAV. Used by the "Other" tab, which scans folders of game

@@ -1,3 +1,39 @@
+## v0.13.6
+
+### Export WAV: repeat the loop body N times
+
+* Both WAV export paths (PSPSND sample and PSPBGM track) now ask first: *repeat the
+  loop body while exporting (0 = export once)*. The prompt is only opened when the
+  selected item really has loop points.
+* The checkbox and the count are remembered in the ini file (`export_loop`,
+  `export_loop_times`), so the next export starts from the same values.
+* CLI equivalents: `dump --seg N --idx N --loop N` and `bgmwav --idx N --loop N`.
+* The splice happens on the decoded PCM (no re-encoding). PSPSND repeats
+  `[loop_start, loop_end]` in *sample* units; PSPBGM repeats the `smpl` range in
+  *music* units and keeps the decoder's channel count.
+  Measured on `PSPBGM.BIN` track 0 (loop 75588..1360798, body 1,285,211 frames):
+  `bgmwav --idx 0` writes 1,360,799 frames, `--loop 3` writes 3,931,221 frames
+  = 75,588 + 3 x 1,285,211 — exactly the expected splice.
+
+### Time code no longer flickers
+
+* The position label called `SetWindowTextW()` on every 33 ms tick and then queued a
+  repaint; the STATIC control erased its background first, which is what blinked.
+  It is now painted through an off-screen bitmap (`WM_ERASEBKGND` -> 1,
+  `WM_PAINT` -> blit) and only touched when the text actually changes.
+
+### Loop info line: one row, seconds, "loop length"
+
+* The hint under the seek bar (intro / loop body) was right-aligned into a 340 px
+  slot, so it wrapped and got cut off. It now owns a full-width row below the two
+  check boxes, and the card grew by one row (`rowHeight() * 4 + 68`).
+* Every span prints time, seconds and samples:
+  `前奏 0:01.714（1.714 秒 / 75588 采样）· 循环时长 0:29.143（29.143 秒 / 1285211 采样）`.
+  Measured text width 469 px of 876 px available (English 484, Japanese 482) - one line,
+  nothing truncated.
+* `循环体` became **`循环时长`** (`Loop length`, `ループ長`), the same wording as the
+  new column of the BGM table.
+
 ## v0.13.5
 
 ### Other page: only audio is listed, and two more wrappers are understood

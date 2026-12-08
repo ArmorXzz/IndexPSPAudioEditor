@@ -27,6 +27,7 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cstdlib>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -135,6 +136,7 @@ const int kLoopModeId = 1028;
 // Seek bar state (frames = samples of the decoded clip).
 HWND g_seek = nullptr;
 HWND g_timeLabel = nullptr;
+std::wstring g_timeText;  // last text pushed to g_timeLabel
 HWND g_loopModeChk = nullptr;
 bool g_loopMode = false;
 uint32_t g_seekTotal = 0;   // frames of the loaded/playing clip
@@ -534,6 +536,17 @@ std::wstring fmt_time(std::uint32_t samples, std::uint32_t rate) {
     return buf;
 }
 
+// Plain seconds with three decimals, used where the UI prints a duration next
+// to its sample count (e.g. "1.500 秒 / 33075 采样").
+std::wstring fmt_secs(std::uint32_t samples, std::uint32_t rate) {
+    if (rate == 0) return L"-";
+    const std::uint64_t us = ((std::uint64_t)samples * 1000000ull + rate / 2) / rate;
+    wchar_t buf[48];
+    swprintf(buf, 48, L"%llu.%03llu", (unsigned long long)(us / 1000000ull),
+             (unsigned long long)((us / 1000ull) % 1000ull));
+    return buf;
+}
+
 // Accepts "12345" (samples), "1.714" (seconds) or "0:01.714" (m:ss.mmm).
 bool parse_span(const std::wstring& text, std::uint32_t rate, std::uint32_t* out) {
     std::wstring t = text;
@@ -867,8 +880,9 @@ void updateEditors(bool forceRow) {
             const std::uint32_t body = t->music_loop_end() - t->music_loop_start() + 1;
             wchar_t buf[400];
             swprintf(buf, 400, T(ipsaudio::S_LOOP_INFO), cs.c_str(),
+                     fmt_secs(t->music_loop_start(), t->rate).c_str(),
                      (unsigned)t->music_loop_start(), fmt_time(body, t->rate).c_str(),
-                     (unsigned)body);
+                     fmt_secs(body, t->rate).c_str(), (unsigned)body);
             info = buf;
         }
     } else if (g_kind == KIND_SND) {
@@ -882,8 +896,9 @@ void updateEditors(bool forceRow) {
             const std::uint32_t body = sp->loop_end_sample() - sp->loop_start_sample() + 1;
             wchar_t buf[400];
             swprintf(buf, 400, T(ipsaudio::S_LOOP_INFO), cs.c_str(),
+                     fmt_secs(sp->loop_start_sample(), sp->rate).c_str(),
                      (unsigned)sp->loop_start_sample(), fmt_time(body, sp->rate).c_str(),
-                     (unsigned)body);
+                     fmt_secs(body, sp->rate).c_str(), (unsigned)body);
             info = buf;
         } else if (sp) {
             wchar_t buf[400];
@@ -1246,9 +1261,11 @@ void layout(HWND hwnd) {
     MoveWindow(g_loopModeChk, seekX, chkY, 320, rowHeight(), TRUE);
     if (g_loopChk && IsWindowVisible(g_loopChk))
         MoveWindow(g_loopChk, seekX + 326, chkY, 280, rowHeight(), TRUE);
+    // The loop info line ("intro 0.234 s / 10320 samples - loop length ...") is
+    // long, so it owns a full-width row under the two check boxes.
     if (g_loopInfo && IsWindowVisible(g_loopInfo)) {
-        const int infoW = 340;
-        MoveWindow(g_loopInfo, seekRight - infoW, chkY - 2, infoW, rowHeight(), TRUE);
+        const int infoY = chkY + rowHeight() + 6;
+        MoveWindow(g_loopInfo, seekX, infoY, seekRight - seekX, rowHeight(), TRUE);
     }
 
     // ---- note + loop editors
@@ -1631,7 +1648,7 @@ RECT card_rect(HWND hwnd) {
     GetClientRect(hwnd, &rc);
     const int pad = 14;
     const int btnH = rowHeight() + 12;
-    const int cardH = rowHeight() * 3 + 64;
+    const int cardH = rowHeight() * 4 + 68;
     const int top = pad + (rowHeight() + 8) + 8 + branch_row_h(hwnd) + btnH + 10;
     RECT r{pad, top, rc.right - pad, top + cardH};
     return r;
@@ -1642,8 +1659,12 @@ void updateTimeLabel() {
     const std::uint32_t rate = g_seekRate ? g_seekRate : 44100;
     const std::wstring a = fmt_time(g_seekPos, rate);
     const std::wstring b = fmt_time((std::uint32_t)g_seekTotal, rate);
-    std::wstring line = a + L" / " + b;
-    SetWindowTextW(g_timeLabel, line.c_str());
+    const std::wstring line = a + L" / " + b;
+    // The label is repainted by time_proc(); calling SetWindowTextW() on every
+    // timer tick would flicker even with a double buffered paint.
+    if (line == g_timeText) return;
+    g_timeText = line;
+    SetWindowTextW(g_timeLabel, g_timeText.c_str());
     InvalidateRect(g_timeLabel, nullptr, FALSE);
 }
 
@@ -1851,6 +1872,187 @@ void doStop() {
     if (g_seek) InvalidateRect(g_seek, nullptr, FALSE);
 }
 
+// ---- flicker free repaint of the time code ---------------------------------
+// The STATIC control is painted through an off-screen bitmap: WM_ERASEBKGND is
+// suppressed and WM_PAINT blits a complete frame, so a 33 ms timer tick can no
+// longer flash the old text.
+LRESULT CALLBACK time_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR, DWORD_PTR) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(h, &ps);
+            RECT rc{};
+            GetClientRect(h, &rc);
+            if (rc.right > 0 && rc.bottom > 0) {
+                HDC mem = CreateCompatibleDC(dc);
+                HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+                const HGDIOBJ old_bmp = SelectObject(mem, bmp);
+                HBRUSH bg = CreateSolidBrush(kCard);
+                FillRect(mem, &rc, bg);
+                DeleteObject(bg);
+                wchar_t txt[128] = L"";
+                GetWindowTextW(h, txt, 128);
+                SetBkMode(mem, TRANSPARENT);
+                SetTextColor(mem, kText);
+                HFONT f = ipsaudio::ui_font();
+                const HGDIOBJ old_font = f ? SelectObject(mem, f) : nullptr;
+                DrawTextW(mem, txt, -1, &rc, DT_RIGHT | DT_SINGLELINE | DT_VCENTER | DT_END_ELLIPSIS);
+                if (old_font) SelectObject(mem, old_font);
+                BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+                SelectObject(mem, old_bmp);
+                DeleteObject(bmp);
+                DeleteDC(mem);
+            }
+            EndPaint(h, &ps);
+            return 0;
+        }
+        case WM_NCDESTROY:
+            RemoveWindowSubclass(h, time_proc, 3);
+            break;
+        default:
+            break;
+    }
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
+// ---- "repeat the loop while exporting" prompt ------------------------------
+const int kAskLoopChk = 2001;
+const int kAskLoopEdit = 2002;
+const int kAskLoopLabel = 2003;
+
+struct LoopAskState {
+    bool done = false;
+    bool accepted = false;
+    int times = 0;
+    HWND wnd = nullptr;
+    HWND chk = nullptr;
+    HWND edit = nullptr;
+};
+LoopAskState g_loopAsk;
+bool g_askAuto = false;      // --asklooptest: accept the dialog automatically
+
+LRESULT CALLBACK loop_ask_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_COMMAND: {
+            const int id = LOWORD(wp);
+            if (id == kAskLoopChk) {
+                const bool on = SendMessageW(g_loopAsk.chk, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                EnableWindow(g_loopAsk.edit, on ? TRUE : FALSE);
+                return 0;
+            }
+            if (id == IDOK) {
+                wchar_t buf[32] = L"0";
+                GetWindowTextW(g_loopAsk.edit, buf, 32);
+                int v = _wtoi(buf);
+                if (v < 0) v = 0;
+                if (v > 1000) v = 1000;
+                const bool on = SendMessageW(g_loopAsk.chk, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                g_loopAsk.times = on ? v : 0;
+                g_loopAsk.accepted = true;
+                g_loopAsk.done = true;
+                return 0;
+            }
+            if (id == IDCANCEL) {
+                g_loopAsk.done = true;
+                return 0;
+            }
+            break;
+        }
+        case WM_TIMER:
+            if (wp == 7) {
+                KillTimer(h, 7);
+                SendMessageW(g_loopAsk.chk, BM_SETCHECK, BST_CHECKED, 0);
+                EnableWindow(g_loopAsk.edit, TRUE);
+                SetWindowTextW(g_loopAsk.edit, L"3");
+                g_loopAsk.times = 3;
+                g_loopAsk.accepted = true;
+                g_loopAsk.done = true;
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            g_loopAsk.done = true;
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+// Returns false when the user cancels.  The mask is remembered in the ini file
+// (export_loop / export_loop_times) so the next export opens with the same value.
+bool ask_loop_export(HWND parent, int* loops) {
+    static bool registered = false;
+    if (!registered) {
+        WNDCLASSEXW wc{};
+        wc.cbSize = sizeof(wc);
+        wc.lpfnWndProc = loop_ask_proc;
+        wc.hInstance = GetModuleHandleW(nullptr);
+        wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+        wc.hbrBackground = (HBRUSH)(COLOR_BTNFACE + 1);
+        wc.lpszClassName = L"IpsLoopAsk";
+        RegisterClassExW(&wc);
+        registered = true;
+    }
+    const std::string saved_times = ipsaudio::pref_get(g_exePath.c_str(), "export_loop_times");
+    int times = saved_times.empty() ? 0 : std::atoi(saved_times.c_str());
+    if (times < 0) times = 0;
+    const bool on = ipsaudio::pref_get(g_exePath.c_str(), "export_loop") == "1";
+
+    RECT pr{};
+    GetWindowRect(parent, &pr);
+    const int w = 470, h = 196;
+    const int x = pr.left + ((pr.right - pr.left) - w) / 2;
+    const int y = pr.top + ((pr.bottom - pr.top) - h) / 2;
+    g_loopAsk = LoopAskState();
+    HWND dlg = CreateWindowExW(WS_EX_DLGMODALFRAME, L"IpsLoopAsk",
+                               T(ipsaudio::S_EXPORT_LOOP_TITLE),
+                               WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE, x, y, w, h, parent,
+                               nullptr, GetModuleHandleW(nullptr), nullptr);
+    if (!dlg) return false;
+    g_loopAsk.wnd = dlg;
+    const HINSTANCE inst = (HINSTANCE)GetWindowLongPtrW(dlg, GWLP_HINSTANCE);
+    g_loopAsk.chk = CreateWindowExW(0, L"BUTTON", T(ipsaudio::S_EXPORT_LOOP_ASK),
+                                    WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_AUTOCHECKBOX | BS_MULTILINE,
+                                    16, 12, w - 32, 46, dlg, (HMENU)(INT_PTR)kAskLoopChk, inst, nullptr);
+    CreateWindowExW(0, L"STATIC", T(ipsaudio::S_EXPORT_LOOP_TIMES),
+                    WS_CHILD | WS_VISIBLE | SS_LEFT, 16, 70, 54, 24, dlg,
+                    (HMENU)(INT_PTR)kAskLoopLabel, inst, nullptr);
+    g_loopAsk.edit = CreateWindowExW(WS_EX_CLIENTEDGE, L"EDIT", L"",
+                                     WS_CHILD | WS_VISIBLE | WS_TABSTOP | ES_NUMBER | ES_AUTOHSCROLL,
+                                     74, 66, 96, 26, dlg, (HMENU)(INT_PTR)kAskLoopEdit, inst, nullptr);
+    SetWindowTextW(g_loopAsk.edit, std::to_wstring(times).c_str());
+    CreateWindowExW(0, L"BUTTON", L"OK", WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_DEFPUSHBUTTON,
+                    w - 230, 132, 94, 30, dlg, (HMENU)IDOK, inst, nullptr);
+    CreateWindowExW(0, L"BUTTON", L"Cancel", WS_CHILD | WS_VISIBLE | WS_TABSTOP,
+                    w - 126, 132, 106, 30, dlg, (HMENU)IDCANCEL, inst, nullptr);
+    SendMessageW(g_loopAsk.chk, BM_SETCHECK, on ? BST_CHECKED : BST_UNCHECKED, 0);
+    EnableWindow(g_loopAsk.edit, on ? TRUE : FALSE);
+    ipsaudio::ui_font_apply(dlg);
+    if (g_askAuto) SetTimer(dlg, 7, 120, nullptr);
+
+    EnableWindow(parent, FALSE);
+    while (!g_loopAsk.done && IsWindow(dlg)) {
+        MSG msg;
+        if (!GetMessageW(&msg, nullptr, 0, 0)) break;
+        if (!IsDialogMessageW(dlg, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (IsWindow(dlg)) DestroyWindow(dlg);
+    EnableWindow(parent, TRUE);
+    SetActiveWindow(parent);
+    SetForegroundWindow(parent);
+    if (!g_loopAsk.accepted) return false;
+    ipsaudio::pref_set(g_exePath.c_str(), "export_loop", g_loopAsk.times > 0 ? "1" : "");
+    ipsaudio::pref_set(g_exePath.c_str(), "export_loop_times", std::to_string(g_loopAsk.times));
+    if (loops) *loops = g_loopAsk.times;
+    return true;
+}
+
 void doExport(HWND hwnd) {
     flushNote();
     const int r = selRow();
@@ -1881,6 +2083,8 @@ void doExport(HWND hwnd) {
     }
     const Sample* sp = g_ps.find(g_rows[r].first, g_rows[r].second);
     if (!sp) return;
+    int loops = 0;
+    if (sp->has_loop && !ask_loop_export(hwnd, &loops)) return;
     wchar_t file[MAX_PATH] = L"sample.wav";
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -1891,7 +2095,8 @@ void doExport(HWND hwnd) {
     ofn.lpstrDefExt = L"wav";
     if (!GetSaveFileNameW(&ofn)) return;
     size_t ns = 0;
-    if (!g_ps.extract_wav(g_rows[r].first, g_rows[r].second, narrow(file), &ns, &err)) {
+    if (!g_ps.extract_wav_looped(g_rows[r].first, g_rows[r].second, narrow(file), loops, &ns,
+                                 &err)) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_EXPORTFAIL), MB_ICONERROR);
         return;
     }
@@ -1944,6 +2149,9 @@ void doExportWav(HWND hwnd) {
         setStatus(st);
         return;
     }
+    int loops = 0;
+    const ipsaudio::BgmTrack* bt = g_bg.track(g_rows[r].first);
+    if (bt && bt->has_smpl && !ask_loop_export(hwnd, &loops)) return;
     const ipsaudio::Psbgm::Decoder dec = ensureDecoder(hwnd, true);
     if (!dec.ok()) return;
     wchar_t file[MAX_PATH];
@@ -1956,7 +2164,7 @@ void doExportWav(HWND hwnd) {
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"wav";
     if (!GetSaveFileNameW(&ofn)) return;
-    if (!g_bg.decode_wav(g_rows[r].first, dec, narrow(file), &err)) {
+    if (!g_bg.decode_wav_looped(g_rows[r].first, dec, narrow(file), loops, &err)) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_EXPORTFAIL), MB_ICONERROR);
         return;
     }
@@ -2512,7 +2720,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(g_langBox, CB_ADDSTRING, 0, (LPARAM)L"日本語");
             SendMessageW(g_langBox, CB_SETCURSEL, (WPARAM)ipsaudio::get_lang(), 0);
 
-            g_loopInfo = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | SS_RIGHT, 0, 0, 0, 0,
+            g_loopInfo = CreateWindowExW(0, L"STATIC", L"",
+                                 WS_CHILD | SS_LEFT | SS_ENDELLIPSIS, 0, 0, 0, 0,
                                  hwnd, (HMENU)1026, nullptr, nullptr);
             g_loopChk = CreateWindowExW(0, L"BUTTON", T(ipsaudio::S_LOOP_PLAY),
                                         WS_CHILD | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
@@ -2527,6 +2736,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_timeLabel = CreateWindowExW(0, L"STATIC", L"0:00.000 / 0:00.000",
                                           WS_CHILD | SS_RIGHT | SS_CENTERIMAGE, 0, 0, 0, 0, hwnd,
                                           (HMENU)(INT_PTR)kTimeId, nullptr, nullptr);
+            SetWindowSubclass(g_timeLabel, time_proc, 3, 0);
             g_loopModeChk = CreateWindowExW(0, L"BUTTON", T(ipsaudio::S_LOOP_MODE),
                                             WS_CHILD | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                                             (HMENU)(INT_PTR)kLoopModeId, nullptr, nullptr);
@@ -2858,6 +3068,25 @@ void dumpUi(const wchar_t* file) {
         std::printf("tabs   [%s] active=%d  [%s] active=%d  [%s] active=%d\n",
                     u8(t1).c_str(), g_tab == 0, u8(t2).c_str(), g_tab == 1,
                     u8(t3).c_str(), g_tab == 2);
+        wchar_t li[512] = L"";
+        if (g_loopInfo) GetWindowTextW(g_loopInfo, li, 512);
+        int li_w = 0, li_avail = 0;
+        if (g_loopInfo && li[0]) {
+            RECT lr{};
+            GetClientRect(g_loopInfo, &lr);
+            li_avail = lr.right - lr.left;
+            HDC dc = GetDC(g_loopInfo);
+            SIZE sz{};
+            HFONT f = ipsaudio::ui_font();
+            const HGDIOBJ of = f ? SelectObject(dc, f) : nullptr;
+            GetTextExtentPoint32W(dc, li, (int)wcslen(li), &sz);
+            if (of) SelectObject(dc, of);
+            ReleaseDC(g_loopInfo, dc);
+            li_w = (int)sz.cx;
+        }
+        std::printf("loopinfo vis=%d fits=%d width=%d avail=%d [%s]\n",
+                    g_loopInfo ? (int)IsWindowVisible(g_loopInfo) : 0, li_w <= li_avail, li_w, li_avail,
+                    u8(li).c_str());
         std::printf("save   [%s] vis=%d  applied=%d\n", u8(sv).c_str(),
                     (HWND)GetDlgItem(g_hwnd, 1013) ? (int)IsWindowVisible(GetDlgItem(g_hwnd, 1013)) : 0,
                     (int)g_applied.size());
@@ -3099,6 +3328,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     std::wstring openPath;
     bool fontcheck = false;
     bool uiProbe = false;
+bool askLoopTest = false;
     const std::wstring previewTestFile =
         (args.size() >= 3 && args[1] == L"--previewtest") ? args[2] : std::wstring();
     const int previewTestIdx = (args.size() >= 4 && args[1] == L"--previewtest")
@@ -3114,6 +3344,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     for (size_t i = 1; i < args.size(); ++i) {
         if (args[i] == L"--fontcheck") fontcheck = true;
         if (args[i] == L"--uiprobe") uiProbe = true;
+        if (args[i] == L"--asklooptest") askLoopTest = true;
     }
     if (!sndTestFile.empty() && sndTestSeg >= 0 && sndTestIdx >= 0) {
         // Headless check of the PSPSND preview path, including the 0x06/0x03 loop
@@ -3392,6 +3623,20 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
             applyKindLabels(hwnd);
             fillList();
         }
+    }
+    if (askLoopTest) {
+        // Self test for the "repeat the loop" prompt: open it, let the timer
+        // accept it, then report what would have been exported.
+        const std::string probe = exeDir() + "\\askloop.txt";
+        _wfreopen(widen(probe).c_str(), L"w", stdout);
+        g_askAuto = true;
+        int loops = -1;
+        const bool ok = ask_loop_export(hwnd, &loops);
+        std::printf("askloop ok=%d loops=%d pref_loop=[%s] pref_times=[%s]\n", ok ? 1 : 0, loops,
+                    ipsaudio::pref_get(g_exePath.c_str(), "export_loop").c_str(),
+                    ipsaudio::pref_get(g_exePath.c_str(), "export_loop_times").c_str());
+        DestroyWindow(hwnd);
+        return 0;
     }
     if (uiProbe) {
         // The GUI subsystem has no usable stdout when the parent redirects it, so

@@ -72,7 +72,7 @@ const wchar_t* kZh[] = {
     L"轨",
     L"采样数",
     L"循环起点",
-    L"循环体",
+    L"循环时长",
     L"循环起点：",
     L"循环终点：",
     L"保存循环",
@@ -103,7 +103,7 @@ const wchar_t* kZh[] = {
     L"循环终点",
     L"起点/终点可填采样数、秒或 0:01.714",
     L"循环点已暂存：%ls − %ls（应用并保存后写入文件）",
-    L"前奏 %ls（%u 采样）· 循环体 %ls（%u 采样）· 起点/终点可填采样数、秒或 0:01.714",
+    L"前奏 %ls（%ls 秒 / %u 采样）· 循环时长 %ls（%ls 秒 / %u 采样）",
     L"遵循循环点播放",
     L"循环播放（按采样循环点）",
     L"无循环点（%u 采样，单次播放）· 在下方填写起点/终点即可创建循环",
@@ -139,6 +139,9 @@ const wchar_t* kZh[] = {
     L"已扫描 %d 个音频文件",
     L"    （外部格式：可选文件或文件夹，双击试听，导出 WAV 另存）",
     L"打开文件夹…",
+    L"循环导出",
+    L"按循环点循环导出（次数 0 = 只导出一次）",
+    L"次数：",
 };
 
 const wchar_t* kEn[] = {
@@ -199,7 +202,7 @@ const wchar_t* kEn[] = {
     L"Track",
     L"Samples",
     L"Loop start",
-    L"Loop body",
+    L"Loop length",
     L"Loop start:",
     L"Loop end:",
     L"Save loop",
@@ -230,7 +233,7 @@ const wchar_t* kEn[] = {
     L"Loop end",
     L"Start/end accept samples, seconds or 0:01.714",
     L"Loop staged: %ls - %ls (applied when you save)",
-    L"Intro %ls (%u samples) - loop body %ls (%u samples) - start/end accept samples, seconds or 0:01.714",
+    L"Intro %ls (%ls s / %u samples) - loop length %ls (%ls s / %u samples)",
     L"Follow loop points",
     L"Loop at the sample's loop points",
     L"No loop points (%u samples, plays once) - fill in start/end below to create one",
@@ -266,6 +269,9 @@ const wchar_t* kEn[] = {
     L"%d audio file(s) scanned",
     L"    (Other formats: open a file or a folder; double-click to listen, export to WAV)",
     L"Open folder…",
+    L"Loop export",
+    L"Repeat the loop body while exporting (0 = export once)",
+    L"Times:",
 };
 
 const wchar_t* kJa[] = {
@@ -326,7 +332,7 @@ const wchar_t* kJa[] = {
     L"トラック",
     L"サンプル数",
     L"ループ開始",
-    L"ループ本体",
+    L"ループ長",
     L"ループ開始：",
     L"ループ終了：",
     L"ループを保存",
@@ -357,7 +363,7 @@ const wchar_t* kJa[] = {
     L"ループ終点",
     L"開始/終点はサンプル数・秒・0:01.714 で入力できます",
     L"ループ点を保留しました：%ls − %ls（保存時に書き込み）",
-    L"イントロ %ls（%u サンプル）・ループ本体 %ls（%u サンプル）・開始/終点はサンプル数/秒/0:01.714 で入力",
+    L"イントロ %ls（%ls 秒 / %u サンプル）・ループ長 %ls（%ls 秒 / %u サンプル）",
     L"ループ位置に従って再生",
     L"ループ位置で繰り返す",
     L"ループ位置なし（%u サンプル・1 回再生）— 下の開始/終了で作成できます",
@@ -393,6 +399,9 @@ const wchar_t* kJa[] = {
     L"%d 個の音声ファイルを検出",
     L"    （その他形式：ファイルまたはフォルダーを開き、ダブルクリックで試聴、WAV で書き出し）",
     L"フォルダーを開く…",
+    L"ループ書き出し",
+    L"ループ区間を繰り返して書き出します（0 = 1 回だけ）",
+    L"回数：",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");

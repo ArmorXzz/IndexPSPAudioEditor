@@ -731,6 +731,94 @@ bool Psbgm::decode_wav(int index, const Decoder& dec, const std::string& out_wav
     return true;
 }
 
+namespace {
+
+// Slices a 16-bit PCM WAV: intro + loop body * loops + tail.  Sample indices are
+// PCM frames (per channel); the result keeps the channel layout of the decoder
+// output, so a stereo ATRAC3+ track stays stereo.
+bool splice_wav_loop(const std::string& in_path, const std::string& out_path,
+                     std::uint32_t loop_start, std::uint32_t loop_end_incl, int loops,
+                     std::string* err) {
+    std::vector<std::uint8_t> src;
+    if (!read_file_bytes(in_path, &src) || src.size() < 44) {
+        if (err) *err = "cannot read " + in_path;
+        return false;
+    }
+    if (std::memcmp(src.data(), "RIFF", 4) != 0 || std::memcmp(src.data() + 8, "WAVE", 4) != 0) {
+        if (err) *err = "not a RIFF/WAVE file: " + in_path;
+        return false;
+    }
+    std::uint32_t channels = 0, bits = 0, data_at = 0, data_len = 0;
+    for (std::size_t p = 12; p + 8 <= src.size();) {
+        const std::uint32_t len = rd32(src.data() + p + 4);
+        if (std::memcmp(src.data() + p, "fmt ", 4) == 0 && len >= 16 && p + 24 <= src.size()) {
+            channels = rd16(src.data() + p + 10);
+            bits = rd16(src.data() + p + 22);
+        } else if (std::memcmp(src.data() + p, "data", 4) == 0) {
+            data_at = (std::uint32_t)(p + 8);
+            data_len = len;
+            if ((std::size_t)data_at + data_len > src.size())
+                data_len = (std::uint32_t)(src.size() - data_at);
+            break;
+        }
+        p += 8 + (std::size_t)len + (len & 1);
+    }
+    if (!data_at || channels == 0 || bits != 16) {
+        if (err) *err = "unsupported WAV layout (need 16-bit PCM): " + in_path;
+        return false;
+    }
+    const std::uint32_t block = channels * 2u;
+    const std::uint32_t frames = data_len / block;
+    std::uint32_t b = loop_start;
+    std::uint32_t e = loop_end_incl + 1u;  // exclusive
+    if (b >= frames || e > frames || b >= e) {
+        if (err) *err = "loop points outside the decoded audio";
+        return false;
+    }
+    std::vector<std::uint8_t> body;
+    body.reserve((std::size_t)data_len + (std::size_t)(e - b) * block * (std::size_t)loops);
+    body.insert(body.end(), src.begin() + data_at, src.begin() + data_at + (std::size_t)b * block);
+    for (int k = 0; k < loops; ++k) {
+        body.insert(body.end(), src.begin() + data_at + (std::size_t)b * block,
+                    src.begin() + data_at + (std::size_t)e * block);
+    }
+    body.insert(body.end(), src.begin() + data_at + (std::size_t)e * block,
+                src.begin() + data_at + data_len);
+
+    std::vector<std::uint8_t> out;
+    out.insert(out.end(), src.begin(), src.begin() + data_at);
+    out.insert(out.end(), body.begin(), body.end());
+    out.insert(out.end(), src.begin() + data_at + data_len, src.end());
+    put32(out, 4, (std::uint32_t)(out.size() - 8));
+    put32(out, (std::size_t)data_at - 4, (std::uint32_t)body.size());
+    if (!write_file_bytes(out_path, out)) {
+        if (err) *err = "cannot write " + out_path;
+        return false;
+    }
+    return true;
+}
+
+}  // namespace
+
+bool Psbgm::decode_wav_looped(int index, const Decoder& dec, const std::string& out_wav,
+                              int loops, std::string* err) const {
+    const BgmTrack* t = track(index);
+    if (!t) {
+        if (err) *err = "track not found";
+        return false;
+    }
+    if (loops <= 0 || !t->has_smpl) return decode_wav(index, dec, out_wav, err);
+    const std::string tmp = out_wav + ".loop.tmp.wav";
+    if (!decode_wav(index, dec, tmp, err)) return false;
+    std::string e;
+    const bool ok = splice_wav_loop(tmp, out_wav, t->music_loop_start(), t->music_loop_end(),
+                                    loops, &e);
+    std::remove(tmp.c_str());
+    DeleteFileW(utf8_to_wide(tmp).c_str());
+    if (!ok && err) *err = e;
+    return ok;
+}
+
 bool Psbgm::decode_file(const std::string& src, const Decoder& dec, const std::string& out_wav,
                         std::string* err) {
     if (!dec.ok()) {

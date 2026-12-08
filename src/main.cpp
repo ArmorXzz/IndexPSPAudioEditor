@@ -32,7 +32,8 @@ void usage(const char* prog) {
         "PSPSND commands:\n"
         "  check                            structural report (JSON)\n"
         "  list [--seg N]                   list sections / samples\n"
-        "  dump --seg N --idx N -o OUT.wav  export sample as WAV\n"
+        "  dump --seg N --idx N -o OUT.wav [--loop N]\n"
+        "                                   export a sample as WAV (--loop repeats the loop)\n"
         "  repl --seg N --idx N (--wav IN.wav | --silence) [--keep-rate] [-o OUT.BIN]\n"
         "                                   replace sample; rebuilds the index when the\n"
         "                                   new data differs in length (--same = in place,\n"
@@ -47,7 +48,8 @@ void usage(const char* prog) {
         "  bgmcheck                         structural report of all tracks\n"
         "  bgmlist [--json]                 track table (rate, length, loop points)\n"
         "  bgmextract --idx N -o OUT.at3    export the track's RIFF/WAVE image\n"
-        "  bgmwav --idx N -o OUT.wav [--decoder PATH]\n"
+        "  bgmwav --idx N -o OUT.wav [--decoder PATH] [--loop N]\n"
+        "                                   (--loop repeats the loop body N times)\n"
         "                                   decode a track to WAV (built-in decoder)\n"
         "  bgmloop --idx N --start S --end E -o OUT.BIN\n"
         "                                   set loop points (music samples, 0 based)\n"
@@ -206,8 +208,9 @@ int run_bgm(const std::string& file, const std::string& cmd, int argc, char** ar
     }
 
     if (cmd == "bgmextract" || cmd == "bgmwav") {
-        int idx = -1;
+        int idx = -1, loops = 0;
         std::string out;
+        opt_int(argc, argv, "--loop", &loops);
         if (!opt_int(argc, argv, "--idx", &idx) || !opt(argc, argv, "-o", &out)) {
             usage(argv[0]);
             return 2;
@@ -237,8 +240,11 @@ int run_bgm(const std::string& file, const std::string& cmd, int argc, char** ar
             if (!dec.ok()) {
                 return fail("no ATRAC3+ decoder found (pass --decoder PATH to ffmpeg.exe or at3tool.exe)");
             }
-            if (!bgm.decode_wav(idx, dec, out, &err)) return fail(err);
-            std::printf("wrote %s (decoded with %s)\n", out.c_str(), dec.path.c_str());
+            if (!(loops > 0 ? bgm.decode_wav_looped(idx, dec, out, loops, &err)
+                            : bgm.decode_wav(idx, dec, out, &err)))
+                return fail(err);
+            std::printf("wrote %s (decoded with %s)%s\n", out.c_str(), dec.path.c_str(),
+                        loops > 0 ? "  loop repeated" : "");
             return 0;
         }
         if (ff.empty()) return fail("--decoder needs a path");
@@ -704,17 +710,20 @@ int main(int argc, char** argv) {
     }
 
     if (cmd == "dump") {
-        int seg = -1, idx = -1;
+        int seg = -1, idx = -1, loops = 0;
         std::string out;
         if (!opt_int(argc, argv, "--seg", &seg) || !opt_int(argc, argv, "--idx", &idx) ||
             !opt(argc, argv, "-o", &out)) {
             usage(argv[0]);
             return 2;
         }
+        opt_int(argc, argv, "--loop", &loops);
         std::size_t n = 0;
-        if (!ps.extract_wav(seg, idx, out, &n, &err)) return fail(err);
-        std::printf("wrote %s  %zu samples  %u Hz\n", out.c_str(), n,
-                    ps.find(seg, idx)->rate);
+        if (!(loops > 0 ? ps.extract_wav_looped(seg, idx, out, loops, &n, &err)
+                        : ps.extract_wav(seg, idx, out, &n, &err)))
+            return fail(err);
+        std::printf("wrote %s  %zu samples  %u Hz%s\n", out.c_str(), n, ps.find(seg, idx)->rate,
+                    loops > 0 ? "  loop repeated" : "");
         return 0;
     }
 
