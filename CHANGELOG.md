@@ -1,3 +1,28 @@
+## v0.13.1
+
+### Native "Other formats" tab
+
+The third page that the browser build had is now part of the native window, so
+nothing that the web UI could do is missing from the C++ build any more.
+
+* New tab `Other` (id 1042) next to PSPSND and PSPBGM; each page keeps its own
+  document, selection and staged edits.
+* `Open…` on that page browses for a **folder**; files are scanned recursively and
+  listed with name / format / rate / channels / bits / duration.
+  A directory can also be passed on the command line
+  (`indexpspaudio-gui.exe "D:\\music\\se"`), which is what `--uiprobe` and
+  `--shot` use for automated checks.
+* Play/listen: plain WAV and YuzuSoft `.vaw` (64 byte letterhead + RIFF/WAVE) are
+  copied; everything else is decoded by the embedded FFmpeg build.
+* `Export WAV…` writes a normal WAV and never modifies the source.
+* The page is read-only, so notes, marks, Apply, Save and the append/rate row are
+  hidden there.
+* `-lshell32` added for `SHBrowseForFolderW` (MinGW, MSVC and CMake).
+* New strings: `S_TAB_OTHER`, `S_COL_NAME`, `S_COL_FORMAT`, `S_COL_CH`,
+  `S_COL_BITS`, `S_ST_SCANNED`, `S_NOTE_HINT_OTHER` (124 ids, 3 languages).
+* Screenshots `docs/img/gui_other_{en,zh,ja}.png` and a rewritten "Other formats"
+  section in all three READMEs.
+
 ## v0.13.0 - 2026-12-08
 
 Native-only build: the HTML front-end is gone, the Win32 player is the only UI.

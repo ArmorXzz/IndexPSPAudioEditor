@@ -19,6 +19,7 @@
 #define NOMINMAX
 #endif
 #include <windows.h>
+#include <shlobj.h>
 #include <windowsx.h>
 #include <commctrl.h>
 #include <mmsystem.h>
@@ -37,6 +38,7 @@
 #include "marks.hpp"
 #include "notes.hpp"
 #include "audio_out.hpp"
+#include "audio_other.hpp"
 #include "pspsnd.hpp"
 #include "ui_font.hpp"
 
@@ -52,7 +54,7 @@ using ipsaudio::logf;
 
 namespace {
 
-enum Kind { KIND_NONE = 0, KIND_SND = 1, KIND_BGM = 2 };
+enum Kind { KIND_NONE = 0, KIND_SND = 1, KIND_BGM = 2, KIND_OTHER = 3 };
 
 HWND g_hwnd = nullptr;
 HWND g_list = nullptr;
@@ -74,6 +76,7 @@ bool g_loopPlay = true;   // "follow the loop points" checkbox
 Kind g_kind = KIND_NONE;
 Pspsnd g_ps;
 Psbgm g_bg;
+ipsaudio::OtherScan g_other;   // "Other" page: a scanned file/folder
 Notes g_notes;
 std::vector<std::pair<int, int>> g_rows;  // (segment|track, sample index or -1)
 std::vector<char> g_playBuf;              // must stay alive while playing
@@ -138,9 +141,9 @@ bool g_dragging = false;
 
 // ---- tabs: the PSPSND page and the PSPBGM page hold independent documents
 int g_tab = 0;  // 0 = PSPSND page, 1 = PSPBGM page
-Kind g_kind_snd = KIND_NONE, g_kind_bgm = KIND_NONE;
-std::vector<std::pair<int, int>> g_rows_snd, g_rows_bgm;
-std::set<std::pair<int, int>> g_applied, g_applied_snd, g_applied_bgm;
+Kind g_kind_snd = KIND_NONE, g_kind_bgm = KIND_NONE, g_kind_other = KIND_NONE;
+std::vector<std::pair<int, int>> g_rows_snd, g_rows_bgm, g_rows_other;
+std::set<std::pair<int, int>> g_applied, g_applied_snd, g_applied_bgm, g_applied_other;
 ipsaudio::Marks g_marks;
 int g_markRow = -1;
 const COLORREF kRed = RGB(0xE5, 0x48, 0x4D);
@@ -213,7 +216,7 @@ void paint_button(const DRAWITEMSTRUCT* d) {
     RECT r = d->rcItem;
     wchar_t text[128] = L"";
     GetWindowTextW(d->hwndItem, text, 128);
-    const bool tabBtn = (d->CtlID == 1040 || d->CtlID == 1041);
+    const bool tabBtn = (d->CtlID == 1040 || d->CtlID == 1041 || d->CtlID == 1042);
     const bool primary = (d->CtlID == 1002);
     const bool pressed = (d->itemState & ODS_SELECTED) != 0;
     const bool disabled = (d->itemState & ODS_DISABLED) != 0;
@@ -222,7 +225,7 @@ void paint_button(const DRAWITEMSTRUCT* d) {
     COLORREF fg = primary ? RGB(255, 255, 255) : kText;
     COLORREF border = primary ? kAccent : kLine;
     if (tabBtn) {
-        const bool activeTab = (d->CtlID == 1040) == (g_tab == 0);
+        const bool activeTab = ((d->CtlID == 1040) ? 0 : (d->CtlID == 1041) ? 1 : 2) == g_tab;
         bg = activeTab ? kAccentSoft : kCard;
         fg = activeTab ? kAccent : kMuted;
         border = activeTab ? kAccentSoft : kLine;
@@ -612,6 +615,23 @@ bool load_wav16(const std::wstring& path, ipsaudio::AudioClip* clip, std::string
 void rebuildColumns() {
     while (ListView_DeleteColumn(g_list, 0)) {
     }
+    if (g_kind == KIND_OTHER) {
+        const wchar_t* names[] = {T(ipsaudio::S_COL_ORD),    T(ipsaudio::S_COL_NAME),
+                                  T(ipsaudio::S_COL_FORMAT), T(ipsaudio::S_COL_RATE),
+                                  T(ipsaudio::S_COL_CH),     T(ipsaudio::S_COL_BITS),
+                                  T(ipsaudio::S_COL_DUR),    T(ipsaudio::S_COL_STATE)};
+        const int widths[] = {52, 330, 74, 88, 56, 56, 92, 40};
+        g_numCols = 8;
+        g_colW.assign(widths, widths + g_numCols);
+        for (int i = 0; i < g_numCols; ++i) {
+            LVCOLUMNW c{};
+            c.mask = LVCF_TEXT | LVCF_WIDTH;
+            c.pszText = (LPWSTR)names[i];
+            c.cx = widths[i];
+            ListView_InsertColumn(g_list, i, &c);
+        }
+        return;
+    }
     if (g_kind == KIND_BGM) {
         const wchar_t* names[] = {T(ipsaudio::S_COL_ORD),      T(ipsaudio::S_COL_TRACK),
                                   T(ipsaudio::S_COL_RATE),     T(ipsaudio::S_COL_DUR),
@@ -769,7 +789,7 @@ void updateEditors(bool forceRow) {
     const bool has = row >= 0 && row < (int)g_rows.size();
     if (has) {
         const int a = g_rows[row].first, b = g_rows[row].second;
-        g_selKind = (g_kind == KIND_BGM) ? "bgm" : "pspsnd";
+        g_selKind = (g_kind == KIND_OTHER) ? "" : ((g_kind == KIND_BGM) ? "bgm" : "pspsnd");
         g_selA = a;
         g_selB = b;
         g_selNote = g_notes.get(g_selKind.c_str(), a, b);
@@ -846,7 +866,33 @@ void fillList() {
     }
     SendMessageW(g_list, WM_SETREDRAW, FALSE, 0);
 
-    if (g_kind == KIND_SND) {
+    if (g_kind == KIND_OTHER) {
+        const auto& ents = g_other.entries;
+        for (size_t row = 0; row < ents.size(); ++row) {
+            const ipsaudio::OtherEntry& e = ents[row];
+            std::wstring ord = std::to_wstring(row + 1);
+            std::wstring name = widen(e.name);
+            std::wstring fmt = widen(e.kind_name);
+            std::wstring rate = e.rate ? std::to_wstring(e.rate) : std::wstring(L"-");
+            std::wstring ch = e.channels ? std::to_wstring(e.channels) : std::wstring(L"-");
+            std::wstring bits = e.bits ? std::to_wstring(e.bits) : std::wstring(L"-");
+            wchar_t dbuf[32];
+            if (e.duration > 0.0) swprintf(dbuf, 32, L"%.2f", e.duration);
+            else wcscpy(dbuf, L"-");
+            LVITEMW it{};
+            it.mask = LVIF_TEXT;
+            it.iItem = (int)row;
+            it.pszText = &ord[0];
+            int i = (int)SendMessageW(g_list, LVM_INSERTITEMW, 0, (LPARAM)&it);
+            ListView_SetItemText(g_list, i, 1, &name[0]);
+            ListView_SetItemText(g_list, i, 2, &fmt[0]);
+            ListView_SetItemText(g_list, i, 3, &rate[0]);
+            ListView_SetItemText(g_list, i, 4, &ch[0]);
+            ListView_SetItemText(g_list, i, 5, &bits[0]);
+            ListView_SetItemText(g_list, i, 6, dbuf);
+            g_rows.emplace_back((int)row, 0);
+        }
+    } else if (g_kind == KIND_SND) {
         int row = 0;
         for (const auto& sec : g_ps.sections) {
             for (const auto& s : sec.samples) {
@@ -927,7 +973,10 @@ void fillList() {
     SendMessageW(g_list, WM_SETREDRAW, TRUE, 0);
 
     wchar_t hint[700];
-    if (g_kind == KIND_BGM) {
+    if (g_kind == KIND_OTHER) {
+        swprintf(hint, 700, L"%ls%ls", widen(g_other.root).c_str(),
+                 T(ipsaudio::S_NOTE_HINT_OTHER));
+    } else if (g_kind == KIND_BGM) {
         swprintf(hint, 700, T(ipsaudio::S_NOTE_HINT_BGM), (int)g_bg.count());
     } else {
         swprintf(hint, 700, T(ipsaudio::S_NOTE_HINT), widen(g_ps.path).c_str());
@@ -936,7 +985,9 @@ void fillList() {
 
     const size_t pend = pendingCount();
     wchar_t st[300];
-    if (g_kind == KIND_BGM) {
+    if (g_kind == KIND_OTHER) {
+        swprintf(st, 300, T(ipsaudio::S_ST_SCANNED), (int)g_other.entries.size());
+    } else if (g_kind == KIND_BGM) {
         swprintf(st, 300, T(ipsaudio::S_ST_TRACKS), (int)g_bg.count());
     } else {
         auto rep = g_ps.check();
@@ -969,10 +1020,12 @@ const char* kind_key() { return g_tab == 0 ? "pspsnd" : "bgm"; }
 std::string current_path() {
     if (g_kind == KIND_BGM) return g_bg.path();
     if (g_kind == KIND_SND) return g_ps.path;
+    if (g_kind == KIND_OTHER) return g_other.root;
     return std::string();
 }
 
 bool row_modified(int a, int b) {
+    if (g_kind == KIND_OTHER) return false;
     if (g_kind == KIND_BGM) return g_bg.staged(a);
     if (g_kind == KIND_SND) return g_ps.staged(a, b);
     return false;
@@ -988,15 +1041,19 @@ void switchTab(int tab) {
         g_kind_snd = g_kind;
         g_rows_snd = g_rows;
         g_applied_snd = g_applied;
-    } else {
+    } else if (g_tab == 1) {
         g_kind_bgm = g_kind;
         g_rows_bgm = g_rows;
         g_applied_bgm = g_applied;
+    } else {
+        g_kind_other = g_kind;
+        g_rows_other = g_rows;
+        g_applied_other = g_applied;
     }
     g_tab = tab;
-    g_kind = (tab == 0) ? g_kind_snd : g_kind_bgm;
-    g_rows = (tab == 0) ? g_rows_snd : g_rows_bgm;
-    g_applied = (tab == 0) ? g_applied_snd : g_applied_bgm;
+    g_kind = (tab == 0) ? g_kind_snd : (tab == 1 ? g_kind_bgm : g_kind_other);
+    g_rows = (tab == 0) ? g_rows_snd : (tab == 1 ? g_rows_bgm : g_rows_other);
+    g_applied = (tab == 0) ? g_applied_snd : (tab == 1 ? g_applied_bgm : g_applied_other);
     g_marks = ipsaudio::Marks();
     g_notes = Notes();
     const std::string p = current_path();
@@ -1066,7 +1123,7 @@ void layout(HWND hwnd) {
     // ---- tab row: the PSPSND page and the PSPBGM page
     const int tabH = rowHeight() + 8;
     int tx = pad;
-    for (int id : {1040, 1041}) {
+    for (int id : {1040, 1041, 1042}) {
         HWND b = GetDlgItem(hwnd, id);
         if (!b) continue;
         MoveWindow(b, tx, pad, 108, tabH, TRUE);
@@ -1160,6 +1217,40 @@ void closeCurrent() {
 }
 
 void doOpen(HWND hwnd) {
+    if (g_tab == 2) {
+        // Other page: browse for a folder (game audio banks are folder-shaped).
+        BROWSEINFOW bi{};
+        bi.hwndOwner = hwnd;
+        bi.lpszTitle = T(ipsaudio::S_OPEN);
+        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
+        LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+        if (!pidl) return;
+        wchar_t dir[MAX_PATH] = L"";
+        SHGetPathFromIDListW(pidl, dir);
+        CoTaskMemFree(pidl);
+        if (!dir[0]) return;
+        ipsaudio::OtherScan scan;
+        std::string err;
+        closeCurrent();
+        logf("gui: other scan '%s'", narrow(dir).c_str());
+        if (!ipsaudio::other_scan(narrow(dir), &scan, &err)) {
+            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_OPENFAIL), MB_ICONERROR);
+            return;
+        }
+        g_other = scan;
+        g_kind = KIND_OTHER;
+        g_kind_other = KIND_OTHER;
+        g_tab = 2;
+        g_rows.clear();
+        g_rows_other.clear();
+        g_applied.clear();
+        g_applied_other.clear();
+        applyKindLabels(hwnd);
+        layout(hwnd);
+        fillList();
+        logf("gui: other scanned %zu file(s)", g_other.entries.size());
+        return;
+    }
     wchar_t file[MAX_PATH] = L"";
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
@@ -1434,6 +1525,37 @@ void doPlay(HWND hwnd) {
         setStatus(st);
         return;
     }
+    if (g_kind == KIND_OTHER) {
+        const int ei = g_rows[r].first;
+        if (ei < 0 || ei >= (int)g_other.entries.size()) return;
+        const ipsaudio::OtherEntry& e = g_other.entries[ei];
+        g_playFile = scratch_path(L"ipsaudio_other.wav");
+        bool ok = false;
+        if (e.direct_wav) {
+            ok = ipsaudio::other_export(e, narrow(g_playFile), &err);
+        } else {
+            const ipsaudio::Psbgm::Decoder dec = ensureDecoder(hwnd, true);
+            if (!dec.ok()) return;
+            ok = ipsaudio::other_decode(e, dec, narrow(g_playFile), &err);
+        }
+        if (!ok) {
+            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
+            return;
+        }
+        if (!load_wav16(g_playFile, &clip, &err)) {
+            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
+            return;
+        }
+        if (!ipsaudio::ao_play(clip, &err)) {
+            logf("play(other %d): %s", ei, err.c_str());
+            setStatus(T(ipsaudio::S_ST_PLAYFAIL));
+            return;
+        }
+        syncTransport(clip.frames, clip.rate, false, 0, 0);
+        swprintf(st, 300, L"%ls  %s", T(ipsaudio::S_PLAY), widen(e.name).c_str());
+        setStatus(st);
+        return;
+    }
     const Sample* s = g_ps.find(g_rows[r].first, g_rows[r].second);
     if (!s) return;
     std::vector<uint8_t> frames;
@@ -1540,6 +1662,41 @@ void doExportWav(HWND hwnd) {
         MessageBoxW(hwnd, T(ipsaudio::S_SELECT_FIRST), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
         return;
     }
+    std::string err;
+    if (g_kind == KIND_OTHER) {
+        const int ei = g_rows[r].first;
+        if (ei < 0 || ei >= (int)g_other.entries.size()) return;
+        const ipsaudio::OtherEntry& e = g_other.entries[ei];
+        wchar_t file[MAX_PATH];
+        std::wstring base = widen(e.name);
+        const size_t dot = base.find_last_of(L'.');
+        if (dot != std::wstring::npos) base = base.substr(0, dot);
+        swprintf(file, MAX_PATH, L"%ls.wav", base.c_str());
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = filter_wav();
+        ofn.lpstrFile = file;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.lpstrDefExt = L"wav";
+        if (!GetSaveFileNameW(&ofn)) return;
+        bool ok = false;
+        if (e.direct_wav) {
+            ok = ipsaudio::other_export(e, narrow(file), &err);
+        } else {
+            const ipsaudio::Psbgm::Decoder d2 = ensureDecoder(hwnd, true);
+            if (!d2.ok()) return;
+            ok = ipsaudio::other_decode(e, d2, narrow(file), &err);
+        }
+        if (!ok) {
+            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_EXPORTFAIL), MB_ICONERROR);
+            return;
+        }
+        wchar_t st[512];
+        swprintf(st, 512, L"%ls  %ls", T(ipsaudio::S_EXPORT_WAV), file);
+        setStatus(st);
+        return;
+    }
     const ipsaudio::Psbgm::Decoder dec = ensureDecoder(hwnd, true);
     if (!dec.ok()) return;
     wchar_t file[MAX_PATH];
@@ -1552,7 +1709,6 @@ void doExportWav(HWND hwnd) {
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"wav";
     if (!GetSaveFileNameW(&ofn)) return;
-    std::string err;
     if (!g_bg.decode_wav(g_rows[r].first, dec, narrow(file), &err)) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_EXPORTFAIL), MB_ICONERROR);
         return;
@@ -1961,13 +2117,15 @@ HWND makeEdit(HWND hwnd, int id) {
 
 void applyKindLabels(HWND hwnd) {
     const bool bgm = (g_kind == KIND_BGM);
+    const bool hideEdits = (g_kind == KIND_NONE || g_kind == KIND_OTHER);
     SetWindowTextW(GetDlgItem(hwnd, 1040), T(ipsaudio::S_TAB_SND));
     SetWindowTextW(GetDlgItem(hwnd, 1041), T(ipsaudio::S_TAB_BGM));
+    if (HWND t = GetDlgItem(hwnd, 1042)) SetWindowTextW(t, T(ipsaudio::S_TAB_OTHER));
     if (HWND b = GetDlgItem(hwnd, 1013)) {
         SetWindowTextW(b, T(ipsaudio::S_SAVE_EXPORT));
         ShowWindow(b, (g_kind == KIND_NONE) ? SW_HIDE : SW_SHOW);
     }
-    for (int id : {1040, 1041}) {
+    for (int id : {1040, 1041, 1042}) {
         if (HWND b = GetDlgItem(hwnd, id)) InvalidateRect(b, nullptr, TRUE);
     }
     SetWindowTextW(GetDlgItem(hwnd, 1001), T(ipsaudio::S_OPEN));
@@ -1975,17 +2133,31 @@ void applyKindLabels(HWND hwnd) {
     SetWindowTextW(GetDlgItem(hwnd, 1005), T(bgm ? ipsaudio::S_REPLACE_AT3 : ipsaudio::S_REPLACE));
     if (g_loopChk) {
         SetWindowTextW(g_loopChk, T(bgm ? ipsaudio::S_LOOP_PLAY : ipsaudio::S_LOOP_PLAY_SND));
-        ShowWindow(g_loopChk, (g_kind == KIND_NONE) ? SW_HIDE : SW_SHOW);
+        ShowWindow(g_loopChk, hideEdits ? SW_HIDE : SW_SHOW);
     }
     if (g_loopModeChk) {
         SetWindowTextW(g_loopModeChk, T(ipsaudio::S_LOOP_MODE));
-        ShowWindow(g_loopModeChk, (g_kind == KIND_NONE) ? SW_HIDE : SW_SHOW);
+        ShowWindow(g_loopModeChk, hideEdits ? SW_HIDE : SW_SHOW);
+    }
+    if (g_kind == KIND_OTHER) {
+        // Only open / export-WAV / log make sense for an external file listing.
+        for (int id : {1004, 1005, 1014, 1010, 1013, 1011}) {
+            if (HWND b = GetDlgItem(hwnd, id)) ShowWindow(b, SW_HIDE);
+        }
+        if (HWND b = GetDlgItem(hwnd, 1012)) ShowWindow(b, SW_SHOW);
+        for (HWND w : {g_noteLabel, g_noteEdit, GetDlgItem(hwnd, 1021), g_loopInfo, g_rateLabel,
+                       g_rateEdit}) {
+            if (w) ShowWindow(w, SW_HIDE);
+        }
+    } else {
+        if (HWND b = GetDlgItem(hwnd, 1012))
+            ShowWindow(b, (g_kind == KIND_BGM) ? SW_SHOW : SW_HIDE);
     }
     const int showTransport = (g_kind == KIND_NONE) ? SW_HIDE : SW_SHOW;
     for (HWND w : {g_seek, g_timeLabel}) {
         if (w) ShowWindow(w, showTransport);
     }
-    const int showLoop = (g_kind == KIND_NONE) ? SW_HIDE : SW_SHOW;
+    const int showLoop = hideEdits ? SW_HIDE : SW_SHOW;
     for (HWND w : {g_loopStartLabel, g_loopEndLabel, g_loopStartEdit, g_loopEndEdit,
                    GetDlgItem(hwnd, 1025)}) {
         if (w) ShowWindow(w, showLoop);
@@ -2036,6 +2208,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             makeButton(hwnd, 1014, T(ipsaudio::S_APPEND));
             makeButton(hwnd, 1040, T(ipsaudio::S_TAB_SND));
             makeButton(hwnd, 1041, T(ipsaudio::S_TAB_BGM));
+            makeButton(hwnd, 1042, T(ipsaudio::S_TAB_OTHER));
             ShowWindow(GetDlgItem(hwnd, 1013), SW_HIDE);
             ShowWindow(GetDlgItem(hwnd, 1012), SW_HIDE);
             g_langBox = CreateWindowExW(0, L"COMBOBOX", L"",
@@ -2173,9 +2346,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     break;
                 }
                 case 1013: doSave(hwnd); break;
-        case 1014: doAppend(hwnd); break;
+                case 1014: doAppend(hwnd); break;
                 case 1040: switchTab(0); break;
                 case 1041: switchTab(1); break;
+                case 1042: switchTab(2); break;
             }
             return 0;
         case WM_NOTIFY: {
@@ -2367,15 +2541,20 @@ void dumpUi(const wchar_t* file) {
     const char* kind = "?";
     if (g_kind == KIND_SND) kind = "PSPSND";
     if (g_kind == KIND_BGM) kind = "PSPBGM";
+    else if (g_kind == KIND_OTHER) kind = "OTHER";
     std::printf("file   %s\nkind   %s\nrows   %d\n", u8(file).c_str(), kind, (int)g_rows.size());
     {
         wchar_t t1[64] = L"", t2[64] = L"", sv[64] = L"";
         if (HWND b = GetDlgItem(g_hwnd, 1040)) GetWindowTextW(b, t1, 64);
         if (HWND b = GetDlgItem(g_hwnd, 1041)) GetWindowTextW(b, t2, 64);
+    wchar_t t3[64] = L"";
+    if (HWND b = GetDlgItem(g_hwnd, 1042)) GetWindowTextW(b, t3, 64);
         if (HWND b = GetDlgItem(g_hwnd, 1013)) GetWindowTextW(b, sv, 64);
-        std::printf("tab    %d  snd=%d bgm=%d\n", g_tab, (int)g_kind_snd, (int)g_kind_bgm);
-        std::printf("tabs   [%s] active=%d  [%s] active=%d\n", u8(t1).c_str(), g_tab == 0,
-                    u8(t2).c_str(), g_tab == 1);
+        std::printf("tab    %d  snd=%d bgm=%d other=%d\n", g_tab, (int)g_kind_snd,
+                    (int)g_kind_bgm, (int)g_kind_other);
+        std::printf("tabs   [%s] active=%d  [%s] active=%d  [%s] active=%d\n",
+                    u8(t1).c_str(), g_tab == 0, u8(t2).c_str(), g_tab == 1,
+                    u8(t3).c_str(), g_tab == 2);
         std::printf("save   [%s] vis=%d  applied=%d\n", u8(sv).c_str(),
                     (HWND)GetDlgItem(g_hwnd, 1013) ? (int)IsWindowVisible(GetDlgItem(g_hwnd, 1013)) : 0,
                     (int)g_applied.size());
@@ -2484,7 +2663,7 @@ void dumpUi(const wchar_t* file) {
         RECT cr;
         GetClientRect(g_hwnd, &cr);
         std::printf("client %ld x %ld\n", (long)cr.right, (long)cr.bottom);
-        const int probeIds[] = {1001, 1005, 1014, 1010, 1013, 1008, 1029, 1040, 1041};
+        const int probeIds[] = {1001, 1005, 1014, 1010, 1013, 1008, 1029, 1040, 1041, 1042};
         for (int id : probeIds) {
             HWND w = GetDlgItem(g_hwnd, id);
             if (!w) { std::printf("rect %d (none)\n", id); continue; }
@@ -2766,7 +2945,31 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     ShowWindow(hwnd, shotPath.empty() ? show : SW_SHOWNORMAL);
     UpdateWindow(hwnd);
 
+    bool openIsDir = false;
     if (!openPath.empty()) {
+        const DWORD at = GetFileAttributesW(openPath.c_str());
+        openIsDir = at != INVALID_FILE_ATTRIBUTES && (at & FILE_ATTRIBUTE_DIRECTORY);
+    }
+    if (openIsDir) {
+        // A folder given on the command line (or via --uiprobe) opens the Other page.
+        ipsaudio::OtherScan scan;
+        std::string oerr;
+        if (ipsaudio::other_scan(narrow(openPath), &scan, &oerr)) {
+            g_other = scan;
+            g_kind = KIND_OTHER;
+            g_kind_other = KIND_OTHER;
+            g_tab = 2;
+            g_rows.clear();
+            g_rows_other.clear();
+            logf("gui: other scanned %zu file(s) from '%s'", g_other.entries.size(),
+                 narrow(openPath).c_str());
+            layout(hwnd);
+            applyKindLabels(hwnd);
+            fillList();
+        } else {
+            logf("gui: other scan failed: %s", oerr.c_str());
+        }
+    } else if (!openPath.empty()) {
         std::string path = narrow(openPath);
         Kind kind = sniff(path);
         std::string err;

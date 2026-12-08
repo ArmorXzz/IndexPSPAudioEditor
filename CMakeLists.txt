@@ -25,7 +25,7 @@ add_library(ipsaudio_core STATIC
 target_include_directories(ipsaudio_core PUBLIC src)
 # The web UI backend listens on 127.0.0.1 and opens native file pickers.
 if(WIN32)
-  target_link_libraries(ipsaudio_core PUBLIC  comdlg32)
+  target_link_libraries(ipsaudio_core PUBLIC  comdlg32 shell32)
 endif()
 
 # ui_font.cpp is GUI-only (GDI/user32), keep it out of the core library so the
@@ -60,13 +60,13 @@ target_link_libraries(indexpspaudio PRIVATE ipsaudio_core)
 if(WIN32)
   add_executable(indexpspaudio-gui WIN32 src/gui_win32.cpp ${IPSAUDIO_EMBED_RES})
   target_compile_definitions(indexpspaudio-gui PRIVATE IPSAUDIO_GUI UNICODE _UNICODE)
-  target_link_libraries(indexpspaudio-gui PRIVATE ipsaudio_core ipsaudio_ui comctl32 ole32 comdlg32 gdi32 winmm)
+  target_link_libraries(indexpspaudio-gui PRIVATE ipsaudio_core ipsaudio_ui comctl32 ole32 comdlg32 gdi32 winmm shell32)
 endif()
 
 if(WIN32)
   add_executable(gui_smoke tests/gui_smoke.cpp)
   target_compile_definitions(gui_smoke PRIVATE IPSAUDIO_GUI UNICODE _UNICODE)
-  target_link_libraries(gui_smoke PRIVATE ipsaudio_core ipsaudio_ui comctl32 ole32 comdlg32 gdi32 winmm)
+  target_link_libraries(gui_smoke PRIVATE ipsaudio_core ipsaudio_ui comctl32 ole32 comdlg32 gdi32 winmm shell32)
 endif()
 
 enable_testing()

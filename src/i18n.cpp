@@ -131,6 +131,13 @@ const wchar_t* kZh[] = {
     L"采样率",
     L"已追加新条目：段 %d #%d（%u Hz，%zu 字节）",
     L"追加失败",
+    L"外部格式",
+    L"名称",
+    L"格式",
+    L"声道",
+    L"比特",
+    L"已扫描 %d 个音频文件",
+    L"    （外部格式：可选文件或文件夹，双击试听，导出 WAV 另存）",
 };
 
 const wchar_t* kEn[] = {
@@ -250,6 +257,13 @@ const wchar_t* kEn[] = {
     L"Rate",
     L"Added a new entry: segment %d #%d (%u Hz, %zu bytes)",
     L"Append failed",
+    L"Other",
+    L"Name",
+    L"Format",
+    L"Ch",
+    L"Bits",
+    L"%d audio file(s) scanned",
+    L"    (Other formats: open a file or a folder; double-click to listen, export to WAV)",
 };
 
 const wchar_t* kJa[] = {
@@ -369,6 +383,13 @@ const wchar_t* kJa[] = {
     L"サンプルレート",
     L"新しい項目を追加しました：セクション %d #%d（%u Hz、%zu バイト）",
     L"追加に失敗しました",
+    L"その他",
+    L"名前",
+    L"形式",
+    L"ch",
+    L"bit",
+    L"%d 個の音声ファイルを検出",
+    L"    （その他形式：ファイルまたはフォルダーを開き、ダブルクリックで試聴、WAV で書き出し）",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");

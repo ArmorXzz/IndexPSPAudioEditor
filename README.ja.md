@@ -141,13 +141,20 @@ indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
 
 ## その他の形式
 
-**その他**タブはコンテナとは無関係です。単一ファイルまたはフォルダ全体を開くと、
-認識できる音声ファイルを一覧表示します（WAV、VAW、OGG、MP3、FLAC、M4A/AAC、
-WMA、AIFF、AU、CAF、ADX、VAG、HCA、TTA、APE、WV、DSF、生の PS-ADPCM）。
-デコードは内蔵 FFmpeg（26 demuxer）が行い、`その他 → WAV を書き出す` は
-WAV を書き出すだけで元ファイルは変更しません。Falcom / YuzuSoft 系の `.vaw` は
-64 バイトの ASCII 説明（`IF PACKTYPE==0 CUT THIS 64 BYTE THEN REMAKE WAV`）
-＋ 完全な RIFF/WAVE なので、その 64 バイトを読み飛ばすだけです。
+**その他** はメインウィンドウの 3 番目のタブです（PSPSND / PSPBGM と並びます）。
+このページの `開く…` はフォルダーを選択するダイアログを開きます（コマンドラインで
+ディレクトリを渡すこともできます: `indexpspaudio-gui.exe "D:\music\se"`）。
+再帰的に走査し、名前・形式・サンプリングレート・チャンネル・ビット深度・長さを一覧表示します。
+
+ダブルクリックまたは `再生` で試聴できます。WAV と YuzuSoft 形式の `.vaw`
+（64 バイトの ASCII ヘッダー + 完全な RIFF/WAVE）はそのまま取り出し、それ以外は
+同梱の FFmpeg（26 個のデマルチプレクサ: OGG / MP3 / FLAC / M4A/AAC / WMA / AIFF /
+AU / CAF / ADX / VAG / HCA / TTA / APE / WV / DSF / 生 PS-ADPCM など）でデコードします。
+`WAV を書き出し…` は通常の WAV として保存し、元ファイルは変更しません。
+
+このページは読み取り専用です（再構築するコンテナーがないため、メモ・マーク・適用・保存は非表示）。
+
+![その他の形式ページ](docs/img/gui_other_ja.png)
 
 ## 動作要件
 

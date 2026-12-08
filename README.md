@@ -158,15 +158,22 @@ indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
 
 ## Other formats
 
-The **Other** tab has nothing to do with the containers: you can open a single
-file or a whole folder and it will list every audio file it recognises (WAV,
-VAW, OGG, MP3, FLAC, M4A/AAC, WMA, AIFF, AU, CAF, ADX, VAG, HCA, TTA, APE, WV,
-DSF, plus raw PS-ADPCM).  Files are decoded by the embedded FFmpeg build
-(26 demuxers), and `Other -> Export WAV` writes a plain WAV without touching the
-source.  Nihon Falcom / YuzuSoft style `.vaw` files are handled natively: the
-format is a 64 byte ASCII letterhead (`IF PACKTYPE==0 CUT THIS 64 BYTE THEN
-REMAKE WAV`) followed by a complete RIFF/WAVE, so the editor simply strips
-those 64 bytes.
+The **Other** tab is the third page of the main window (next to PSPSND and
+PSPBGM).  `Open…` on that page browses for a folder (or you can pass one on the
+command line: `indexpspaudio-gui.exe "D:\music\se"`); every audio file found
+under it is listed with name, format, sample rate, channels, bit depth and
+duration.
+
+Double-click / `Play` listens to the selected file: plain WAV and YuzuSoft-style
+`.vaw` (a 64 byte ASCII letterhead followed by a complete RIFF/WAVE) are copied,
+everything else goes through the embedded FFmpeg build (26 demuxers: OGG, MP3,
+FLAC, M4A/AAC, WMA, AIFF, AU, CAF, ADX, VAG, HCA, TTA, APE, WV, DSF, raw
+PS-ADPCM, ...).  `Export WAV…` writes a plain WAV and never touches the source.
+
+This page is read-only on purpose: there is no container to rebuild, so notes,
+marks, Apply and Save are hidden.
+
+![Other formats page](docs/img/gui_other_en.png)
 
 ## Requirements
 

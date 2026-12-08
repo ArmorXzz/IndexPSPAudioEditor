@@ -126,6 +126,13 @@ enum StrId {
     S_RATE,
     S_ST_APPENDED,
     S_TITLE_APPENDFAIL,
+    S_TAB_OTHER,
+    S_COL_NAME,
+    S_COL_FORMAT,
+    S_COL_CH,
+    S_COL_BITS,
+    S_ST_SCANNED,
+    S_NOTE_HINT_OTHER,
     S_COUNT
 };
 

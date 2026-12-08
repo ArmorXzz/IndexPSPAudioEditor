@@ -137,13 +137,18 @@ indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
 
 ## 其他格式
 
-**其他**页签与容器无关：可以打开单个文件或整个文件夹，它会列出所有能识别的
-音频（WAV、VAW、OGG、MP3、FLAC、M4A/AAC、WMA、AIFF、AU、CAF、ADX、VAG、HCA、
-TTA、APE、WV、DSF 以及裸 PS-ADPCM）。解码由内嵌的 FFmpeg 构建（26 个
-demuxer）完成，`其他 → 导出 WAV` 只写出 WAV，不会改动源文件。Falcom /
-YuzuSoft 风格的 `.vaw` 已原生支持：结构是 64 字节 ASCII 说明
-（`IF PACKTYPE==0 CUT THIS 64 BYTE THEN REMAKE WAV`）加完整 RIFF/WAVE，
-编辑器直接跳过这 64 字节即可。
+**外部格式** 是主窗口的第三个页签（与 PSPSND、PSPBGM 并列）。该页的 `打开…`
+用于选择文件夹（也可以在命令行直接传目录：`indexpspaudio-gui.exe "D:\music\se"`），
+递归扫描后按「名称 / 格式 / 采样率 / 声道 / 比特 / 时长」列出全部音频。
+
+双击或点 `播放` 即可试听：纯 WAV 与 YuzuSoft 风格的 `.vaw`（64 字节 ASCII 字母头 +
+完整 RIFF/WAVE）直接取载荷，其余交给内嵌 FFmpeg（26 个解复用器：OGG、MP3、FLAC、
+M4A/AAC、WMA、AIFF、AU、CAF、ADX、VAG、HCA、TTA、APE、WV、DSF、裸 PS-ADPCM…）。
+`导出 WAV…` 另存为普通 WAV，绝不修改源文件。
+
+该页是只读的：没有容器可重建，因此备注、标记、应用与保存按钮都会隐藏。
+
+![外部格式页](docs/img/gui_other_zh.png)
 
 ## 运行要求
 
