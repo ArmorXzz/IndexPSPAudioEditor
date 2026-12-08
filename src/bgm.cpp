@@ -79,6 +79,28 @@ bool read_file_bytes(const std::string& path, std::vector<std::uint8_t>* out) {
     return got == out->size();
 }
 
+// Temporary files live outside the game directory: PSPSND/PSPBGM are often read
+// from a folder the current user cannot write to.
+std::string temp_dir() {
+#ifdef _WIN32
+    wchar_t w[MAX_PATH + 1] = {0};
+    const DWORD n = GetTempPathW(MAX_PATH + 1, w);
+    if (n > 0 && n <= MAX_PATH) {
+        const int need = WideCharToMultiByte(CP_UTF8, 0, w, (int)n, nullptr, 0, nullptr, nullptr);
+        if (need > 0) {
+            std::string out(static_cast<std::size_t>(need), '\0');
+            WideCharToMultiByte(CP_UTF8, 0, w, (int)n, &out[0], need, nullptr, nullptr);
+            while (!out.empty() && (out.back() == '\\' || out.back() == '/')) out.pop_back();
+            if (!out.empty()) return out;
+        }
+    }
+    return ".";
+#else
+    const char* t = std::getenv("TMPDIR");
+    return (t && *t) ? t : "/tmp";
+#endif
+}
+
 bool write_file_bytes(const std::string& path, const std::vector<std::uint8_t>& data) {
 #ifdef _WIN32
     std::wstring w = utf8_to_wide(path);
@@ -98,6 +120,23 @@ bool write_file_bytes(const std::string& path, const std::vector<std::uint8_t>& 
     const bool ok = data.empty() || std::fwrite(data.data(), 1, data.size(), f) == data.size();
     std::fclose(f);
     return ok;
+}
+
+// Pick the first writable scratch directory: %TEMP% may point at a folder this
+// account cannot write to, and the game directory is often read-only.
+std::string choose_temp_dir(const std::string& preferred) {
+    std::vector<std::string> cand;
+    cand.push_back(temp_dir());
+    if (!preferred.empty()) cand.push_back(preferred);
+    cand.push_back(".");
+    for (const std::string& c : cand) {
+        if (c.empty()) continue;
+        const std::string probe = c + "\\__indexpspaudio_probe.tmp";
+        if (!write_file_bytes(probe, std::vector<std::uint8_t>())) continue;
+        std::remove(probe.c_str());
+        return c;
+    }
+    return ".";
 }
 
 #ifdef _WIN32
@@ -127,10 +166,32 @@ bool run_tool(const std::string& exe, const std::vector<std::string>& args, std:
     si.wShowWindow = SW_HIDE;
     PROCESS_INFORMATION pi;
     std::memset(&pi, 0, sizeof(pi));
-    if (!CreateProcessW(utf8_to_wide(exe).c_str(), buf.data(), nullptr, nullptr, FALSE,
-                        CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi)) {
-        if (err) *err = "cannot start " + exe;
-        return false;
+    BOOL started = CreateProcessW(utf8_to_wide(exe).c_str(), buf.data(), nullptr, nullptr, FALSE,
+                                  CREATE_NO_WINDOW, nullptr, nullptr, &si, &pi);
+    if (!started) {
+        // Some environments refuse a direct spawn (sandbox rules, restricted ACLs).
+        // Going through the shell's launcher works there and is otherwise equivalent,
+        // so it is only used as a fallback.
+        std::wstring sh = L"cmd.exe /c \"" + cmd + L"\"";
+        std::vector<wchar_t> buf2(sh.begin(), sh.end());
+        buf2.push_back(L'\0');
+        started = CreateProcessW(nullptr, buf2.data(), nullptr, nullptr, FALSE, CREATE_NO_WINDOW,
+                                 nullptr, nullptr, &si, &pi);
+        if (started) {
+            logf("tool: spawned via cmd.exe fallback: %s", exe.c_str());
+        } else {
+            const DWORD e = GetLastError();
+            wchar_t wm[512];
+            wm[0] = 0;
+            FormatMessageW(FORMAT_MESSAGE_FROM_SYSTEM | FORMAT_MESSAGE_IGNORE_INSERTS, nullptr, e, 0,
+                           wm, 512, nullptr);
+            char mb[1024];
+            std::snprintf(mb, sizeof(mb), "cannot start %s (win32 err %lu: %ls)", exe.c_str(),
+                          static_cast<unsigned long>(e), wm);
+            if (err) *err = mb;
+            logf("tool: %s", mb);
+            return false;
+        }
     }
     WaitForSingleObject(pi.hProcess, INFINITE);
     DWORD code = 1;
@@ -461,7 +522,7 @@ bool Psbgm::append_track(const std::string& wav, std::uint32_t rate, std::int64_
     const std::size_t slash = path_.find_last_of("\\/");
     const std::string dir =
         (slash == std::string::npos) ? std::string() : path_.substr(0, slash + 1);
-    const std::string tmp_wav = dir + "ipsaudio_append.tmp.wav";
+    const std::string tmp_wav = choose_temp_dir("") + "\\indexpspaudio_append.tmp.wav";
     const std::string tmp_at3 = dir + "ipsaudio_append.tmp.at3";
     std::uint32_t frames = 0;
     if (!wav_to_at3_input(wav, rate, tmp_wav, &frames, err)) {
@@ -757,11 +818,6 @@ std::string Psbgm::check() const {
 namespace {
 
 // Directory part of a path (used for scratch files next to the user's data).
-std::string dir_of(const std::string& path) {
-    const std::size_t k = path.find_last_of("\\/");
-    return k == std::string::npos ? std::string(".") : path.substr(0, k);
-}
-
 std::string join_path(const std::string& dir, const char* leaf) {
     if (dir.empty() || dir == ".") return std::string(leaf);
     const char last = dir[dir.size() - 1];
@@ -997,9 +1053,9 @@ bool Psbgm::replace_from_wav(int index, const std::string& wav, const std::strin
         if (err) *err = "at3tool.exe is required to encode ATRAC3plus";
         return false;
     }
-    const std::string dir = dir_of(path_.empty() ? wav : path_);
-    const std::string tmp_wav = join_path(dir, "ipsaudio_encode.tmp.wav");
-    const std::string tmp_at3 = join_path(dir, "ipsaudio_encode.tmp.at3");
+    const std::string tdir = choose_temp_dir("");
+    const std::string tmp_wav = join_path(tdir, "indexpspaudio_encode.tmp.wav");
+    const std::string tmp_at3 = join_path(tdir, "indexpspaudio_encode.tmp.at3");
     std::uint32_t frames = 0;
     if (!wav_to_at3_input(wav, t->rate ? t->rate : 44100, tmp_wav, &frames, err)) return false;
     if (loop_start >= 0 && loop_end > loop_start) {

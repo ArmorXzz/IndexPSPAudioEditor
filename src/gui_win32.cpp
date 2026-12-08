@@ -26,6 +26,7 @@
 #include <mmsystem.h>
 #include <shellapi.h>
 
+#include <algorithm>
 #include <cstring>
 #include <string>
 #include <vector>
@@ -78,6 +79,12 @@ Kind g_kind = KIND_NONE;
 Pspsnd g_ps;
 Psbgm g_bg;
 ipsaudio::OtherScan g_other;   // "Other" page: a scanned file/folder
+
+// "Other" page branch tabs: one button per sub-folder of the scanned folder plus
+// a "parent" button, so a nested bank can be browsed without re-picking.
+const int kBranchBtnBase = 1200;
+const int kBranchBtns = 8;
+std::vector<std::wstring> g_branchTarget;   // folder behind each visible button
 Notes g_notes;
 std::vector<std::pair<int, int>> g_rows;  // (segment|track, sample index or -1)
 std::vector<char> g_playBuf;              // must stay alive while playing
@@ -618,7 +625,6 @@ bool load_wav16(const std::wstring& path, ipsaudio::AudioClip* clip, std::string
         if (err) *err = "wav has no frames";
         return false;
     }
-    const bool is_float = (tag == 3);
     if (!(tag == 1 || tag == 3)) {
         if (err) *err = "wav is neither integer PCM nor IEEE float";
         return false;
@@ -1176,7 +1182,22 @@ void layout(HWND hwnd) {
         MoveWindow(b, tx, pad, 108, tabH, TRUE);
         tx += 108 + gap;
     }
-    const int actionY = pad + tabH + 8;
+    int actionY = pad + tabH + 8;
+    int branchN = 0;
+    for (int i = 0; i < kBranchBtns; ++i) {
+        HWND b = GetDlgItem(hwnd, kBranchBtnBase + i);
+        if (b && IsWindowVisible(b)) ++branchN;
+    }
+    if (branchN > 0) {
+        int bxx = pad;
+        for (int i = 0; i < kBranchBtns; ++i) {
+            HWND b = GetDlgItem(hwnd, kBranchBtnBase + i);
+            if (!b || !IsWindowVisible(b)) continue;
+            MoveWindow(b, bxx, actionY, 132, tabH, TRUE);
+            bxx += 132 + gap;
+        }
+        actionY += tabH + 8;
+    }
 
     // ---- action row
     int bx = pad;
@@ -1315,34 +1336,106 @@ bool pick_folder_classic(HWND owner, std::wstring* out) {
     return true;
 }
 
+std::wstring leaf_name(const std::wstring& dir) {
+    std::wstring s = dir;
+    while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+    const size_t p = s.find_last_of(L"\\/");
+    return (p == std::wstring::npos) ? s : s.substr(p + 1);
+}
+
+std::wstring parent_dir(const std::wstring& dir) {
+    std::wstring s = dir;
+    while (s.size() > 3 && (s.back() == L'\\' || s.back() == L'/')) s.pop_back();
+    const size_t p = s.find_last_of(L"\\/");
+    if (p == std::wstring::npos || p < 2) return std::wstring();
+    std::wstring up = s.substr(0, p);
+    if (up.size() == 2 && up[1] == L':') up += L'\\';
+    return up;
+}
+
+std::vector<std::wstring> list_subdirs(const std::wstring& dir) {
+    std::vector<std::wstring> out;
+    std::wstring pat = dir;
+    if (!pat.empty() && pat.back() != L'\\' && pat.back() != L'/') pat += L'\\';
+    pat += L"*";
+    WIN32_FIND_DATAW fd{};
+    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return out;
+    do {
+        if (!(fd.dwFileAttributes & FILE_ATTRIBUTE_DIRECTORY)) continue;
+        if (!wcscmp(fd.cFileName, L".") || !wcscmp(fd.cFileName, L"..")) continue;
+        std::wstring full = dir;
+        if (!full.empty() && full.back() != L'\\' && full.back() != L'/') full += L'\\';
+        full += fd.cFileName;
+        out.push_back(full);
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(out.begin(), out.end());
+    return out;
+}
+
+// Scans `dir` and makes it the current "Other" page content.
+bool openOtherDir(HWND hwnd, const std::wstring& dir) {
+    ipsaudio::OtherScan scan;
+    std::string err;
+    logf("gui: other scan '%s'", narrow(dir).c_str());
+    if (!ipsaudio::other_scan(narrow(dir), &scan, &err)) {
+        MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_OPENFAIL), MB_ICONERROR);
+        return false;
+    }
+    closeCurrent();
+    g_other = scan;
+    g_kind = KIND_OTHER;
+    g_kind_other = KIND_OTHER;
+    g_tab = 2;
+    g_rows.clear();
+    g_rows_other.clear();
+    g_applied.clear();
+    g_applied_other.clear();
+    applyKindLabels(hwnd);
+    layout(hwnd);
+    fillList();
+    logf("gui: other scanned %zu file(s)", g_other.entries.size());
+    return true;
+}
+
+// Rebuilds the branch tab row from the currently scanned folder.
+void refresh_branches(HWND hwnd) {
+    g_branchTarget.clear();
+    for (int i = 0; i < kBranchBtns; ++i) {
+        if (HWND b = GetDlgItem(hwnd, kBranchBtnBase + i)) ShowWindow(b, SW_HIDE);
+    }
+    if (g_kind != KIND_OTHER || !g_other.is_dir) return;
+    const std::wstring rootW = widen(g_other.root);
+    const std::wstring up = parent_dir(rootW);
+    if (!up.empty()) g_branchTarget.push_back(up);
+    for (const std::wstring& d : list_subdirs(rootW)) {
+        if ((int)g_branchTarget.size() >= kBranchBtns) break;
+        g_branchTarget.push_back(d);
+    }
+    for (size_t i = 0; i < g_branchTarget.size(); ++i) {
+        HWND b = GetDlgItem(hwnd, kBranchBtnBase + (int)i);
+        if (!b) continue;
+        std::wstring label = leaf_name(g_branchTarget[i]);
+        if (label.size() > 15) label = label.substr(0, 14) + L"\u2026";
+        if (i == 0 && !up.empty()) label = L"\u2190 " + label;
+        SetWindowTextW(b, label.c_str());
+        ShowWindow(b, SW_SHOW);
+    }
+    logf("gui: branches %zu", g_branchTarget.size());
+}
+
 void doOpen(HWND hwnd) {
     if (g_tab == 2) {
         // Other page: pick a folder (game audio banks are folder-shaped).
         std::wstring dir;
-        if (!pick_folder(hwnd, &dir) && !pick_folder_classic(hwnd, &dir)) {
+        // The classic shell tree dialog is what the 0.13.0 build used, and it is
+        // the style the user prefers, so try it first.
+        if (!pick_folder_classic(hwnd, &dir) && !pick_folder(hwnd, &dir)) {
             logf("gui: folder picker returned nothing");
             return;
         }
-        ipsaudio::OtherScan scan;
-        std::string err;
-        closeCurrent();
-        logf("gui: other scan '%s'", narrow(dir).c_str());
-        if (!ipsaudio::other_scan(narrow(dir), &scan, &err)) {
-            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_OPENFAIL), MB_ICONERROR);
-            return;
-        }
-        g_other = scan;
-        g_kind = KIND_OTHER;
-        g_kind_other = KIND_OTHER;
-        g_tab = 2;
-        g_rows.clear();
-        g_rows_other.clear();
-        g_applied.clear();
-        g_applied_other.clear();
-        applyKindLabels(hwnd);
-        layout(hwnd);
-        fillList();
-        logf("gui: other scanned %zu file(s)", g_other.entries.size());
+        openOtherDir(hwnd, dir);
         return;
     }
     wchar_t file[MAX_PATH] = L"";
@@ -1569,6 +1662,40 @@ void pushLoopEdgesToEdits() {
     }
 }
 
+// Preview-only conversion for clips above 48 kHz: the PSP banks are all <= 44.1
+// kHz, so nothing meant for the game is touched, but an external 96 kHz file
+// plays without starving the waveOut device.
+void resample_clip(ipsaudio::AudioClip* c, uint32_t target) {
+    if (!c || c->rate <= target || c->channels == 0 || c->pcm.empty()) return;
+    const size_t ch = c->channels;
+    const size_t in_frames = c->pcm.size() / ch;
+    if (in_frames < 2) return;
+    const double step = (double)c->rate / (double)target;
+    const size_t out_frames = (size_t)((double)in_frames / step);
+    if (out_frames < 1) return;
+    std::vector<int16_t> out(out_frames * ch);
+    for (size_t i = 0; i < out_frames; ++i) {
+        const double src = (double)i * step;
+        const size_t i0 = (size_t)src;
+        const size_t i1 = (i0 + 1 < in_frames) ? i0 + 1 : in_frames - 1;
+        const double f = src - (double)i0;
+        for (size_t k = 0; k < ch; ++k) {
+            const double a = c->pcm[i0 * ch + k];
+            const double b = c->pcm[i1 * ch + k];
+            double v = a + (b - a) * f;
+            if (v > 32767.0) v = 32767.0;
+            if (v < -32768.0) v = -32768.0;
+            out[i * ch + k] = (int16_t)(v < 0 ? v - 0.5 : v + 0.5);
+        }
+    }
+    logf("play: resample %u Hz -> %u Hz (%zu -> %zu frames)", (unsigned)c->rate,
+         (unsigned)target, in_frames, out_frames);
+    c->pcm.swap(out);
+    c->rate = target;
+    c->frames = out_frames;
+    c->loop = false;
+}
+
 void doPlay(HWND hwnd) {
     flushNote();
     const int r = selRow();
@@ -1609,6 +1736,7 @@ void doPlay(HWND hwnd) {
             if (clip.loop_end > clip.frames) clip.loop_end = clip.frames;
             if (clip.loop_begin >= clip.loop_end) clip.loop = false;
         }
+        resample_clip(&clip, 48000);
         if (!ipsaudio::ao_play(clip, &err)) {
             logf("play(bgm %d): %s", idx, err.c_str());
             setStatus(T(ipsaudio::S_ST_PLAYFAIL));
@@ -1640,6 +1768,7 @@ void doPlay(HWND hwnd) {
             MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
             return;
         }
+        resample_clip(&clip, 48000);
         if (!ipsaudio::ao_play(clip, &err)) {
             logf("play(other %d): %s", ei, err.c_str());
             setStatus(T(ipsaudio::S_ST_PLAYFAIL));
@@ -2211,52 +2340,75 @@ HWND makeEdit(HWND hwnd, int id) {
 
 void applyKindLabels(HWND hwnd) {
     const bool bgm = (g_kind == KIND_BGM);
-    const bool hideEdits = (g_kind == KIND_NONE || g_kind == KIND_OTHER);
-    SetWindowTextW(GetDlgItem(hwnd, 1040), T(ipsaudio::S_TAB_SND));
-    SetWindowTextW(GetDlgItem(hwnd, 1041), T(ipsaudio::S_TAB_BGM));
-    if (HWND t = GetDlgItem(hwnd, 1042)) SetWindowTextW(t, T(ipsaudio::S_TAB_OTHER));
-    if (HWND b = GetDlgItem(hwnd, 1013)) {
-        SetWindowTextW(b, T(ipsaudio::S_SAVE_EXPORT));
-        ShowWindow(b, (g_kind == KIND_NONE) ? SW_HIDE : SW_SHOW);
-    }
+    const bool snd = (g_kind == KIND_SND);
+    const bool other = (g_kind == KIND_OTHER);
+    const bool loaded = (g_kind != KIND_NONE);
+    auto show = [hwnd](int id, bool on) {
+        if (HWND b = GetDlgItem(hwnd, id)) ShowWindow(b, on ? SW_SHOW : SW_HIDE);
+    };
+    auto label = [hwnd](int id, ipsaudio::StrId str) {
+        if (HWND b = GetDlgItem(hwnd, id)) SetWindowTextW(b, T(str));
+    };
+
+    label(1040, ipsaudio::S_TAB_SND);
+    label(1041, ipsaudio::S_TAB_BGM);
+    label(1042, ipsaudio::S_TAB_OTHER);
     for (int id : {1040, 1041, 1042}) {
         if (HWND b = GetDlgItem(hwnd, id)) InvalidateRect(b, nullptr, TRUE);
     }
-    SetWindowTextW(GetDlgItem(hwnd, 1001),
-                   T((g_tab == 2) ? ipsaudio::S_OPEN_FOLDER : ipsaudio::S_OPEN));
-    SetWindowTextW(GetDlgItem(hwnd, 1004), T(bgm ? ipsaudio::S_EXPORT_AT3 : ipsaudio::S_EXPORT));
-    SetWindowTextW(GetDlgItem(hwnd, 1005), T(bgm ? ipsaudio::S_REPLACE_AT3 : ipsaudio::S_REPLACE));
+
+    label(1001, (g_tab == 2) ? ipsaudio::S_OPEN_FOLDER : ipsaudio::S_OPEN);
+    label(1002, ipsaudio::S_PLAY);
+    label(1003, ipsaudio::S_STOP);
+    label(1004, bgm ? ipsaudio::S_EXPORT_AT3 : ipsaudio::S_EXPORT);
+    label(1005, bgm ? ipsaudio::S_REPLACE_AT3 : ipsaudio::S_REPLACE);
+    label(1008, ipsaudio::S_LOG);
+    label(1010, ipsaudio::S_APPLY);
+    label(1011, ipsaudio::S_REVERT);
+    label(1012, ipsaudio::S_EXPORT_WAV);
+    label(1013, ipsaudio::S_SAVE_EXPORT);
+    label(1014, ipsaudio::S_APPEND);
+    label(1021, ipsaudio::S_NOTE_SAVE);
+    label(1025, ipsaudio::S_LOOP_SAVE);
+
+    // Buttons: every page offers open/play/stop/export-WAV/log; the container
+    // pages additionally get the container-native export, replace, append,
+    // apply, revert and save.
+    show(1001, true);
+    show(1002, true);
+    show(1003, true);
+    show(1008, true);
+    show(1012, loaded);                 // export a plain WAV (works on all pages)
+    show(1004, snd || bgm);
+    show(1005, snd || bgm);
+    show(1014, snd || bgm);
+    show(1010, snd || bgm);
+    show(1011, snd || bgm);
+    show(1013, snd || bgm);        // save+export writes a container file
+
+    // Editors: sidecar note + loop points belong to the container pages.
+    const bool containers = snd || bgm;
     if (g_loopChk) {
         SetWindowTextW(g_loopChk, T(bgm ? ipsaudio::S_LOOP_PLAY : ipsaudio::S_LOOP_PLAY_SND));
-        ShowWindow(g_loopChk, hideEdits ? SW_HIDE : SW_SHOW);
+        ShowWindow(g_loopChk, containers ? SW_SHOW : SW_HIDE);
     }
     if (g_loopModeChk) {
         SetWindowTextW(g_loopModeChk, T(ipsaudio::S_LOOP_MODE));
-        ShowWindow(g_loopModeChk, hideEdits ? SW_HIDE : SW_SHOW);
+        ShowWindow(g_loopModeChk, containers ? SW_SHOW : SW_HIDE);
     }
-    if (g_kind == KIND_OTHER) {
-        // Only open / export-WAV / log make sense for an external file listing.
-        for (int id : {1004, 1005, 1014, 1010, 1013, 1011}) {
-            if (HWND b = GetDlgItem(hwnd, id)) ShowWindow(b, SW_HIDE);
-        }
-        if (HWND b = GetDlgItem(hwnd, 1012)) ShowWindow(b, SW_SHOW);
-        for (HWND w : {g_noteLabel, g_noteEdit, GetDlgItem(hwnd, 1021), g_loopInfo, g_rateLabel,
-                       g_rateEdit}) {
-            if (w) ShowWindow(w, SW_HIDE);
-        }
-    } else {
-        if (HWND b = GetDlgItem(hwnd, 1012))
-            ShowWindow(b, (g_kind == KIND_BGM) ? SW_SHOW : SW_HIDE);
+    for (HWND w : {g_noteLabel, g_noteEdit, GetDlgItem(hwnd, 1021), g_loopInfo,
+                   GetDlgItem(hwnd, 1025), g_loopStartLabel, g_loopEndLabel,
+                   g_loopStartEdit, g_loopEndEdit}) {
+        if (w) ShowWindow(w, containers ? SW_SHOW : SW_HIDE);
     }
-    const int showTransport = (g_kind == KIND_NONE) ? SW_HIDE : SW_SHOW;
+    for (HWND w : {g_rateLabel, g_rateEdit}) {
+        if (w) ShowWindow(w, containers ? SW_SHOW : SW_HIDE);
+    }
     for (HWND w : {g_seek, g_timeLabel}) {
-        if (w) ShowWindow(w, showTransport);
+        if (w) ShowWindow(w, loaded ? SW_SHOW : SW_HIDE);
     }
-    const int showLoop = hideEdits ? SW_HIDE : SW_SHOW;
-    for (HWND w : {g_loopStartLabel, g_loopEndLabel, g_loopStartEdit, g_loopEndEdit,
-                   GetDlgItem(hwnd, 1025)}) {
-        if (w) ShowWindow(w, showLoop);
-    }
+    (void)other;
+    refresh_branches(hwnd);
 }
 
 
@@ -2286,6 +2438,24 @@ void applyLang(HWND hwnd) {
     }
 }
 
+// Space = play/pause toggle, Return = play the selected row. The list view keeps
+// the focus after a click, so the keys are forwarded from here.
+LRESULT CALLBACK list_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp, UINT_PTR,
+                           DWORD_PTR) {
+    if (msg == WM_KEYDOWN) {
+        if (wp == VK_SPACE) {
+            SendMessageW(GetParent(h), WM_COMMAND, 1002, 0);
+            return 0;
+        }
+        if (wp == VK_RETURN) {
+            SendMessageW(GetParent(h), WM_COMMAND, 1032, 0);
+            return 0;
+        }
+    }
+    if (msg == WM_GETDLGCODE) return DLGC_WANTARROWS | DLGC_WANTCHARS;
+    return DefSubclassProc(h, msg, wp, lp);
+}
+
 LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_CREATE: {
@@ -2304,6 +2474,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             makeButton(hwnd, 1040, T(ipsaudio::S_TAB_SND));
             makeButton(hwnd, 1041, T(ipsaudio::S_TAB_BGM));
             makeButton(hwnd, 1042, T(ipsaudio::S_TAB_OTHER));
+            for (int i = 0; i < kBranchBtns; ++i) {
+                makeButton(hwnd, kBranchBtnBase + i, L"");
+                ShowWindow(GetDlgItem(hwnd, kBranchBtnBase + i), SW_HIDE);
+            }
             ShowWindow(GetDlgItem(hwnd, 1013), SW_HIDE);
             ShowWindow(GetDlgItem(hwnd, 1012), SW_HIDE);
             g_langBox = CreateWindowExW(0, L"COMBOBOX", L"",
@@ -2368,6 +2542,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                          LVS_SHOWSELALWAYS | LVS_OWNERDRAWFIXED,
                                      0, 0, 0, 0, hwnd, nullptr, nullptr, nullptr);
             ListView_SetExtendedListViewStyle(g_list, LVS_EX_FULLROWSELECT | LVS_EX_DOUBLEBUFFER);
+            SetWindowSubclass(g_list, list_proc, 1, 0);
             ListView_SetBkColor(g_list, kCard);
             ListView_SetTextBkColor(g_list, kCard);
             ListView_SetTextColor(g_list, kText);
@@ -2442,9 +2617,18 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 }
                 case 1013: doSave(hwnd); break;
                 case 1014: doAppend(hwnd); break;
+                case 1032: doPlay(hwnd); break;
                 case 1040: switchTab(0); break;
                 case 1041: switchTab(1); break;
                 case 1042: switchTab(2); break;
+                default:
+                    if (LOWORD(wp) >= kBranchBtnBase &&
+                        LOWORD(wp) < kBranchBtnBase + kBranchBtns) {
+                        const int idx = LOWORD(wp) - kBranchBtnBase;
+                        if (idx >= 0 && idx < (int)g_branchTarget.size())
+                            openOtherDir(hwnd, g_branchTarget[idx]);
+                    }
+                    break;
             }
             return 0;
         case WM_NOTIFY: {
@@ -2658,6 +2842,22 @@ void dumpUi(const wchar_t* file) {
         wchar_t tl[128] = L"", lm[256] = L"";
         if (g_timeLabel) GetWindowTextW(g_timeLabel, tl, 128);
         if (g_loopModeChk) GetWindowTextW(g_loopModeChk, lm, 256);
+        {
+            std::printf("buttons");
+            for (int id : {1001, 1002, 1003, 1004, 1005, 1008, 1010, 1011, 1012, 1013,
+                           1014, 1021, 1025}) {
+                HWND b = GetDlgItem(g_hwnd, id);
+                std::printf(" %d:%d", id, (b && IsWindowVisible(b)) ? 1 : 0);
+            }
+            std::printf("\nbranches %zu", g_branchTarget.size());
+            for (size_t bi = 0; bi < g_branchTarget.size(); ++bi) {
+                wchar_t bt[64] = L"";
+                if (HWND b = GetDlgItem(g_hwnd, kBranchBtnBase + (int)bi))
+                    GetWindowTextW(b, bt, 64);
+                std::printf(" [%s]", u8(bt).c_str());
+            }
+            std::printf("\n");
+        }
         std::printf("seek   [%s] vis=%d  time [%s] vis=%d\n", u8(g_seek ? L"seek" : L"-").c_str(),
                     g_seek ? (int)IsWindowVisible(g_seek) : 0, u8(tl).c_str(),
                     g_timeLabel ? (int)IsWindowVisible(g_timeLabel) : 0);
@@ -3072,7 +3272,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
                                    GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     RegisterClassExW(&wc);
 
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"IndexPSPAudioEditor v0.13.0", WS_OVERLAPPEDWINDOW,
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"IndexPSPAudioEditor", WS_OVERLAPPEDWINDOW,
                                 60, 50, 1240, 700, nullptr, nullptr, inst, nullptr);
     // The task bar button is created from the window icon, not from the class icon, so set
     // both sizes explicitly once the window exists.
@@ -3150,6 +3350,11 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         }
     }
     if (uiProbe) {
+        // The GUI subsystem has no usable stdout when the parent redirects it, so
+        // the probe writes its report next to the executable.
+        const std::string probeOut = exeDir() + "\\uiprobe.txt";
+        logf("uiprobe: report -> %s", probeOut.c_str());
+        _wfreopen(widen(probeOut).c_str(), L"w", stdout);
         if (!g_rows.empty()) selectRow(0);
         UpdateWindow(hwnd);
         dumpUi(openPath.empty() ? L"" : openPath.c_str());

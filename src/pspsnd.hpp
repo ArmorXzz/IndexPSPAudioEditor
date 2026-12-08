@@ -156,7 +156,11 @@ public:
     // Replacements are staged (encoded, kept in memory) and only written when
     // commit() runs, so the container index is rebuilt once for the whole session
     // and no earlier edit can be invalidated by a later one.
-    bool stage_wav(int seg, int index, const std::string& wav, StageInfo* info, std::string* err);
+    // keep_rate = encode the WAV at its own rate and record that rate, instead of
+    // resampling it down to the sample's original rate (used to raise the stored
+    // sampling rate of a sample).
+    bool stage_wav(int seg, int index, const std::string& wav, StageInfo* info,
+                   std::string* err, bool keep_rate = false);
     bool stage_silence(int seg, int index, StageInfo* info, std::string* err);
     void unstage(int seg, int index);
     bool staged(int seg, int index) const;
@@ -170,6 +174,8 @@ public:
     // (always 16-byte aligned). Rebuild writes a canonical layout and refreshes
     // the container index so everything after a longer sample stays valid.
     std::map<std::pair<int, int>, std::vector<uint8_t>> over;
+    // Sample rate override written into the PPVA entry on rebuild (keep-rate imports).
+    std::map<std::pair<int, int>, uint32_t> over_rate;
     bool rebuild(std::vector<uint8_t>* out, std::string* err) const;
     bool replace_wav_relayout(int seg, int index, const std::string& wav,
                               size_t* written, std::string* err);

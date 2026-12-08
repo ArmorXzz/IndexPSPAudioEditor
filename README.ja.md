@@ -152,6 +152,11 @@ indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
 AU / CAF / ADX / VAG / HCA / TTA / APE / WV / DSF / 生 PS-ADPCM など）でデコードします。
 `WAV を書き出し…` は通常の WAV として保存し、元ファイルは変更しません。
 
+選択したフォルダーにサブフォルダーがある場合、一覧の上に**ブランチタブ**が並びます。
+先頭は `← 親フォルダー`、以降は各サブフォルダーのボタンで、`SDB\vaw`（`se/`、`sys/`）の
+ような効果音バンクをダイアログを開き直さずに行き来できます。`開く…` は従来の
+フォルダーツリーのダイアログを使います。
+
 このページは読み取り専用です（再構築するコンテナーがないため、メモ・マーク・適用・保存は非表示）。
 
 ![その他の形式ページ](docs/img/gui_other_ja.png)
@@ -201,6 +206,7 @@ indexpspaudio list   PSPSND.BIN
 indexpspaudio dump   PSPSND.BIN --seg 5 --idx 1 -o out.wav
 indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav -o mod.BIN      :: 長さが違えば再構築
 indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav --same -o mod.BIN :: その場のみ
+indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav --keep-rate -o mod.BIN  :: WAV 自身のレートを保存
 indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --silence -o mod.BIN
 indexpspaudio rebuild PSPSND.BIN -o canon.BIN        :: 正規化して再配置（編集なし）
 indexpspaudio vag    PSPSND.BIN --seg 5 --idx 1 -o sample.vag
@@ -274,6 +280,20 @@ GUI：`indexpspaudio-gui.exe` を実行。*置換* は保留、*適用* は緑�
 - レイアウト規則（40 トラックすべてで厳密に成立）：先頭スロットは `align2048(0x14 + 4*(count+1))`、
   次のスロットは `align2048(off + align16(riff_size+8))`、ファイル長は
   `align2048(最終スロットの off + cap)`。これが未編集の再構築をバイト単位で同一にします
+
+### サンプリングレート: 低い音源を高い音源に差し替えられるか
+
+レートはサンプル単位（PSPSND の `PPVA` エントリー）とトラック単位（PSPBGM の RIFF `fmt`）で
+保存されるため、コンテナ自体に制限はありません。制限はハードウェアとコーデック側です。
+
+| コンテナ | レートは自由に保存できるか | 実測 |
+|---|---|---|
+| PSPSND | 可能（サンプルごとの `u32`） | 44,100 / 96,000 Hz とも再構築成功（`problems 0`）、他のサンプルはバイト単位で不変 |
+| PSPBGM | 可能（トラックごとの RIFF `fmt`） | `at3tool` は**常に** 44,100 Hz を出力（96 kHz 入力 → 44,100 Hz / 66,150 フレーム = 1.5 秒）。つまり再サンプリング |
+
+実用上は 16 kHz / 22 kHz / 26 kHz の効果音を **44.1 kHz** に上げるのが本物の改善で、
+`--keep-rate` で可能です。**44.1 kHz を超える**と PSP では効果がありません（PSP の音声出力は
+44.1 kHz まで）。PSPBGM は ATRAC3+ なので 44.1 kHz 固定です。
 
 ## 既知の制限
 

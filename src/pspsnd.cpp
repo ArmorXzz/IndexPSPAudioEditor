@@ -1057,7 +1057,7 @@ bool Pspsnd::replace_wav_relayout(int seg, int index, const std::string& wav, si
 // sample's rate -> per-frame optimised PS-ADPCM.  The result is only kept in `over`;
 // the container is untouched until commit() rebuilds the index once for all edits.
 bool Pspsnd::stage_wav(int seg, int index, const std::string& wav, StageInfo* info,
-                       std::string* err) {
+                       std::string* err, bool keep_rate) {
     const Sample* sp = find(seg, index);
     if (!sp) {
         if (err) *err = "sample not found";
@@ -1069,13 +1069,14 @@ bool Pspsnd::stage_wav(int seg, int index, const std::string& wav, StageInfo* in
     if (!read_wav(wav, &pcm, &rate, err, &wi)) return false;
     StageInfo si;
     si.src_rate = rate;
-    si.dst_rate = sp->rate;
+    si.dst_rate = (keep_rate && rate) ? rate : sp->rate;
     si.src_channels = wi.channels;
     si.src_bits = wi.bits;
     si.src_format = wi.format;
     si.src_frames = pcm.size();
     si.old_bytes = sp->size;
-    if (rate != sp->rate) pcm = resample(pcm, rate, sp->rate);
+    if (!(keep_rate && rate) && rate != sp->rate) pcm = resample(pcm, rate, sp->rate);
+    if (keep_rate && rate) over_rate[{seg, index}] = rate;
     si.dst_frames = pcm.size();
     std::vector<uint8_t> fr = encode_best(pcm);
     if (fr.size() < 16) fr.resize(16, 0);
@@ -1142,6 +1143,7 @@ bool Pspsnd::commit(const std::string& out, size_t* bytes, std::string* err) {
         return false;
     }
     over.clear();
+    over_rate.clear();
     return true;
 }
 
@@ -1287,7 +1289,10 @@ bool Pspsnd::rebuild(std::vector<uint8_t>* out, std::string* err) const {
             if (!sp) continue;
             size_t r = (hdr_end - sec.start) + 16ull * k;
             put32(buf, r + 0, cursor);
-            put32(buf, r + 4, sp->rate);
+            {
+        const auto ov = over_rate.find({sec.index, (int)k});
+        put32(buf, r + 4, ov == over_rate.end() ? sp->rate : ov->second);
+    }
             put32(buf, r + 8, (uint32_t)blobs[k].size());
             put32(buf, r + 12, 0xFFFFFFFFu);
             buf.insert(buf.end(), blobs[k].begin(), blobs[k].end());

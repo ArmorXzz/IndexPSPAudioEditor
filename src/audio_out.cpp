@@ -20,8 +20,10 @@ namespace {
 
 #ifdef _WIN32
 
-constexpr int kBuffers = 3;
-constexpr size_t kBufferFrames = 1024;
+constexpr int kBuffers = 4;
+// Chosen per clip in ao_play(): about 20 ms per buffer, so a 96 kHz clip does
+// not starve the device the way a fixed 1024-frame buffer would.
+size_t g_buf_frames = 1024;
 constexpr size_t kNoSeek = static_cast<size_t>(-1);
 
 std::mutex g_mutex;
@@ -75,16 +77,16 @@ size_t fill(Player& p, int index) {
     const size_t frame_samples = (size_t)g_channels;
     const size_t frame_bytes = sizeof(int16_t) * frame_samples;
     std::vector<int16_t>& target = p.buf[index];
-    target.assign(kBufferFrames * frame_samples, 0);
+    target.assign(g_buf_frames * frame_samples, 0);
 
     size_t written = 0;
-    while (written < kBufferFrames) {
+    while (written < g_buf_frames) {
         if (g_frames == 0) break;
         if (p.pos >= g_frames) {
             if (!g_loop) break;
             p.pos = g_loop_begin < g_frames ? g_loop_begin : 0;
         }
-        size_t take = kBufferFrames - written;
+        size_t take = g_buf_frames - written;
         if (g_loop && g_loop_end > g_loop_begin && p.pos < g_loop_end) {
             const size_t until_loop = g_loop_end - p.pos;
             if (take > until_loop) take = until_loop;
@@ -227,6 +229,9 @@ bool ao_play(const AudioClip& clip, std::string* err) {
     g_loop_begin = g_loop ? clip.loop_begin : 0;
     g_loop_end = g_loop ? (clip.loop_end > g_frames ? g_frames : clip.loop_end) : g_frames;
     if (g_loop_end <= g_loop_begin) g_loop = false;
+    g_buf_frames = (size_t)g_sample_rate / 50;
+    if (g_buf_frames < 1024) g_buf_frames = 1024;
+    if (g_buf_frames > 8192) g_buf_frames = 8192;
     g_rate.store(g_sample_rate);
     g_play_pos.store(0);
     g_seek.store(kNoSeek);

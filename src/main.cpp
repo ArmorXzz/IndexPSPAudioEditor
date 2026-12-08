@@ -33,7 +33,7 @@ void usage(const char* prog) {
         "  check                            structural report (JSON)\n"
         "  list [--seg N]                   list sections / samples\n"
         "  dump --seg N --idx N -o OUT.wav  export sample as WAV\n"
-        "  repl --seg N --idx N (--wav IN.wav | --silence) -o OUT.BIN\n"
+        "  repl --seg N --idx N (--wav IN.wav | --silence) [--keep-rate] [-o OUT.BIN]\n"
         "                                   replace sample; rebuilds the index when the\n"
         "                                   new data differs in length (--same = in place,\n"
         "                                   --relayout = always rebuild)\n"
@@ -747,6 +747,7 @@ int main(int argc, char** argv) {
         const bool silence = has(argc, argv, "--silence");
         const bool force_same = has(argc, argv, "--same");
         const bool force_relayout = has(argc, argv, "--relayout");
+        const bool keep_rate = has(argc, argv, "--keep-rate");
         bool do_rebuild = false;
         std::size_t n = 0;
         if (force_same) {
@@ -772,7 +773,13 @@ int main(int argc, char** argv) {
                     usage(argv[0]);
                     return 2;
                 }
-                if (force_relayout) {
+                if (keep_rate) {
+                    // Encode at the WAV's own rate and store that rate in the PPVA
+                    // entry, so a low-rate sample can be upgraded to a higher rate.
+                    ipsaudio::StageInfo si;
+                    if (!ps.stage_wav(seg, idx, wav, &si, &err, true)) return fail(err);
+                    n = si.raw_bytes;
+                } else if (force_relayout) {
                     if (!ps.replace_wav_relayout(seg, idx, wav, &n, &err)) return fail(err);
                 } else {
                     bool rebuilt = false;

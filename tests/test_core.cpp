@@ -146,6 +146,54 @@ int main(int argc, char** argv) {
         std::remove("t_out.wav");
     }
 
+    // --- keep-rate replacement -------------------------------------
+    {
+        auto img = make_fixture();
+        write_file("t_kr.bin", img);
+        std::vector<int16_t> pcm(4410, 0);  // 0.1 s of silence
+        auto w = ipsaudio::Pspsnd::wav_bytes(pcm, 44100);
+        FILE* f = std::fopen("t_kr.wav", "wb");
+        std::fwrite(w.data(), 1, w.size(), f);
+        std::fclose(f);
+
+        // Default import: the WAV is resampled to the sample's own rate.
+        {
+            ipsaudio::Pspsnd ps;
+            std::string err;
+            check(ps.load("t_kr.bin", &err), "keeprate: load");
+            ipsaudio::StageInfo si;
+            check(ps.stage_wav(0, 0, "t_kr.wav", &si, &err, false), "keeprate: stage default");
+            std::vector<uint8_t> nb;
+            check(ps.rebuild(&nb, &err), "keeprate: rebuild default");
+            write_file("t_kr_d.bin", nb);
+            ipsaudio::Pspsnd back;
+            check(back.load("t_kr_d.bin", &err) && back.check().ok(), "keeprate: reread default");
+            const ipsaudio::Sample* s0 = back.find(0, 0);
+            check(s0 && s0->rate == 22050, "keeprate: default keeps the original rate");
+        }
+
+        // --keep-rate: the WAV's own rate is written into the PPVA entry.
+        {
+            ipsaudio::Pspsnd ps;
+            std::string err;
+            check(ps.load("t_kr.bin", &err), "keeprate: load 2");
+            ipsaudio::StageInfo si;
+            check(ps.stage_wav(0, 0, "t_kr.wav", &si, &err, true), "keeprate: stage 44100");
+            std::vector<uint8_t> nb;
+            check(ps.rebuild(&nb, &err), "keeprate: rebuild 44100");
+            write_file("t_kr_k.bin", nb);
+            ipsaudio::Pspsnd back;
+            check(back.load("t_kr_k.bin", &err) && back.check().ok(), "keeprate: reread 44100");
+            const ipsaudio::Sample* s0 = back.find(0, 0);
+            check(s0 && s0->rate == 44100, "keeprate: 44100 stored");
+        }
+
+        std::remove("t_kr.bin");
+        std::remove("t_kr.wav");
+        std::remove("t_kr_d.bin");
+        std::remove("t_kr_k.bin");
+    }
+
     // --- rebuild / relayout ---------------------------------------
     {
         auto img = make_fixture();

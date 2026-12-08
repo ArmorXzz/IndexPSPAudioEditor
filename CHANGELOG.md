@@ -1,3 +1,78 @@
+## v0.13.3
+
+### Other page: sub-folders as branch tabs
+
+A sound bank usually has a layer of sub-folders (`SDB\vaw` holds `se/` and `sys/`), which used to
+mean reopening the folder dialog for every sibling.  The Other page now shows them as a row of
+**branch tabs** under the page tabs: `← parent` plus one button per sub-folder.  Opening a WAV in a
+different branch rescans that branch, so navigation stays inside the page.
+
+* new helpers `list_subdirs()`, `parent_dir()`, `leaf_name()`, `openOtherDir()`, `refresh_branches()`
+* up to 8 branch buttons (`kBranchBtnBase = 1200`), long names shortened to 15 characters
+* verified headless: `kind OTHER / rows 146 / branches 3 [← SDB] [se] [sys]`
+
+### Other page: classic folder tree picker
+
+`Open…` on the Other page asks for a folder with the classic shell tree dialog
+(`SHBrowseForFolderW` + `BIF_RETURNONLYFSDIRS | BIF_USENEWUI`) — the same look the 0.13.0 build had —
+and only falls back to `IFileOpenDialog` when that is unavailable.
+
+### PSPSND / PSPBGM: the missing buttons are back
+
+The visibility rules were a single `hideEdits` switch, so switching to the position editor also
+removed Export / Replace / Append / Apply / Revert / loop-point buttons on the two container pages.
+`applyKindLabels()` is now an explicit matrix:
+
+| buttons | shown on |
+|---|---|
+| Open, Play, Stop, Log | every page |
+| Export WAV… | whenever a file is loaded (all three pages) |
+| Export container / Replace / Append / Apply / Revert | PSPSND and PSPBGM only |
+| note + loop-point + rate editors | PSPSND and PSPBGM only |
+
+Verified with `--uiprobe` on all three pages: PSPSND `1001..1025 all 1`, PSPBGM the same, Other
+`1004:0 1005:0 1010:0 1011:0 1013:0 1014:0 1021:0 1025:0`.
+
+### Playback: high sample rates and list shortcuts
+
+* The `waveOut` stream used a fixed 1024-frame buffer; at 96 kHz that is only 10.7 ms, which
+  underruns and clicks.  The buffer is now `rate / 50` (~20 ms) clamped to 1024..8192 frames, and
+  there are 4 buffers instead of 3.  Clips above 48 kHz are linearly resampled for playback only
+  (the file on disk is never touched).
+* **Space** pauses / resumes playback, **Enter** plays the selected row (a `SetWindowSubclass`
+  handler on the list, which still forwards arrows and character keys).
+
+### Title bar
+
+The version number is gone from the window title — it stays in `CHANGELOG.md`, the release tag and
+the package name.
+
+### Sample rates: low -> high replacement is possible up to 44.1 kHz
+
+`repl … --keep-rate` (CLI) encodes a WAV at **its own** sample rate and stores that rate in the
+`PPVA` entry, instead of resampling down to the rate of the entry being replaced.  Measured on
+`seg 0 / idx 3` (was 22,050 Hz, 28,528 bytes, 2.26 s) with a 1.5 s tone:
+
+| import | stored rate | bytes | duration | `check()` |
+|---|---|---|---|---|
+| default (resample) | 22,050 Hz | 18,928 | 1.50 s | sections 2124 / samples 2923 / problems 0 |
+| `--keep-rate` 44.1 kHz | **44,100 Hz** | 37,824 | 1.50 s | 2124 / 2923 / 0 |
+| `--keep-rate` 96 kHz | **96,000 Hz** | 82,304 | 1.50 s | 2124 / 2923 / 0 |
+
+PSPBGM is ATRAC3+ and therefore fixed at 44.1 kHz: `at3tool` silently resamples (96 kHz WAV in ->
+44,100 Hz / 66,150 frames out = 1.5 s), which is still a quality gain over a 22 kHz source but
+cannot store 96 kHz.  Above 44.1 kHz there is nothing to gain on PSP hardware.
+
+### Tool launching
+
+* Scratch WAVs/AT3 files for `at3tool` now go to the first **writable** directory (`%TEMP%`, then the
+  working directory) instead of the folder holding the input BIN — a game directory is often
+  read-only, which made *Replace from a WAV* fail with `cannot write …ipsaudio_encode.tmp.wav`.
+* `run_tool()` falls back to launching through `cmd.exe` when a direct `CreateProcessW` is refused
+  (sandbox rules / restricted ACLs), and logs the Win32 error when both paths fail.
+* `tests.exe` gained a keep-rate round-trip: default import keeps the original 22,050 Hz,
+  `--keep-rate` stores 44,100 Hz, both re-parse with `problems 0`.
+
 ## v0.13.2
 
 ### Other page: 24-bit and float WAVs play again

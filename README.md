@@ -30,6 +30,10 @@ Single `.exe`, no runtime dependencies.
   list, and **you can preview the A/B region before saving anything**
 - **Fine tuning with the keyboard**: focus the seek bar and use ←/→ for ±1 frame, Shift for ±10,
   Ctrl for ±100
+- **Play from the list**: **Space** pauses / resumes whatever is playing, **Enter** plays the selected
+  row — no need to reach for the mouse
+- **Keep the WAV's own sample rate** (`--keep-rate`): a 16 kHz or 22 kHz effect can be replaced by a
+  44.1 kHz recording instead of being resampled back down
 - Flicker-free drawing (the seek bar and the button row are double buffered; the clock label is not
   erased on every tick)
 - **Import any WAV** (PSPSND): the editor reads the source format (8/16/24/32-bit PCM, 32/64-bit
@@ -170,6 +174,11 @@ everything else goes through the embedded FFmpeg build (26 demuxers: OGG, MP3,
 FLAC, M4A/AAC, WMA, AIFF, AU, CAF, ADX, VAG, HCA, TTA, APE, WV, DSF, raw
 PS-ADPCM, ...).  `Export WAV…` writes a plain WAV and never touches the source.
 
+When the chosen folder contains sub-folders, they appear as a row of **branch tabs** above the
+list: the first one (`← parent`) goes up a level, the rest open that sub-folder, so a bank such as
+`SDB\vaw` (`se/`, `sys/`) is navigable without going back to the file dialog.  `Open…` uses the
+classic folder tree dialog.
+
 This page is read-only on purpose: there is no container to rebuild, so notes,
 marks, Apply and Save are hidden.
 
@@ -220,6 +229,7 @@ indexpspaudio list   PSPSND.BIN
 indexpspaudio dump   PSPSND.BIN --seg 5 --idx 1 -o out.wav
 indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav -o mod.BIN   :: rebuilds if length differs
 indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav --same -o mod.BIN   :: in place only
+indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav --keep-rate -o mod.BIN  :: store the WAV's own rate
 indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --silence -o mod.BIN
 indexpspaudio rebuild PSPSND.BIN -o canon.BIN       :: canonical relayout, no edits
 indexpspaudio vag    PSPSND.BIN --seg 5 --idx 1 -o sample.vag
@@ -240,6 +250,10 @@ indexpspaudio notes      PSPSND.BIN               :: list notes for a container
 indexpspaudio note-set   PSPSND.BIN 5 1 "menu click"
 indexpspaudio note-get   PSPSND.BIN 5 1
 ```
+
+Headless checks used by the tests: `--uiprobe <file|folder>` writes `uiprobe.txt` next to the
+executable with the active tab, row count, branch tabs and the visibility of every button;
+`--wavcheck <file.wav>` prints rate / channels / frames / peak.
 
 GUI: run `indexpspaudio-gui.exe`. *Replace* stages, *Apply* marks (green), *Save and export* rebuilds
 the index and writes the file once, *Revert* (per row) or *Discard edits* (all) rolls back.
@@ -295,6 +309,20 @@ the index and writes the file once, *Revert* (per row) or *Discard edits* (all) 
 - Layout rule (exact for all 40 tracks): first slot at `align2048(0x14 + 4*(count+1))`, next slot at
   `align2048(off + align16(riff_size+8))`, file length `align2048(last off + cap)` — this is what
   makes an unedited rebuild byte-identical
+
+### Sample rates (what can actually be upgraded)
+
+The rate is stored per sample (PSPSND `PPVA` entry) and per track (PSPBGM RIFF `fmt`), so the
+container itself has no restriction.  The hardware and the codecs do:
+
+| container | stored rate is free? | measured behaviour |
+|---|---|---|
+| PSPSND | yes — `u32` per sample | 44,100 and 96,000 Hz both rebuild with `problems 0`; the rest of the file is untouched |
+| PSPBGM | yes — RIFF `fmt` per track | `at3tool` **always** writes 44,100 Hz: a 96 kHz WAV in, 44,100 Hz / 66,150 frames out (1.5 s), so the codec resamples rather than storing 96 kHz |
+
+In practice: upgrading a 16 kHz / 22 kHz / 26 kHz effect to **44.1 kHz** is a real quality gain and
+is fully supported (`--keep-rate`); going **above 44.1 kHz** gives no benefit on a PSP, whose audio
+output tops out at 44.1 kHz.  PSPBGM tracks are ATRAC3+ and therefore 44.1 kHz by definition.
 
 ## Known limitations
 

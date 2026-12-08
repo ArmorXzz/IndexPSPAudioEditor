@@ -146,6 +146,10 @@ indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
 M4A/AAC、WMA、AIFF、AU、CAF、ADX、VAG、HCA、TTA、APE、WV、DSF、裸 PS-ADPCM…）。
 `导出 WAV…` 另存为普通 WAV，绝不修改源文件。
 
+若所选文件夹下还有子文件夹，列表上方会出现一排**分支页签**：第一个是 `← 上级`，
+其余每个子文件夹一个按钮，于是像 `SDB\vaw`（`se/`、`sys/`）这样的音效库不必反复
+重开对话框即可切换。`打开…` 使用经典文件夹树对话框。
+
 该页是只读的：没有容器可重建，因此备注、标记、应用与保存按钮都会隐藏。
 
 ![外部格式页](docs/img/gui_other_zh.png)
@@ -192,6 +196,7 @@ indexpspaudio list   PSPSND.BIN
 indexpspaudio dump   PSPSND.BIN --seg 5 --idx 1 -o out.wav
 indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav -o mod.BIN     :: 长度不同则重建
 indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav --same -o mod.BIN :: 仅原地
+indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav --keep-rate -o mod.BIN  :: 保留 WAV 自有采样率
 indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --silence -o mod.BIN
 indexpspaudio rebuild PSPSND.BIN -o canon.BIN        :: 规范重排，不做修改
 indexpspaudio vag    PSPSND.BIN --seg 5 --idx 1 -o sample.vag
@@ -263,6 +268,19 @@ indexpspaudio note-get   PSPSND.BIN 5 1
 - 布局规则（40 轨全部精确成立）：首槽 `align2048(0x14 + 4*(count+1))`，下一槽
   `align2048(off + align16(riff_size+8))`，文件长 `align2048(末槽 off + cap)` ——
   这是未编辑重建能逐字节相同的原因
+
+### 采样率：低采样换成高采样能做到什么
+
+采样率是逐条存的（PSPSND 的 `PPVA` 条目、PSPBGM 每轨的 RIFF `fmt`），容器本身不限制。
+真正的限制来自硬件与编码器：
+
+| 容器 | 采样率可自由存吗 | 实测 |
+|---|---|---|
+| PSPSND | 可以，每条样本一个 `u32` | 44,100 与 96,000 Hz 都重建成功（`problems 0`），其余样本逐字节不变 |
+| PSPBGM | 可以，每轨 RIFF `fmt` | `at3tool` **永远**输出 44,100 Hz：96 kHz 输入 → 44,100 Hz / 66,150 帧（1.5 秒），等于重采样 |
+
+结论：把 16 kHz / 22 kHz / 26 kHz 的音效换成 **44.1 kHz** 是实打实的提升（`--keep-rate` 已支持）；
+**超过 44.1 kHz** 在 PSP 上没有收益（PSP 音频输出上限 44.1 kHz）。PSPBGM 是 ATRAC3+，固定 44.1 kHz。
 
 ## 已知限制
 
