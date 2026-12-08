@@ -28,7 +28,7 @@ set "TMP=%~dp0build\tmp"
 set "TEMP=%~dp0build\tmp"
 
 if not exist build mkdir build
-set "CORE=src\pspsnd.cpp src\bgm.cpp src\notes.cpp src\marks.cpp src\log.cpp src\i18n.cpp src\embedded.cpp src\audio_other.cpp src\snd_names.cpp"
+set "CORE=src\pspsnd.cpp src\bgm.cpp src\notes.cpp src\marks.cpp src\log.cpp src\i18n.cpp src\embedded.cpp src\audio_other.cpp src\snd_names.cpp src\snd_cues.cpp"
 set "WEB=src\http_server.cpp src\webui.cpp"
 set "FLAGS=-std=c++17 -O2 -Wall -Wextra -I src"
 

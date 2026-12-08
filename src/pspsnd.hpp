@@ -31,6 +31,14 @@ struct Sample {
     uint32_t loop_end_sample() const { return loop_end_frame * 28 + 27; }  // inclusive
 };
 
+// One PPTN program entry (see Section::programs).
+struct SndProgram {
+    uint32_t record = 0;    // PPVA record number played by this program
+    uint32_t volume = 0;
+    uint32_t note_lo = 0;
+    uint32_t note_hi = 0;
+};
+
 struct Section {
     int index = 0;
     size_t start = 0, end = 0;
@@ -38,8 +46,14 @@ struct Section {
     uint32_t va_size = 0, last = 0;
     uint32_t content_len = 0;  // section payload length from the container table (*64 bytes)
     size_t audio_base = 0;
+    // PPTN program table: {record, note_lo, note_hi} per program (0x60-byte
+    // entries at PPTN+0x20).  DAT10 sound-effect cues select a program by note,
+    // and the program's first field is the PPVA record to play.
+    std::vector<SndProgram> programs;
     std::vector<Sample> samples;
 };
+
+// One PPTN program entry (see Section::programs).
 
 struct Report {
     size_t sections = 0;

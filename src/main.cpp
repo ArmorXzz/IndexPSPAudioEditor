@@ -12,6 +12,7 @@
 #include "notes.hpp"
 #include "pspsnd.hpp"
 #include "snd_names.hpp"
+#include "webui.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -22,12 +23,6 @@
 #endif
 #include <windows.h>
 #endif
-
-namespace ipsaudio {
-// Defined in webui.cpp: a local HTTP server plus a browser front-end.  All
-// container work still happens in this C++ core.
-int run_web_ui(const std::string& initial_file);
-}  // namespace ipsaudio
 
 namespace {
 
@@ -164,49 +159,11 @@ Kind sniff(const std::string& path) {
     return Kind::Unknown;
 }
 
-int cmd_sndnames(int argc, char** argv) {
-        std::string q;
-        opt(argc, argv, "--q", &q);
-        const bool bgm_only = has(argc, argv, "--bgm");
-        int limit = 0;
-        opt_int(argc, argv, "--limit", &limit);
-        if (!q.empty()) {
-            std::vector<int> hits(8192);
-            const int n = ipsaudio::snd_name_search(q.c_str(), bgm_only ? 1 : 0, hits.data(),
-                                                    (int)hits.size());
-            for (int i = 0; i < n; ++i) {
-                const int h = hits[i];
-                if (h >= 0)
-                    std::printf("%4d  %s\n", h, ipsaudio::snd_name_at(h));
-                else
-                    std::printf("BGM%-2d %s\n", -h - 1, ipsaudio::bgm_name_at(-h - 1));
-            }
-            std::printf("matches %d\n", n);
-            return 0;
-        }
-        if (bgm_only) {
-            for (int t = 0; t < ipsaudio::bgm_name_count(); ++t) {
-                const char* nm = ipsaudio::bgm_name_at(t);
-                std::printf("%2d  %s\n", t, nm ? nm : "");
-            }
-            return 0;
-        }
-        int n = ipsaudio::snd_name_count();
-        if (limit > 0 && limit < n) n = limit;
-        for (int i = 0; i < n; ++i) {
-            const char* nm = ipsaudio::snd_name_at(i);
-            if (!nm) continue;
-            std::printf("%4d  %s\n", i, nm);
-        }
-        return 0;
-}
 
 int run_bgm(const std::string& file, const std::string& cmd, int argc, char** argv) {
     ipsaudio::Psbgm bgm;
     std::string err;
     if (!bgm.load(file, &err)) return fail(err);
-
-    if (cmd == "sndnames") return cmd_sndnames(argc, argv);
 
     if (cmd == "info") {
         std::printf("file      %s\nkind      PSPBGM container\nsize      %zu bytes\ntracks    %zu\n",
@@ -443,17 +400,136 @@ static std::string to_console(const std::string& utf8) {
 static std::string to_console(const std::string& s) { return s; }
 #endif
 
+int cmd_sndnames(ipsaudio::Pspsnd& ps, int argc, char** argv) {
+    std::string q;
+    std::string csv_path;
+    bool bgm_only = false;
+    opt(argc, argv, "--q", &q);
+    opt(argc, argv, "--csv", &csv_path);
+    if (has(argc, argv, "--bgm")) bgm_only = true;
+    if (bgm_only) {
+        for (int t = 0; t < ipsaudio::bgm_name_count(); ++t) {
+            const char* nm = ipsaudio::bgm_name_at(t);
+            if (!nm || !*nm) continue;
+            if (!q.empty() && !ipsaudio::snd_name_contains(nm, q.c_str())) continue;
+            std::printf("BGM%-2d %s\n", t, nm);
+        }
+        return 0;
+    }
+    // Resolve every DAT10 cue the way the engine does and print cue -> sample.
+    const int n = ipsaudio::snd_cue_count();
+    const ipsaudio::Cue* cues = ipsaudio::snd_cues();
+    int resolved = 0, silent = 0, missing = 0;
+    for (int i = 0; i < n; ++i) {
+        const ipsaudio::Cue& c = cues[i];
+        if (!q.empty() && !ipsaudio::snd_name_contains(c.name, q.c_str())) continue;
+        const int sec = (int)c.section_id - 1;
+        const ipsaudio::Section* s =
+            sec >= 0 && sec < (int)ps.sections.size() ? &ps.sections[sec] : nullptr;
+        int record = -1;
+        const char* why = "";
+        if (!s) {
+            why = "no-section";
+        } else if (c.kind == 1) {
+            record = c.note;  // voice: the note is the PPVA record number
+            for (const ipsaudio::Sample& sp : s->samples) if (sp.index == record) { record = sp.index; break; }
+            bool real = false;
+            for (const ipsaudio::Sample& sp : s->samples) if (sp.index == c.note) real = true;
+            if (!real) why = "empty-record";
+        } else {
+            for (const ipsaudio::SndProgram& p : s->programs)
+                if (p.note_lo <= c.note && c.note <= p.note_hi) { record = (int)p.record; break; }
+            if (record < 0) why = "note-out-of-range";
+        }
+        if (record < 0) {
+            ++missing;
+            std::printf("%4d  %-28s -> (unresolved: %s)\n", i, c.name, why);
+            continue;
+        }
+        bool real = false;
+        for (const ipsaudio::Sample& sp : s->samples) if (sp.index == record) real = true;
+        if (!real) { ++silent; why = "empty-record"; }
+        else ++resolved;
+        std::printf("%4d  %-28s -> section %d record %d%s%s%s\n", i, c.name, sec, record,
+                    real ? "" : " (", real ? "" : why, real ? "" : ")");
+    }
+    std::printf("cues %d  resolved %d  empty %d  unresolved %d\n", n, resolved, silent, missing);
+    if (!csv_path.empty()) {
+        FILE* f = nullptr;
+        if (fopen_s(&f, csv_path.c_str(), "wb") != 0 || !f) {
+            std::fprintf(stderr, "cannot write %s\n", csv_path.c_str());
+            return 1;
+        }
+        std::fprintf(f, "index,name,kind,section,note,record,real_index,rate,bytes,dur,state\n");
+        for (int i = 0; i < n; ++i) {
+            const ipsaudio::Cue& c = cues[i];
+            const int sec = (int)c.section_id - 1;
+            const ipsaudio::Section* se =
+                sec >= 0 && sec < (int)ps.sections.size() ? &ps.sections[sec] : nullptr;
+            int record = -1;
+            const char* state = "unresolved";
+            if (!se) {
+                state = "no-section";
+            } else if (c.kind == 1) {
+                record = (int)c.note;
+            } else {
+                for (const ipsaudio::SndProgram& pr : se->programs)
+                    if (pr.note_lo <= c.note && c.note <= pr.note_hi) { record = (int)pr.record; break; }
+            }
+            int real_index = -1;
+            const ipsaudio::Sample* sp = nullptr;
+            if (se && record >= 0) {
+                int k = 0;
+                for (const ipsaudio::Sample& z : se->samples) {
+                    if (z.index == record) { sp = &z; real_index = k; break; }
+                    ++k;
+                }
+                state = sp ? "mapped" : "empty-record";
+            } else if (se && record < 0) {
+                state = "note-out-of-range";
+            }
+            std::fprintf(f, "%d,%s,%d,%d,%d,%d,%d,%u,%u,%.3f,%s\n", i, c.name, (int)c.kind,
+                         sec < 0 ? -1 : sec, (int)c.note, record, real_index,
+                         sp ? sp->rate : 0u, sp ? sp->size : 0u,
+                         (sp && sp->rate) ? (double)(sp->size / 16) * 28.0 / (double)sp->rate : 0.0, state);
+        }
+        std::fclose(f);
+        std::printf("csv -> %s\n", csv_path.c_str());
+    }
+    return 0;
+}
+
 int main(int argc, char** argv) {
     ipsaudio::log_init(argc ? argv[0] : "indexpspaudio");
     // Web UI: `indexpspaudio --web [container]` (starts a local server and opens a browser).
     for (int i = 1; i < argc; ++i) {
         if (std::string(argv[i]) != "--web") continue;
-        std::string initial;
+        ipsaudio::WebOptions wo;
         for (int k = 1; k < argc; ++k) {
             const std::string a = argv[k];
-            if (a != "--web" && !a.empty() && a[0] != '-') initial = a;
+            if (a == "--web") continue;
+            if (a == "--no-browser") { wo.no_browser = true; continue; }
+            if (a == "--webtest") { wo.webtest = true; continue; }
+            if (a == "--weblaunch") { wo.launch_only = true; continue; }
+            if (a == "--browser" && k + 1 < argc) { wo.browser = argv[++k]; continue; }
+            if (a == "--profile" && k + 1 < argc) { wo.profile = argv[++k]; continue; }
+            if (!a.empty() && a[0] == '-') continue;
+            wo.initial_file = a;
         }
-        return ipsaudio::run_web_ui(initial);
+        return ipsaudio::run_web_ui(wo);
+    }
+    // `--webtest` / `--weblaunch` without --web imply web mode, no UI loop.
+    if (has(argc, argv, "--webtest") || has(argc, argv, "--weblaunch")) {
+        ipsaudio::WebOptions wo;
+        wo.webtest = has(argc, argv, "--webtest");
+        wo.launch_only = has(argc, argv, "--weblaunch");
+        wo.no_browser = has(argc, argv, "--no-browser");
+        for (int k = 1; k < argc; ++k) {
+            const std::string a = argv[k];
+            if (!a.empty() && a[0] == '-') continue;
+            wo.initial_file = a;
+        }
+        return ipsaudio::run_web_ui(wo);
     }
     if (argc < 3) {
         usage(argc ? argv[0] : "indexpspaudio");
@@ -627,6 +703,7 @@ int main(int argc, char** argv) {
     ipsaudio::Pspsnd ps;
     std::string err;
     if (!ps.load(file, &err)) return fail(err);
+    ipsaudio::snd_index_build(ps);
 
     if (cmd == "check") {
         ipsaudio::Report r = ps.check();
@@ -636,17 +713,13 @@ int main(int argc, char** argv) {
         return r.ok() ? 0 : 3;
     }
 
-    if (cmd == "sndnames") return cmd_sndnames(argc, argv);
+    if (cmd == "sndnames") return cmd_sndnames(ps, argc, argv);
 
     if (cmd == "list") {
         int want = -1;
         opt_int(argc, argv, "--seg", &want);
-        int ord = 0;  // ordinal in PSPSND sample order == DAT12 Sec0 index
         for (const auto& sec : ps.sections) {
-            if (want >= 0 && sec.index != want) {
-                ord += (int)sec.samples.size();
-                continue;
-            }
+            if (want >= 0 && sec.index != want) continue;
             std::printf("section %d @0x%zX  samples %zu  audio 0x%zX..0x%zX\n", sec.index, sec.start,
                         sec.samples.size(), sec.audio_base,
                         sec.samples.empty()
@@ -654,10 +727,9 @@ int main(int argc, char** argv) {
                             : sec.samples.back().abs_off + sec.samples.back().size);
             for (const auto& s : sec.samples) {
                 const double dur = (double)s.size / 16.0 * 28.0 / (s.rate ? s.rate : 1);
-                const char* nm = ipsaudio::snd_name_at(ord);
+                const std::string nm = ipsaudio::snd_sample_names(sec.index, s.index);
                 std::printf("  #%-2d off=%-7u rate=%-6u size=%-7u %.2fs  %s\n", s.index, s.off,
-                            s.rate, s.size, dur, nm ? nm : "");
-                ++ord;
+                            s.rate, s.size, dur, nm.empty() ? "-" : nm.c_str());
             }
         }
         return 0;

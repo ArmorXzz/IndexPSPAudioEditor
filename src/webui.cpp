@@ -1,18 +1,23 @@
 // Web UI mode: a local HTTP server plus a small JSON API.  The browser window is
 // only the front-end; every format operation still goes through the C++ core.
+#include <winsock2.h>
+#include <ws2tcpip.h>
+
 #include <windows.h>
-#include <shlobj.h>
 #include <commdlg.h>
+#include <shlobj.h>
 
 #include <algorithm>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
 #include <string>
+#include <thread>
 #include <vector>
 
 #include "bgm.hpp"
 #include "embedded.hpp"
+#include "i18n.hpp"
 #include "http_server.hpp"
 #include "log.hpp"
 #include "marks.hpp"
@@ -21,6 +26,7 @@
 #include "snd_names.hpp"
 #include "audio_other.hpp"
 #include "webui_assets.hpp"
+#include "webui.hpp"
 
 namespace ipsaudio {
 namespace {
@@ -250,14 +256,14 @@ std::string rows_json() {
             out += ",\"note\":\"" + json_escape(wide_to_utf8(g_w->notes.get("bgm", (int)i, -1))) + "\"}";
         }
     } else {
-        int ord = 0;  // DAT12 Sec0 index == PSPSND sample ordinal
+        int ord = 0;  // running row number (1-based) shown in the first column
         for (const Section& sec : g_w->ps.sections) {
             for (const Sample& s : sec.samples) {
                 if (!first) out += ",";
                 first = false;
                 const bool staged = g_w->ps.over.count(std::make_pair(s.seg, s.index)) > 0;
                 out += "{\"i\":" + std::to_string(s.seg * 1000 + s.index) + ",\"ord\":";
-                out += std::to_string(s.seg * 1000 + s.index);
+                out += std::to_string(++ord);
                 out += ",\"a\":" + std::to_string(s.seg) + ",\"b\":" + std::to_string(s.index);
                 out += ",\"ch\":1,\"rate\":" + std::to_string(s.rate) + ",\"bytes\":" + std::to_string(s.size);
                 out += ",\"dur\":" + std::to_string(s.rate ? (double)s.frames() / s.rate : 0.0);
@@ -267,8 +273,9 @@ std::string rows_json() {
                 out += ",\"staged\":" + std::string(staged ? "true" : "false");
                 out += ",\"applied\":false";
                 const int mk = g_w->marks.get("pspsnd", s.seg, s.index);
-                out += ",\"name\":\"" + json_escape(name_or_empty(ipsaudio::snd_name_at(ord))) + "\"";
-                ++ord;
+                // Real cue names: DAT10 cue -> PPTN program -> PPVA record (aliases joined).
+                out += ",\"name\":\"" +
+                       json_escape(ipsaudio::snd_sample_names(s.seg, s.index)) + "\"";
                 out += ",\"mark\":" + std::to_string(mk);
                 out += ",\"note\":\"" +
                        json_escape(wide_to_utf8(g_w->notes.get("pspsnd", s.seg, s.index))) + "\"}";
@@ -392,6 +399,7 @@ HttpResponse handle(const HttpRequest& req) {
             }
         } else {
             ok = g_w->ps.load(path, &err);
+        if (ok) ipsaudio::snd_index_build(g_w->ps);
             if (ok) {
                 g_w->tab = 0;
                 g_w->snd_path = path;
@@ -597,60 +605,196 @@ HttpResponse handle(const HttpRequest& req) {
     return res;
 }
 
-bool launch_browser(int port, std::string* err) {
+std::wstring env_path(const wchar_t* name) {
+    wchar_t buf[MAX_PATH * 2] = {0};
+    if (!ExpandEnvironmentStringsW(name, buf, MAX_PATH * 2)) return std::wstring();
+    return std::wstring(buf);
+}
+
+bool file_exists(const std::wstring& p) {
+    return !p.empty() && GetFileAttributesW(p.c_str()) != INVALID_FILE_ATTRIBUTES;
+}
+
+std::wstring reg_string(HKEY root, const wchar_t* sub, const wchar_t* name) {
+    HKEY k = nullptr;
+    if (RegOpenKeyExW(root, sub, 0, KEY_READ, &k) != ERROR_SUCCESS) return std::wstring();
+    wchar_t buf[MAX_PATH * 4] = {0};
+    DWORD type = 0;
+    DWORD size = sizeof(buf);
+    const LONG rc = RegQueryValueExW(k, name, nullptr, &type, reinterpret_cast<LPBYTE>(buf), &size);
+    RegCloseKey(k);
+    if (rc != ERROR_SUCCESS || (type != REG_SZ && type != REG_EXPAND_SZ)) return std::wstring();
+    std::wstring v(buf);
+    if (type == REG_EXPAND_SZ) v = env_path(v.c_str());
+    return v;
+}
+
+// "C:\...\msedge.exe" --single-argument %1  ->  C:\...\msedge.exe
+std::wstring exe_from_command(std::wstring cmd) {
+    if (cmd.empty()) return std::wstring();
+    if (cmd[0] == L'"') {
+        const std::size_t e = cmd.find(L'"', 1);
+        return e == std::wstring::npos ? std::wstring() : cmd.substr(1, e - 1);
+    }
+    const std::size_t sp = cmd.find(L' ');
+    return sp == std::wstring::npos ? cmd : cmd.substr(0, sp);
+}
+
+std::wstring browser_from_registry() {
+    // 1) the user's default http handler
+    const std::wstring prog = reg_string(
+        HKEY_CURRENT_USER,
+        L"Software\\Microsoft\\Windows\\Shell\\Associations\\UrlAssociations\\http\\UserChoice",
+        L"ProgId");
+    if (!prog.empty()) {
+        const std::wstring cmd = reg_string(HKEY_CLASSES_ROOT, (prog + L"\\shell\\open\\command").c_str(),
+                                            nullptr);
+        const std::wstring exe = exe_from_command(cmd);
+        if (file_exists(exe)) return exe;
+    }
+    // 2) App Paths entries
+    const wchar_t* names[] = {L"msedge.exe", L"chrome.exe"};
+    const HKEY roots[] = {HKEY_LOCAL_MACHINE, HKEY_CURRENT_USER};
+    for (const wchar_t* nm : names) {
+        for (HKEY root : roots) {
+            const std::wstring sub =
+                std::wstring(L"SOFTWARE\\Microsoft\\Windows\\CurrentVersion\\App Paths\\") + nm;
+            const std::wstring v = reg_string(root, sub.c_str(), nullptr);
+            if (file_exists(v)) return v;
+        }
+    }
+    return std::wstring();
+}
+
+std::vector<std::wstring> browser_candidates(const std::wstring& preferred) {
+    std::vector<std::wstring> out;
+    auto add = [&out](const std::wstring& p) {
+        if (p.empty() || !file_exists(p)) return;
+        for (const std::wstring& q : out)
+            if (_wcsicmp(q.c_str(), p.c_str()) == 0) return;
+        out.push_back(p);
+    };
+    add(preferred);
+    add(browser_from_registry());
+    const wchar_t* fixed[] = {
+        L"%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe",
+        L"%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe",
+        L"%LOCALAPPDATA%\\Microsoft\\Edge\\Application\\msedge.exe",
+        L"%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe",
+        L"%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe",
+        L"%LOCALAPPDATA%\\Google\\Chrome\\Application\\chrome.exe",
+    };
+    for (const wchar_t* c : fixed) add(env_path(c));
+    return out;
+}
+
+// Creates (or reuses) a profile directory so the app window gets its own process.
+std::wstring make_profile_dir(const std::string& override_dir) {
+    std::vector<std::wstring> tries;
+    if (!override_dir.empty()) tries.push_back(utf8_to_wide(override_dir));
     wchar_t exe[MAX_PATH] = {0};
     GetModuleFileNameW(nullptr, exe, MAX_PATH);
     std::wstring dir(exe);
     const std::size_t k = dir.find_last_of(L"\\/");
-    if (k != std::wstring::npos) dir = dir.substr(0, k + 1);
-
-    const wchar_t* candidates[] = {
-        L"%ProgramFiles(x86)%\\Microsoft\\Edge\\Application\\msedge.exe",
-        L"%ProgramFiles%\\Microsoft\\Edge\\Application\\msedge.exe",
-        L"%ProgramFiles%\\Google\\Chrome\\Application\\chrome.exe",
-        L"%ProgramFiles(x86)%\\Google\\Chrome\\Application\\chrome.exe",
-    };
-    std::wstring browser;
-    for (const wchar_t* c : candidates) {
-        wchar_t buf[MAX_PATH * 2] = {0};
-        if (!ExpandEnvironmentStringsW(c, buf, MAX_PATH * 2)) continue;
-        if (GetFileAttributesW(buf) != INVALID_FILE_ATTRIBUTES) {
-            browser = buf;
-            break;
-        }
-    }
-    if (browser.empty()) {
-        if (err) *err = "Microsoft Edge (or Chrome) was not found";
-        return false;
-    }
+    if (k != std::wstring::npos) dir.resize(k + 1);
+    tries.push_back(dir + L"web-profile");
+    const std::wstring local = env_path(L"%LOCALAPPDATA%");
+    if (!local.empty()) tries.push_back(local + L"\\IndexPSPAudioEditor\\web-profile");
     wchar_t tmp[MAX_PATH] = {0};
-    GetTempPathW(MAX_PATH, tmp);
-    std::wstring profile = std::wstring(tmp) + L"ipsaudio-web-profile";
-    CreateDirectoryW(profile.c_str(), nullptr);
-    const std::wstring url = L"http://127.0.0.1:" + std::to_wstring(port) + L"/";
-    std::wstring cmd = L"\"" + browser + L"\" --app=" + url +
-                       L" --window-size=1400,900 --user-data-dir=\"" + profile +
-                       L"\" --no-first-run --no-default-browser-check";
+    if (GetTempPathW(MAX_PATH, tmp)) tries.push_back(std::wstring(tmp) + L"ipsaudio-web-profile");
+    for (const std::wstring& p : tries) {
+        if (CreateDirectoryW(p.c_str(), nullptr) || GetLastError() == ERROR_ALREADY_EXISTS) {
+            logf("web: profile=%ls", p.c_str());
+            return p;
+        }
+        logf("web: profile %ls unusable (err=%lu)", p.c_str(), GetLastError());
+    }
+    return std::wstring();
+}
+
+bool spawn(const std::wstring& browser, const std::wstring& args, std::string* err) {
+    std::wstring cmd = L"\"" + browser + L"\" " + args;
+    std::vector<wchar_t> buf(cmd.begin(), cmd.end());
+    buf.push_back(0);
     STARTUPINFOW si{};
     si.cb = sizeof(si);
     PROCESS_INFORMATION pi{};
-    std::vector<wchar_t> mutable_cmd(cmd.begin(), cmd.end());
-    mutable_cmd.push_back(0);
-    if (!CreateProcessW(nullptr, mutable_cmd.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr,
-                        &si, &pi)) {
-        if (err) *err = "cannot start the browser";
+    if (!CreateProcessW(nullptr, buf.data(), nullptr, nullptr, FALSE, 0, nullptr, nullptr, &si, &pi)) {
+        const DWORD e = GetLastError();
+        logf("web: CreateProcess failed for %ls (err=%lu)", browser.c_str(), e);
+        if (err) *err = "cannot start the browser (error " + std::to_string(e) + ")";
         return false;
     }
+    logf("web: browser pid=%lu %ls", pi.dwProcessId, browser.c_str());
     CloseHandle(pi.hThread);
     CloseHandle(pi.hProcess);
     return true;
 }
 
+bool launch_browser(const std::wstring& browser, const std::wstring& url, const std::wstring& profile,
+                    bool app_mode, std::string* err) {
+    std::wstring args = app_mode ? (L"--app=" + url) : (L"--new-window " + url);
+    args += L" --window-size=1400,900 --no-first-run --no-default-browser-check";
+    if (!profile.empty()) args += L" --user-data-dir=\"" + profile + L"\"";
+    return spawn(browser, args, err);
+}
+
+// Minimal HTTP self-test: proves the server side works without any browser.
+bool webtest(int port, std::string* report) {
+    WSADATA wsa{};
+    if (WSAStartup(MAKEWORD(2, 2), &wsa) != 0) {
+        if (report) *report = "webtest: WSAStartup failed\n";
+        return false;
+    }
+    std::string out;
+    bool ok = true;
+    const std::pair<const char*, const char*> cases[] = {
+        {"/", "<!doctype"},
+        {"/app.css", ":root"},
+        {"/app.js", "/api/rows"},
+        {"/api/rows", "\"rows\":"},
+    };
+    for (const auto& c : cases) {
+        SOCKET s = ::socket(AF_INET, SOCK_STREAM, IPPROTO_TCP);
+        sockaddr_in addr{};
+        addr.sin_family = AF_INET;
+        addr.sin_port = htons((unsigned short)port);
+        addr.sin_addr.s_addr = htonl(INADDR_LOOPBACK);
+        int st = 0;
+        std::size_t got = 0;
+        std::string body;
+        if (s != INVALID_SOCKET && ::connect(s, reinterpret_cast<sockaddr*>(&addr), sizeof(addr)) == 0) {
+            const std::string req = std::string("GET ") + c.first +
+                                    " HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n";
+            ::send(s, req.data(), (int)req.size(), 0);
+            char tmp[8192];
+            for (;;) {
+                const int n = ::recv(s, tmp, sizeof(tmp), 0);
+                if (n <= 0) break;
+                body.append(tmp, (std::size_t)n);
+            }
+            st = body.rfind("HTTP/1.1 200", 0) == 0 ? 200 : 0;
+            got = body.size();
+        }
+        if (s != INVALID_SOCKET) ::closesocket(s);
+        const bool hit = st == 200 && body.find(c.second) != std::string::npos;
+        char line[256];
+        std::snprintf(line, sizeof(line), "webtest: %-12s %s %zu bytes %s\n", c.first,
+                      st == 200 ? "200" : "ERR", got, hit ? "OK" : "MISSING-MARKER");
+        out += line;
+        if (!hit) ok = false;
+    }
+    WSACleanup();
+    if (report) *report = out;
+    return ok;
+}
+
 }  // namespace
 
-int run_web_ui(const std::string& initial_file) {
+int run_web_ui(const WebOptions& opt) {
     WebState state;
     g_w = &state;
+    const std::string& initial_file = opt.initial_file;
     if (!initial_file.empty()) {
         std::string err;
         if (Psbgm::looks_like_file(initial_file)) {
@@ -658,11 +802,16 @@ int run_web_ui(const std::string& initial_file) {
                 state.tab = 1;
                 state.bgm_path = initial_file;
                 state.path = initial_file;
+            } else {
+                logf("web: cannot open %s: %s", initial_file.c_str(), err.c_str());
             }
         } else if (state.ps.load(initial_file, &err)) {
+            snd_index_build(state.ps);
             state.tab = 0;
             state.snd_path = initial_file;
             state.path = initial_file;
+        } else {
+            logf("web: cannot open %s: %s", initial_file.c_str(), err.c_str());
         }
         if (!state.path.empty()) {
             state.marks.load(state.path);
@@ -670,22 +819,80 @@ int run_web_ui(const std::string& initial_file) {
         }
     }
     std::string err;
-    int want_port = 0;
-    if (const char* e = std::getenv("IPSAUDIO_WEB_PORT")) want_port = std::atoi(e);
+    int want_port = opt.port;
+    if (!want_port) {
+        if (const char* e = std::getenv("IPSAUDIO_WEB_PORT")) want_port = std::atoi(e);
+    }
     const int port = http_listen(handle, &err, want_port);
     if (!port) {
-        std::fprintf(stderr, "web: %s\n", err.c_str());
+        logf("web: listen failed: %s", err.c_str());
+        if (opt.gui) {
+            const std::string msg = "无法启动本地服务器：\r\n" + err;
+            MessageBoxA(nullptr, msg.c_str(), "IndexPSPAudioEditor", MB_ICONERROR | MB_OK);
+        } else {
+            std::fprintf(stderr, "web: %s\n", err.c_str());
+        }
         return 1;
     }
-    std::printf("web: http://127.0.0.1:%d/  (Ctrl+C or POST /api/quit to stop)\n", port);
+    const std::string url = "http://127.0.0.1:" + std::to_string(port) + "/";
+    logf("web: listening url=%s", url.c_str());
+    std::printf("web: %s\n", url.c_str());
     std::fflush(stdout);
-    if (!launch_browser(port, &err)) {
-        std::fprintf(stderr, "web: %s\n", err.c_str());
-        std::printf("open http://127.0.0.1:%d/ in a browser\n", port);
+
+    if (opt.webtest) {
+        std::string report;
+        const bool ok = webtest(port, &report);
+        std::printf("%s", report.c_str());
         std::fflush(stdout);
+        logf("web: webtest %s", ok ? "passed" : "failed");
+        http_stop();
+        return ok ? 0 : 2;
+    }
+    if (opt.no_browser) {
+        std::printf("web: --no-browser, open %s yourself\n", url.c_str());
+        std::fflush(stdout);
+        http_serve_forever();
+        return 0;
+    }
+
+    std::wstring preferred;
+    if (!opt.browser.empty()) preferred = utf8_to_wide(opt.browser);
+    if (preferred.empty()) {
+        const std::string ini = pref_get(nullptr, "browser");
+        if (!ini.empty()) preferred = utf8_to_wide(ini);
+    }
+    const std::vector<std::wstring> cands = browser_candidates(preferred);
+    for (const std::wstring& c : cands) logf("web: candidate %ls", c.c_str());
+    std::wstring profile = make_profile_dir(opt.profile);
+    const std::wstring wurl = std::wstring(url.begin(), url.end());
+
+    std::string last_err;
+    bool launched = false;
+    for (const std::wstring& b : cands) {
+        logf("web: trying %ls", b.c_str());
+        if (launch_browser(b, wurl, profile, true, &last_err)) { launched = true; break; }
+        if (launch_browser(b, wurl, profile, false, &last_err)) { launched = true; break; }
+    }
+    if (!launched) {
+        logf("web: no browser accepted the command, falling back to ShellExecute");
+        const HINSTANCE rc = ShellExecuteW(nullptr, L"open", wurl.c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+        launched = (INT_PTR)rc > 32;
+        logf("web: ShellExecute -> %d", (int)(INT_PTR)rc);
+    }
+    if (!launched) {
+        const std::string msg = "没能打开浏览器窗口。\r\n\r\n请手动在浏览器里打开：\r\n" + url +
+                                "\r\n\r\n日志：" + log_path() + "\r\n\r\n" +
+                                (last_err.empty() ? "" : ("原因：" + last_err + "\r\n"));
+        logf("web: launch failed: %s", last_err.c_str());
+        if (opt.gui) MessageBoxA(nullptr, msg.c_str(), "IndexPSPAudioEditor", MB_ICONWARNING | MB_OK);
+        else std::fprintf(stderr, "%s", msg.c_str());
+    }
+    if (opt.launch_only) {
+        std::this_thread::sleep_for(std::chrono::milliseconds(2500));
+        http_stop();
+        return launched ? 0 : 1;
     }
     http_serve_forever();
     return 0;
 }
-
 }  // namespace ipsaudio

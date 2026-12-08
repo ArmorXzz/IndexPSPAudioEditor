@@ -138,6 +138,20 @@ shuts the server down.
 The web UI can append new entries: pick a WAV, choose the sample rate, set
 optional A/B loop points, and the entry is encoded and appended in memory. The
 index is rebuilt only when you press **Save & export…**.
+### If the browser window does not open
+
+The server always starts, even when no browser can be launched. In that case:
+
+1. the URL is printed on the console **and** written to `IndexPSPAudioEditor.log`
+   next to the executable — open it manually;
+2. add `--no-browser` to keep the server running without launching anything;
+3. add `--webtest` to only start the server, hit `/`, `/app.css`, `/app.js` and
+   `/api/rows`, print the result and exit (proves the backend is fine);
+4. add `--weblaunch` to start the server, launch a browser and exit;
+5. `--browser <path-to-msedge.exe|chrome.exe>`, `--profile <dir>` and the
+   `IPSAUDIO_WEB_PORT=<port>` environment variable override the detection,
+   the `--user-data-dir` and the port.
+
 
 ## Cue names (DAT12)
 
@@ -153,9 +167,17 @@ indexpspaudio PSPSND.BIN sndnames --q BTLSPC      # 49 matches
 indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
 ```
 
-- 3013 names map **1:1** onto the 2923 decoded samples, in ascending section and
-  sample order; the 90 names left over are unused `VCE_BTLSPC_*` pairs.
-- The 41 entry BGM table maps **1:1** onto the 40 PSPBGM tracks.
+- **The 3013 names are NOT in the same order as the decoded samples.** A name is
+  resolved the way the engine does it: DAT12 gives the name, **DAT10** gives the
+  cue record (`u16 section_id` 1-based, `u16 kind`, `u16 note`), and the target
+  section's **PPTN program table** (`note_lo <= note <= note_hi` -> PPVA record
+  number) picks the sample. For `kind == 1` (voices) the `note` field *is* the
+  record number.
+- Resolution over the retail file: **2881 mapped**, 6 pointing at an empty
+  record, 126 unresolvable (125 out-of-range notes + 1 invalid section id).
+  2708 distinct samples are named; 31 samples are shared by several cues (shown
+  as `A / B / C`); 215 samples have no name at all (shown as `-`).
+- The 41 entry BGM table does map **1:1** onto the 40 PSPBGM tracks.
 - `sndnames --q <text>` searches both tables, `--limit N` caps the output.
 - Chinese translations of all names, the full cross reference and the format
   description are in [docs/DAT12.md](docs/DAT12.md) and `docs/dat12/*.csv`.

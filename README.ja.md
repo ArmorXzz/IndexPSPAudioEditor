@@ -128,8 +128,14 @@ indexpspaudio PSPSND.BIN sndnames --q BTLSPC      # 49 件ヒット
 indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
 ```
 
-- 3013 件の名前は「セクション昇順・サンプル番号昇順」で 2923 個のデコード可能な
-  サンプルと **1:1** に対応します。残り 90 件は未使用の `VCE_BTLSPC_*` ペアです。
+- **3013 件の名前はデコード後のサンプルと同じ順序ではありません**。名前はエンジンと
+  同じ手順で解決します：DAT12 が名前、**DAT10** が cue レコード（`u16 section_id` は
+  1 始まり、`u16 kind`、`u16 note`）を与え、対象セクションの **PPTN プログラム表**
+  （`note_lo <= note <= note_hi` → PPVA レコード番号）でサンプルを特定します。
+  `kind == 1`（ボイス）では `note` がそのままレコード番号です。
+- 製品版ファイルでの結果：**2881 件が対応**、6 件は空レコード、126 件は解決不可
+  （125 件は音程が範囲外、1 件は section id が不正）。2708 個の異なるサンプルに名前が付き、
+  31 個は複数の cue で共有（`A / B / C` と表示）、215 個は名前なし（`-`）です。
 - 41 件の BGM 名表は 40 本の PSPBGM トラックと **1:1** に対応します。
 - `sndnames --q <文字列>` は両方の表を検索し、`--limit N` で件数を制限します。
 - 中国語訳・対応表・形式の説明は [docs/DAT12.md](docs/DAT12.md) と
@@ -319,4 +325,18 @@ indexpspaudio-gui.exe --web 任意\PSPSND.BIN または PSPBGM.BIN
 リサンプリング後にエンコード（PSPSND は PS-ADPCM、PSPBGM は at3tool の ATRAC3+）
 してメモリ上に追加されます。索引の再構築と書き出しは「保存して書き出し…」を
 押したとき一度だけ行われます。
+### ブラウザが開かないとき
+
+ブラウザを起動できなくてもサーバー自体は必ず起動します。その場合は：
+
+1. コンソールと exe と同じフォルダの `IndexPSPAudioEditor.log` に URL が出るので、
+   手動で開いてください。
+2. `--no-browser` を付けるとサーバーのみ起動します。
+3. `--webtest` はサーバーを起動し `/`、`/app.css`、`/app.js`、`/api/rows` を
+   自己テストして結果を表示し終了します（バックエンドの確認用）。
+4. `--weblaunch` はサーバーを起動し、ブラウザを開いてすぐ終了します。
+5. `--browser <msedge.exe|chrome.exe のパス>`、`--profile <フォルダ>`、
+   環境変数 `IPSAUDIO_WEB_PORT=<ポート>` で検出結果・`--user-data-dir`・
+   ポートを上書きできます。
+
 

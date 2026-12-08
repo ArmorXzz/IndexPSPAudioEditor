@@ -38,6 +38,7 @@
 #include "notes.hpp"
 #include "audio_out.hpp"
 #include "pspsnd.hpp"
+#include "webui.hpp"
 #include "ui_font.hpp"
 
 using ipsaudio::Lang;
@@ -49,12 +50,6 @@ using ipsaudio::T;
 using ipsaudio::log_path;
 using ipsaudio::logf;
 
-
-namespace ipsaudio {
-// Defined in webui.cpp: local HTTP server + browser front-end (all container
-// work stays in this C++ core).
-int run_web_ui(const std::string& initial_file);
-}  // namespace ipsaudio
 
 namespace {
 
@@ -2433,12 +2428,33 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     // --web: run the browser based player UI instead of the Win32 window.
     for (std::size_t i = 1; i < args.size(); ++i) {
         if (args[i] != L"--web") continue;
-        std::string initial;
+        ipsaudio::WebOptions wo;
+        wo.gui = true;
         for (std::size_t k = 1; k < args.size(); ++k) {
-            if (args[k] == L"--web" || args[k].empty() || args[k][0] == L'-') continue;
-            initial = ipsaudio::wide_to_utf8(args[k]);
+            const std::wstring& a = args[k];
+            if (a == L"--web") continue;
+            if (a == L"--no-browser") { wo.no_browser = true; continue; }
+            if (a == L"--webtest") { wo.webtest = true; continue; }
+            if (a == L"--weblaunch") { wo.launch_only = true; continue; }
+            if (a == L"--browser" && k + 1 < args.size()) { wo.browser = ipsaudio::wide_to_utf8(args[++k]); continue; }
+            if (a == L"--profile" && k + 1 < args.size()) { wo.profile = ipsaudio::wide_to_utf8(args[++k]); continue; }
+            if (a.empty() || a[0] == L'-') continue;
+            wo.initial_file = ipsaudio::wide_to_utf8(a);
         }
-        return ipsaudio::run_web_ui(initial);
+        return ipsaudio::run_web_ui(wo);
+    }
+    for (std::size_t i = 1; i < args.size(); ++i) {
+        if (args[i] != L"--webtest" && args[i] != L"--weblaunch") continue;
+        ipsaudio::WebOptions wo;
+        wo.webtest = (args[i] == L"--webtest");
+        wo.launch_only = (args[i] == L"--weblaunch");
+        wo.gui = true;
+        for (std::size_t k = 1; k < args.size(); ++k) {
+            const std::wstring& a = args[k];
+            if (a.empty() || a[0] == L'-') continue;
+            wo.initial_file = ipsaudio::wide_to_utf8(a);
+        }
+        return ipsaudio::run_web_ui(wo);
     }
     for (size_t i = 1; i + 1 < args.size(); ++i) {
         if (args[i] == L"--decoder" || args[i] == L"--ffmpeg") {

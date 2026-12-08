@@ -195,7 +195,6 @@ int http_listen(HttpHandler handler, std::string* err, int port) {
         }
     }).detach();
     logf("http: listening on 127.0.0.1:%d", bound);
-    std::printf("web: http://127.0.0.1:%d/\n", bound);
     std::fflush(stdout);
     return bound;
 }

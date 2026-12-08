@@ -115,6 +115,18 @@ indexpspaudio-gui.exe --web 某个\PSPSND.BIN 或 PSPBGM.BIN
 网页版可以**追加新条目**：选择 WAV、手动指定采样率（或沿用源采样率）、可选设置
 A/B 循环点，程序按目标采样率重采样并编码（PSPSND 用 PS-ADPCM，PSPBGM 用 at3tool
 的 ATRAC3+），条目先保存在内存中；只有按「保存并导出…」时才一次性重建索引并写盘。
+### 网页打不开时怎么办
+
+即使没有任何浏览器能被拉起，服务本身也会启动。此时：
+
+1. 控制台**和** exe 同目录的 `IndexPSPAudioEditor.log` 里都会打印 URL，手动打开即可；
+2. 加 `--no-browser` 只跑服务、不启动浏览器；
+3. 加 `--webtest` 只启动服务并自测 `/`、`/app.css`、`/app.js`、`/api/rows`，
+   打印结果后退出（用于证明后端正常）；
+4. 加 `--weblaunch` 启动服务、拉起浏览器后立即退出；
+5. `--browser <msedge.exe|chrome.exe 路径>`、`--profile <目录>`、
+   `IPSAUDIO_WEB_PORT=<端口>` 可分别覆盖浏览器探测、`--user-data-dir` 与端口。
+
 
 ## 名称表（DAT12）
 
@@ -129,9 +141,14 @@ indexpspaudio PSPSND.BIN sndnames --q BTLSPC      # 命中 49 条
 indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
 ```
 
-- 3013 条名称按「段升序、样本号升序」与 2923 个可解码样本 **1:1** 对齐；剩 90 条
-  是未使用的 `VCE_BTLSPC_*` 成对语音。
-- 41 条 BGM 名称表与 40 条 PSPBGM 轨道 **1:1** 对齐。
+- **3013 条名称与解码后的样本不是同一顺序**。名称的解析方式和引擎一致：DAT12 给名字，
+  **DAT10** 给 cue 记录（`u16 section_id` 1 基、`u16 kind`、`u16 note`），再由目标段内的
+  **PPTN 程序表**（`note_lo <= note <= note_hi` → PPVA 记录号）定位样本；
+  `kind == 1`（语音）时 `note` 字段本身就是记录号。
+- 在零售版文件上的解析结果：**2881 条映射成功**、6 条指向空记录、126 条无法解析
+  （125 条音符超出程序区间 + 1 条 section id 非法）。覆盖 2708 个不同样本；
+  31 个样本被多条 cue 共用（显示为 `A / B / C`）；215 个样本没有任何名称（显示 `-`）。
+- 41 条 BGM 名称表与 40 条 PSPBGM 轨道确实 **1:1** 对齐。
 - `sndnames --q <文本>` 同时搜索两张表，`--limit N` 限制输出条数。
 - 全部名称的中文译名、交叉对照表与格式说明见 [docs/DAT12.md](docs/DAT12.md)
   与 `docs/dat12/*.csv`。

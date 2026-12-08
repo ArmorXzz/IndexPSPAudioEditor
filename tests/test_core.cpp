@@ -6,6 +6,7 @@
 #include <vector>
 
 #include "pspsnd.hpp"
+#include "snd_names.hpp"
 
 namespace {
 
@@ -773,6 +774,53 @@ int main(int argc, char** argv) {
                 }
             }
         }
+    // --- DAT10 cue -> PSPSND record mapping -------------------------------
+    {
+        // (kept inside the real-file block so it only runs with a container)
+        check(ipsaudio::snd_cue_count() == 3013, "cues: 3013 DAT10 records");
+        ipsaudio::snd_index_build(ps);
+        const std::string cursor = ipsaudio::snd_sample_names(0, 0);
+        check(cursor.find("SE_SYS_CMN_CURSOR") != std::string::npos, "cues: section 0 record 0");
+        check(ipsaudio::snd_sample_names(5, 0).find("SE_INDEX_PNOTE_COUNTUP") != std::string::npos,
+              "cues: section 5 record 0");
+        check(ipsaudio::snd_sample_names(6, 0).find("SE_HIT_BLOW_A") != std::string::npos,
+              "cues: section 6 record 0");
+        const std::string adv2 = ipsaudio::snd_sample_names(184, 2);
+        check(adv2.find("SE_ADV_02_BLOW2") != std::string::npos &&
+                  adv2.find("SE_ADV_05_PUSH") != std::string::npos,
+              "cues: aliases share section 184 record 2");
+        check(ipsaudio::snd_sample_names(184, 6).find("SE_ADV_08_WALK") != std::string::npos,
+              "cues: section 184 record 6");
+        check(ipsaudio::snd_sample_names(78, 1).find("VCE_TOMA_CALL_TSUC") != std::string::npos,
+              "cues: voice uses the note as the record number");
+        check(ipsaudio::snd_sample_names(19, 0).find("SE_BTL_INDEX_DUMMY2") != std::string::npos,
+              "cues: dummy alias resolves to a real record");
+        // Resolve every cue the way the engine does and compare the totals.
+        int resolved = 0, empty = 0, unresolved = 0;
+        const ipsaudio::Cue* cues = ipsaudio::snd_cues();
+        for (int i = 0; i < ipsaudio::snd_cue_count(); ++i) {
+            const ipsaudio::Cue& c = cues[i];
+            if (c.section_id == 0xFFFF) { ++unresolved; continue; }
+            const int sec = (int)c.section_id - 1;
+            if (sec < 0 || sec >= (int)ps.sections.size()) { ++unresolved; continue; }
+            const ipsaudio::Section& z = ps.sections[(std::size_t)sec];
+            int record = -1;
+            if (c.kind == 1) {
+                record = (int)c.note;
+            } else {
+                for (const ipsaudio::SndProgram& pr : z.programs)
+                    if (pr.note_lo <= c.note && c.note <= pr.note_hi) { record = (int)pr.record; break; }
+            }
+            if (record < 0) { ++unresolved; continue; }
+            bool real = false;
+            for (const ipsaudio::Sample& sp : z.samples) if (sp.index == record) real = true;
+            if (real) ++resolved; else ++empty;
+        }
+        std::printf("  cues: resolved %d empty %d unresolved %d\n", resolved, empty, unresolved);
+        check(resolved == 2881, "cues: 2881 cues resolve to a real record");
+        check(empty == 6, "cues: 6 cues point at an empty record");
+        check(unresolved == 126, "cues: 126 cues have no audio");
+    }
     } else {
         std::printf("  (skip real-file test: pass PSPSND.BIN as argv[1])\n");
     }

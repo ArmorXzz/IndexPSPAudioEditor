@@ -1,5 +1,38 @@
 # Changelog
 
+## v0.12.2
+
+DAT12 cue names now resolve the way the game does it, and the browser UI has a
+real launcher plus a way to prove what went wrong.
+
+### Fixed
+- **DAT12 names were mapped by ordinal** ("the n-th name is the n-th sample").
+  That is wrong from section 19 onwards.  Names are now resolved through
+  **DAT10** (`u16 section_id` 1-based, `u16 kind`, `u16 note`) plus the target
+  section's **PPTN program table** (`note_lo <= note <= note_hi` -> PPVA record
+  number); for `kind == 1` (voices) the `note` field is the record number.
+  Retail file: 2881 mapped, 6 empty-record, 126 unresolvable.
+- DAT12 header counts were misread (`+0x10`/`+0x18` are `3013`/`41`, not
+  12080/65656); the "second 41-entry table at 0xBC5" does not exist.
+- The browser window was launched without any diagnostics, so a failure looked
+  like "double-click does nothing".  Browser discovery now walks the http
+  `ProgId` in the registry, then `App Paths`, then the real Edge/Chrome paths;
+  the profile directory falls back to `%LOCALAPPDATA%` and `%TEMP%` if the
+  executable directory is read-only; every step is logged and a MessageBox with
+  the URL and the log path is shown when all candidates fail.
+- Removed the duplicated `web:` URL print from the HTTP server.
+
+### Added
+- `--browser <path>`, `--profile <dir>`, `--no-browser`, `--webtest`,
+  `--weblaunch` (the last two exit after the check), and `IPSAUDIO_WEB_PORT`.
+- `sndnames --csv <path>`: dumps `index,name,kind,section,note,record,real_index,
+  rate,bytes,dur,state` for all 3013 cues.
+- `docs/DAT12.md` rewritten (container, DAT10 layout, PPTN rule, engine
+  evidence, statistics, remaining unknowns); the three READMEs gained a
+  "if the browser does not open" section.
+- Nine new assertions in `test_core` covering the cue resolution
+  (`2881 / 6 / 126`, the alias `A / B` form, `SE_ADV_08_WALK` -> record 6).
+
 ## v0.12.1
 
 Web mode finally connects, and the Other tab is complete.

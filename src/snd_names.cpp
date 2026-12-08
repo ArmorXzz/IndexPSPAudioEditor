@@ -3110,4 +3110,8 @@ int snd_name_search(const char* needle, int include_bgm, int* out, int max) {
     return hits;
 }
 
+bool snd_name_contains(const char* hay, const char* needle) {
+    return contains_ci(hay, needle);
+}
+
 }  // namespace ipsaudio

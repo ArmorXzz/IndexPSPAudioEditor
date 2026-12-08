@@ -211,6 +211,23 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
         }
         sec.va_size = rd32(&data[sec.ppva + 4]);
         sec.last = rd32(&data[sec.ppva + 0x14]);
+        // PPTN program table: header {magic, size, 0x60, -1, 0, count, -1, -1},
+        // then `count` entries of 0x60 bytes at +0x20 with
+        // {u32 record, u32 volume, .., u32 note_lo @+0x10, u32 note_hi @+0x14}.
+        if (sec.pptn + 0x20 <= data.size() && std::memcmp(&data[sec.pptn], "PPTN", 4) == 0) {
+            uint32_t np = rd32(&data[sec.pptn + 0x14]);
+            if (np > 256) np = 256;
+            for (uint32_t p = 0; p < np; ++p) {
+                size_t e = sec.pptn + 0x20 + 0x60ull * p;
+                if (e + 0x18 > data.size()) break;
+                SndProgram pr;
+                pr.record = rd32(&data[e]);
+                pr.volume = rd32(&data[e + 4]);
+                pr.note_lo = rd32(&data[e + 0x10]);
+                pr.note_hi = rd32(&data[e + 0x14]);
+                sec.programs.push_back(pr);
+            }
+        }
         // Content length comes from the table entry; audio occupies the tail of the section:
         //   audio_base = section_start + (content_len - max(off+size))
         // Verified on all 2124 sections (base is always 16-byte aligned).
