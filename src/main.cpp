@@ -12,7 +12,6 @@
 #include "notes.hpp"
 #include "pspsnd.hpp"
 #include "snd_names.hpp"
-#include "webui.hpp"
 
 #ifdef _WIN32
 #ifndef WIN32_LEAN_AND_MEAN
@@ -30,7 +29,6 @@ void usage(const char* prog) {
     std::printf(
         "IndexPSPAudioEditor (C++ build)\n"
         "usage: %s <file> <command> [options]\n"
-        "       indexpspaudio --web [container]   (player UI in a browser window)\n\n"
         "PSPSND commands:\n"
         "  check                            structural report (JSON)\n"
         "  list [--seg N]                   list sections / samples\n"
@@ -501,36 +499,6 @@ int cmd_sndnames(ipsaudio::Pspsnd& ps, int argc, char** argv) {
 
 int main(int argc, char** argv) {
     ipsaudio::log_init(argc ? argv[0] : "indexpspaudio");
-    // Web UI: `indexpspaudio --web [container]` (starts a local server and opens a browser).
-    for (int i = 1; i < argc; ++i) {
-        if (std::string(argv[i]) != "--web") continue;
-        ipsaudio::WebOptions wo;
-        for (int k = 1; k < argc; ++k) {
-            const std::string a = argv[k];
-            if (a == "--web") continue;
-            if (a == "--no-browser") { wo.no_browser = true; continue; }
-            if (a == "--webtest") { wo.webtest = true; continue; }
-            if (a == "--weblaunch") { wo.launch_only = true; continue; }
-            if (a == "--browser" && k + 1 < argc) { wo.browser = argv[++k]; continue; }
-            if (a == "--profile" && k + 1 < argc) { wo.profile = argv[++k]; continue; }
-            if (!a.empty() && a[0] == '-') continue;
-            wo.initial_file = a;
-        }
-        return ipsaudio::run_web_ui(wo);
-    }
-    // `--webtest` / `--weblaunch` without --web imply web mode, no UI loop.
-    if (has(argc, argv, "--webtest") || has(argc, argv, "--weblaunch")) {
-        ipsaudio::WebOptions wo;
-        wo.webtest = has(argc, argv, "--webtest");
-        wo.launch_only = has(argc, argv, "--weblaunch");
-        wo.no_browser = has(argc, argv, "--no-browser");
-        for (int k = 1; k < argc; ++k) {
-            const std::string a = argv[k];
-            if (!a.empty() && a[0] == '-') continue;
-            wo.initial_file = a;
-        }
-        return ipsaudio::run_web_ui(wo);
-    }
     if (argc < 3) {
         usage(argc ? argv[0] : "indexpspaudio");
         return 2;

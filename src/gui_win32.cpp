@@ -38,7 +38,6 @@
 #include "notes.hpp"
 #include "audio_out.hpp"
 #include "pspsnd.hpp"
-#include "webui.hpp"
 #include "ui_font.hpp"
 
 using ipsaudio::Lang;
@@ -68,6 +67,8 @@ HWND g_loopStartLabel = nullptr;
 HWND g_loopInfo = nullptr;
 HWND g_loopEndLabel = nullptr;
 HWND g_loopChk = nullptr;
+HWND g_rateEdit = nullptr;
+HWND g_rateLabel = nullptr;
 bool g_loopPlay = true;   // "follow the loop points" checkbox
 
 Kind g_kind = KIND_NONE;
@@ -83,6 +84,7 @@ void layout(HWND hwnd);
 void fillList();
 void updateEditors(bool forceRow);
 void doStop();
+void doAppend(HWND hwnd);
 std::string exeDir();   // directory of the executable (for tool lookup)
 ipsaudio::Psbgm::Decoder g_decoder;   // ATRAC3+ backend (ffmpeg or at3tool)
 
@@ -99,7 +101,7 @@ int g_numCols = 0;
 std::vector<int> g_colW;
 
 // 1002/1003 (play/stop) live inside the transport card, not in this row.
-int ids[] = {1001, 1004, 1012, 1005, 1010, 1013, 1011, 1008};
+int ids[] = {1001, 1004, 1012, 1005, 1014, 1010, 1013, 1011, 1008};
 
 // ---------------------------------------------------------------- flat theme
 // The player uses a flat, light palette: white cards on a light grey page, one
@@ -739,6 +741,25 @@ void selectRow(int row) {
     }
 }
 
+// Default value for the "Rate" field: BGM tracks are always 44100, PSPSND samples
+// use the rate of the first entry (they are 16000/22050/32000 in this game).
+std::uint32_t default_rate() {
+    if (g_kind == KIND_BGM) return 44100;
+    if (g_kind == KIND_SND) {
+        for (const auto& sec : g_ps.sections) {
+            for (const auto& smp : sec.samples) return smp.rate;
+        }
+    }
+    return 44100;
+}
+
+void applyDefaultRate() {
+    if (!g_rateEdit) return;
+    wchar_t rb[32];
+    swprintf(rb, 32, L"%u", default_rate());
+    SetWindowTextW(g_rateEdit, rb);
+}
+
 void updateEditors(bool forceRow) {
     flushNote();
     g_selKind.clear();
@@ -931,6 +952,7 @@ void fillList() {
         setStatus(st);
     }
     updateEditors(true);
+    applyDefaultRate();
 }
 
 size_t pendingCount() {
@@ -1106,6 +1128,15 @@ void layout(HWND hwnd) {
         x += 96 + gap;
     }
     MoveWindow(GetDlgItem(hwnd, 1021), card.right - 102, row3, 102, editH, TRUE);
+    const int saveNoteX = card.right - 102 - 10;
+    const int rateEditW = 74;
+    const int rateEditX = saveNoteX - rateEditW;
+    if (g_rateEdit) {
+        MoveWindow(g_rateEdit, rateEditX, row3, rateEditW, editH, TRUE);
+        MoveWindow(g_rateLabel, rateEditX - 52, row3 + 4, 50, rowHeight(), TRUE);
+        ShowWindow(g_rateEdit, g_kind == KIND_NONE ? SW_HIDE : SW_SHOW);
+        ShowWindow(g_rateLabel, g_kind == KIND_NONE ? SW_HIDE : SW_SHOW);
+    }
 
     // ---- hint line + list + status
     const int hintY = row3 + editH + 6;
@@ -1653,6 +1684,90 @@ void doReplace(HWND hwnd) {
     setStatus(st);
 }
 
+// "Append WAV...": adds a brand new entry at the end of the selected segment
+// (PSPSND) or a brand new track (PSPBGM).  The rate field is the target sample
+// rate; 0 or an empty field means "keep the rate of the WAV".
+void doAppend(HWND hwnd) {
+    flushNote();
+    if (g_kind == KIND_NONE) {
+        MessageBoxW(hwnd, T(ipsaudio::S_NOFILE), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
+        return;
+    }
+    const int r = selRow();
+    if (g_kind == KIND_SND && (r < 0 || r >= (int)g_rows.size())) {
+        MessageBoxW(hwnd, T(ipsaudio::S_SELECT_FIRST), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
+        return;
+    }
+    wchar_t file[MAX_PATH] = L"";
+    OPENFILENAMEW ofn{};
+    ofn.lStructSize = sizeof(ofn);
+    ofn.hwndOwner = hwnd;
+    ofn.lpstrFilter = filter_wav();
+    ofn.lpstrFile = file;
+    ofn.nMaxFile = MAX_PATH;
+    ofn.lpstrTitle = T(ipsaudio::S_APPEND);
+    if (!GetOpenFileNameW(&ofn)) return;
+
+    std::uint32_t rate = 0;
+    if (g_rateEdit) {
+        wchar_t rb[32] = L"";
+        GetWindowTextW(g_rateEdit, rb, 32);
+        const long v = _wtol(rb);
+        if (v > 0) rate = (std::uint32_t)v;
+    }
+
+    std::string err;
+    if (g_kind == KIND_BGM) {
+        const ipsaudio::Psbgm::Decoder enc = ensureEncoder(hwnd, true);
+        if (!enc.ok()) return;
+        std::int64_t ls = -1, le = -1;
+        if (rate) {
+            std::size_t a = 0, b = 0;
+            if (read_loop_edits(rate, &a, &b)) {
+                ls = (std::int64_t)a;
+                le = (std::int64_t)b;
+            }
+        }
+        if (!g_bg.append_track(narrow(file), rate, ls, le, enc.path, &err)) {
+            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_APPENDFAIL), MB_ICONERROR);
+            return;
+        }
+        const int idx = g_bg.count() - 1;
+        const ipsaudio::BgmTrack* t = g_bg.track(idx);
+        flushNote();
+        fillList();
+        wchar_t st[300];
+        swprintf(st, 300, T(ipsaudio::S_ST_APPENDED), idx, 0, t ? t->rate : 0u,
+                 t ? t->size : (size_t)0);
+        setStatus(st);
+        return;
+    }
+
+    const int seg = g_rows[r].first;
+    std::int64_t ls = -1, le = -1;
+    if (rate) {
+        std::size_t a = 0, b = 0;
+        if (read_loop_edits(rate, &a, &b)) {
+            ls = (std::int64_t)a;
+            le = (std::int64_t)b;
+        }
+    }
+    if (!g_ps.append_sample(seg, narrow(file), rate, ls, le, &err)) {
+        MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_APPENDFAIL), MB_ICONERROR);
+        return;
+    }
+    int newIdx = 0;
+    const ipsaudio::Section sec = g_ps.section(seg);
+    if (!sec.samples.empty()) newIdx = (int)sec.samples.size() - 1;
+    fillList();
+    wchar_t st[300];
+    const ipsaudio::Sample* sp = nullptr;
+    if (newIdx >= 0 && newIdx < (int)sec.samples.size()) sp = &sec.samples[(size_t)newIdx];
+    swprintf(st, 300, T(ipsaudio::S_ST_APPENDED), seg, newIdx, sp ? sp->rate : 0u,
+             sp ? sp->size : (size_t)0);
+    setStatus(st);
+}
+
 void doSaveNote(HWND hwnd) {
     flushNote();
     wchar_t st[600];
@@ -1918,6 +2033,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             makeButton(hwnd, 1011, T(ipsaudio::S_REVERT));
             makeButton(hwnd, 1008, T(ipsaudio::S_LOG));
             makeButton(hwnd, 1013, T(ipsaudio::S_SAVE_EXPORT));
+            makeButton(hwnd, 1014, T(ipsaudio::S_APPEND));
             makeButton(hwnd, 1040, T(ipsaudio::S_TAB_SND));
             makeButton(hwnd, 1041, T(ipsaudio::S_TAB_BGM));
             ShowWindow(GetDlgItem(hwnd, 1013), SW_HIDE);
@@ -1962,6 +2078,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_loopEndLabel =
                 CreateWindowExW(0, L"STATIC", T(ipsaudio::S_LOOP_END), WS_CHILD, 0, 0, 0, 0, hwnd,
                                 nullptr, nullptr, nullptr);
+            g_rateLabel = CreateWindowExW(0, L"STATIC", T(ipsaudio::S_RATE), WS_CHILD, 0, 0, 0, 0,
+                                          hwnd, nullptr, nullptr, nullptr);
+            g_rateEdit = makeEdit(hwnd, 1029);
+            SetWindowTextW(g_rateEdit, L"44100");
             g_loopStartEdit = makeEdit(hwnd, 1023);
             g_loopEndEdit = makeEdit(hwnd, 1024);
             makeButton(hwnd, 1025, T(ipsaudio::S_LOOP_SAVE));
@@ -1970,7 +2090,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 if (w) ShowWindow(w, SW_HIDE);
             }
             // Digits only in the loop fields.
-            for (int id : {1023, 1024}) {
+            for (int id : {1023, 1024, 1029}) {
                 SendMessageW(GetDlgItem(hwnd, id), EM_SETLIMITTEXT, 12, 0);
             }
             SendMessageW(g_noteEdit, EM_SETLIMITTEXT, 512, 0);
@@ -2053,6 +2173,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     break;
                 }
                 case 1013: doSave(hwnd); break;
+        case 1014: doAppend(hwnd); break;
                 case 1040: switchTab(0); break;
                 case 1041: switchTab(1); break;
             }
@@ -2353,10 +2474,16 @@ void dumpUi(const wchar_t* file) {
         GetWindowTextW(g_loopInfo, info, 512);
         std::printf("info   [%s] vis=%d\n", u8(info).c_str(), (int)IsWindowVisible(g_loopInfo));
     }
-    const wchar_t* btns[] = {L"open", L"play", L"stop", L"export", L"exportwav", L"replace",
-                             L"apply", L"revert", L"log", L"notesave", L"loopsave"};
-    const int idsB[] = {1001, 1002, 1003, 1004, 1012, 1005, 1010, 1011, 1008, 1021, 1025};
-    for (int i = 0; i < 11; ++i) {
+    if (g_rateEdit) {
+        wchar_t rt[32] = L"";
+        GetWindowTextW(g_rateEdit, rt, 32);
+        std::printf("rate   [%s] vis=%d enabled=%d\n", u8(rt).c_str(),
+                    (int)IsWindowVisible(g_rateEdit), (int)IsWindowEnabled(g_rateEdit));
+    }
+    const wchar_t* btns[] = {L"open",    L"play",  L"stop",   L"export", L"exportwav", L"replace",
+                             L"append",  L"apply", L"revert", L"log",    L"notesave",  L"loopsave"};
+    const int idsB[] = {1001, 1002, 1003, 1004, 1012, 1005, 1014, 1010, 1011, 1008, 1021, 1025};
+    for (int i = 0; i < 12; ++i) {
         wchar_t t[128] = L"";
         HWND b = GetDlgItem(g_hwnd, idsB[i]);
         if (b) GetWindowTextW(b, t, 128);
@@ -2424,37 +2551,6 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     if (LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc)) {
         for (int i = 0; i < argc; ++i) args.push_back(argv[i]);
         LocalFree(argv);
-    }
-    // --web: run the browser based player UI instead of the Win32 window.
-    for (std::size_t i = 1; i < args.size(); ++i) {
-        if (args[i] != L"--web") continue;
-        ipsaudio::WebOptions wo;
-        wo.gui = true;
-        for (std::size_t k = 1; k < args.size(); ++k) {
-            const std::wstring& a = args[k];
-            if (a == L"--web") continue;
-            if (a == L"--no-browser") { wo.no_browser = true; continue; }
-            if (a == L"--webtest") { wo.webtest = true; continue; }
-            if (a == L"--weblaunch") { wo.launch_only = true; continue; }
-            if (a == L"--browser" && k + 1 < args.size()) { wo.browser = ipsaudio::wide_to_utf8(args[++k]); continue; }
-            if (a == L"--profile" && k + 1 < args.size()) { wo.profile = ipsaudio::wide_to_utf8(args[++k]); continue; }
-            if (a.empty() || a[0] == L'-') continue;
-            wo.initial_file = ipsaudio::wide_to_utf8(a);
-        }
-        return ipsaudio::run_web_ui(wo);
-    }
-    for (std::size_t i = 1; i < args.size(); ++i) {
-        if (args[i] != L"--webtest" && args[i] != L"--weblaunch") continue;
-        ipsaudio::WebOptions wo;
-        wo.webtest = (args[i] == L"--webtest");
-        wo.launch_only = (args[i] == L"--weblaunch");
-        wo.gui = true;
-        for (std::size_t k = 1; k < args.size(); ++k) {
-            const std::wstring& a = args[k];
-            if (a.empty() || a[0] == L'-') continue;
-            wo.initial_file = ipsaudio::wide_to_utf8(a);
-        }
-        return ipsaudio::run_web_ui(wo);
     }
     for (size_t i = 1; i + 1 < args.size(); ++i) {
         if (args[i] == L"--decoder" || args[i] == L"--ffmpeg") {

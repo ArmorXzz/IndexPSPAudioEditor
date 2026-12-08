@@ -122,6 +122,10 @@ enum StrId {
     S_MARK_TODO,
     S_MARK_CHECK,
     S_MARK_IDEA,
+    S_APPEND,
+    S_RATE,
+    S_ST_APPENDED,
+    S_TITLE_APPENDFAIL,
     S_COUNT
 };
 

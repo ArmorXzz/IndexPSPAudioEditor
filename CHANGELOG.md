@@ -1,3 +1,30 @@
+## v0.13.0 - 2026-12-08
+
+Native-only build: the HTML front-end is gone, the Win32 player is the only UI.
+
+### Changed
+- Removed the browser based front-end (`webui`, `http_server`, `webui_assets`) and the
+  `--web` / `--webtest` / `--weblaunch` / `--browser` / `--profile` / `--no-browser`
+  switches. Everything is compiled from C++ again, one executable, no local server.
+- README (EN / ZH / JA): the "Web UI" sections were replaced by "Appending new entries".
+
+### Added
+- **Append WAV…** in the native player (button `1014`) for both PSPSND and PSPBGM:
+  - PSPSND: the WAV is resampled to the requested rate, encoded as PS-ADPCM and
+    appended as a new sample of the selected segment (`Pspsnd::append_sample`).
+  - PSPBGM: the WAV is resampled then encoded to ATRAC3+ with `at3tool` and appended
+    as a new track (`Psbgm::append_track`).
+  - A new **Rate** field (`1029`) sets the target sample rate; `0` keeps the WAV's own.
+  - The new entry is staged in memory; the index is rebuilt only on **Save & export…**.
+
+### Fixed / clarified
+- `docs/DAT12.md` §9: DAT10 is container entry **7** (community numbering is `n-3`),
+  its header layout, the cue record layout, the PPTN program table, and the fact that
+  `note_hi` is always 0 so the lookup is an exact `note_lo` match.
+- DAT10 segment 1 (41 BGM property records) is a placeholder in this build.
+- The 126 unresolved cues + 6 empty-record cues are build differences (the cue table
+  is newer than the shipped audio), not a mapping error.
+
 # Changelog
 
 ## v0.12.2

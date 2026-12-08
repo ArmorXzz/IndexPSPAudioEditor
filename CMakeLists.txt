@@ -20,12 +20,12 @@ add_library(ipsaudio_core STATIC
   src/audio_other.cpp
   src/snd_names.cpp
     src/snd_cues.cpp
-  src/http_server.cpp
-  src/webui.cpp)
+  
+  )
 target_include_directories(ipsaudio_core PUBLIC src)
 # The web UI backend listens on 127.0.0.1 and opens native file pickers.
 if(WIN32)
-  target_link_libraries(ipsaudio_core PUBLIC ws2_32 comdlg32)
+  target_link_libraries(ipsaudio_core PUBLIC  comdlg32)
 endif()
 
 # ui_font.cpp is GUI-only (GDI/user32), keep it out of the core library so the

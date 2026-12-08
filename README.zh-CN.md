@@ -90,8 +90,7 @@ indexpspaudio other-list "E:\路径\vaw"          # 可以是文件夹或单个�
   1  aruki1.vaw    VAW      22050    1    16   2.794s    123406
 indexpspaudio other-wav "E:\路径\vaw\ame.vaw" -o ame.wav
 ```
-网页版（`--web`）的「其他」页签列出同样的文件，可直接试听，`导出 WAV…`
-写出解码后的音频。想固定端口而不是随机端口，设 `IPSAUDIO_WEB_PORT=18080`。
+同样的文件也可以用上面的命令行参数试听与导出。
 
 ## 底包（原版 BIN）
 
@@ -101,32 +100,15 @@ indexpspaudio other-wav "E:\路径\vaw\ame.vaw" -o ame.wav
 
 请仅配合你合法拥有的游戏副本使用；包内只有音频容器，不含任何代码。
 
-## 网页版界面（Web UI）
+## 追加新条目
 
-```
-indexpspaudio-gui.exe --web 某个\PSPSND.BIN 或 PSPBGM.BIN
-```
+选中一行 → 在「采样率」框里填目标采样率（填 `0` 表示沿用 WAV 自身采样率）→ 可选填
+A/B 循环点 → 点「追加 WAV…」：
 
-程序会在 `127.0.0.1` 上随机取一个空闲端口启动本地 HTTP 服务，然后用 Edge / Chrome
-的 `--app` 模式打开一个独立窗口（可调整大小，`⛶` 进入全屏）。前端（HTML/CSS/JS）
-编进 exe，所有解码、编码、循环点编辑、备注/标记与索引重建仍然在 C++ 内核里完成，
-浏览器只是视图；服务只监听本机回环地址。
+* PSPSND —— 新样本编码为 PS-ADPCM，追加到所选行所在的段末；
+* PSPBGM —— 先按目标采样率重采样，再用 `at3tool` 编码成 ATRAC3+，作为新轨道追加。
 
-网页版可以**追加新条目**：选择 WAV、手动指定采样率（或沿用源采样率）、可选设置
-A/B 循环点，程序按目标采样率重采样并编码（PSPSND 用 PS-ADPCM，PSPBGM 用 at3tool
-的 ATRAC3+），条目先保存在内存中；只有按「保存并导出…」时才一次性重建索引并写盘。
-### 网页打不开时怎么办
-
-即使没有任何浏览器能被拉起，服务本身也会启动。此时：
-
-1. 控制台**和** exe 同目录的 `IndexPSPAudioEditor.log` 里都会打印 URL，手动打开即可；
-2. 加 `--no-browser` 只跑服务、不启动浏览器；
-3. 加 `--webtest` 只启动服务并自测 `/`、`/app.css`、`/app.js`、`/api/rows`，
-   打印结果后退出（用于证明后端正常）；
-4. 加 `--weblaunch` 启动服务、拉起浏览器后立即退出；
-5. `--browser <msedge.exe|chrome.exe 路径>`、`--profile <目录>`、
-   `IPSAUDIO_WEB_PORT=<端口>` 可分别覆盖浏览器探测、`--user-data-dir` 与端口。
-
+新条目只存在于内存，按「保存并导出…」时才一次性重建索引并写盘。
 
 ## 名称表（DAT12）
 
@@ -152,7 +134,6 @@ indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
 - `sndnames --q <文本>` 同时搜索两张表，`--limit N` 限制输出条数。
 - 全部名称的中文译名、交叉对照表与格式说明见 [docs/DAT12.md](docs/DAT12.md)
   与 `docs/dat12/*.csv`。
-- 网页版列表上方有搜索框，按同样的名称过滤。
 
 ## 其他格式
 

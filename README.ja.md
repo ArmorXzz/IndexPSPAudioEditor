@@ -100,9 +100,7 @@ indexpspaudio other-list "E:\path\to\vaw"        # フォルダでも単一フ�
   1  aruki1.vaw    VAW      22050    1    16   2.794s    123406
 indexpspaudio other-wav "E:\path\to\vaw\ame.vaw" -o ame.wav
 ```
-Web UI（`--web`）の「その他」タブでも同じ一覧が出て、試聴と
-`Export WAV…` ができます。固定ポートにしたい場合は
-`IPSAUDIO_WEB_PORT=18080` を設定してください。
+同じファイルは上記のコマンドラインからも試聴・書き出しできます。
 
 ## ベースファイル（元の BIN）
 
@@ -140,7 +138,6 @@ indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
 - `sndnames --q <文字列>` は両方の表を検索し、`--limit N` で件数を制限します。
 - 中国語訳・対応表・形式の説明は [docs/DAT12.md](docs/DAT12.md) と
   `docs/dat12/*.csv` にあります。
-- Web UI ではリスト上部の検索ボックスが同じ名前で絞り込みます。
 
 ## その他の形式
 
@@ -308,35 +305,15 @@ FFmpeg は最小構成（`--disable-everything` に `atrac3p` デコーダ、`wa
 `at3tool.exe`（SCEI ATRAC3plus Codec Tool 2.0.0.0）と突き合わせて検証しました。特に ATRAC3plus の
 ループ／バイアスの挙動についてお世話になっています。
 
-## Web UI（ブラウザ版プレイヤー）
+## 新しい項目の追加
 
-```
-indexpspaudio-gui.exe --web 任意\PSPSND.BIN または PSPBGM.BIN
-```
+行を選び、「サンプルレート」欄に目標のサンプルレートを入力（`0` なら WAV 自身の
+レートを使用）、必要なら A/B ループ点を設定して **WAV を追加…** を押します。
 
-`127.0.0.1` の空きポートで小さな HTTP サーバーを起動し、Edge / Chrome を
-`--app` モードで開きます（ウィンドウのリサイズ可、`⛶` で全画面）。フロントエンド
-（HTML/CSS/JS）は exe に埋め込まれており、デコード・エンコード・ループ点の編集・
-メモ／マーク・索引の再構築はすべて C++ コア側で行われます（ブラウザは表示のみ、
-待ち受けはループバックのみ）。
+* PSPSND — 新しいサンプルを PS-ADPCM で符号化し、選択行のセクション末尾に追加します。
+* PSPBGM — 目標レートへリサンプルした後 `at3tool` で ATRAC3+ に符号化し、新しい
+  トラックとして追加します。
 
-ブラウザ版では**新しいエントリの追加**ができます。WAV を選び、サンプルレートを
-手動指定（または元のレートを維持）し、必要なら A/B ループ点を設定すると、
-リサンプリング後にエンコード（PSPSND は PS-ADPCM、PSPBGM は at3tool の ATRAC3+）
-してメモリ上に追加されます。索引の再構築と書き出しは「保存して書き出し…」を
-押したとき一度だけ行われます。
-### ブラウザが開かないとき
-
-ブラウザを起動できなくてもサーバー自体は必ず起動します。その場合は：
-
-1. コンソールと exe と同じフォルダの `IndexPSPAudioEditor.log` に URL が出るので、
-   手動で開いてください。
-2. `--no-browser` を付けるとサーバーのみ起動します。
-3. `--webtest` はサーバーを起動し `/`、`/app.css`、`/app.js`、`/api/rows` を
-   自己テストして結果を表示し終了します（バックエンドの確認用）。
-4. `--weblaunch` はサーバーを起動し、ブラウザを開いてすぐ終了します。
-5. `--browser <msedge.exe|chrome.exe のパス>`、`--profile <フォルダ>`、
-   環境変数 `IPSAUDIO_WEB_PORT=<ポート>` で検出結果・`--user-data-dir`・
-   ポートを上書きできます。
-
+追加した項目はメモリ上だけに存在し、**保存して書き出し…** を押したときに一度だけ
+索引を再構築して BIN を書き出します。
 

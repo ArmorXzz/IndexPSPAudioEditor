@@ -449,3 +449,85 @@ indexpspaudio PSPSND.BIN sndnames --csv docs/dat12/DAT12_to_PSPSND.csv
    是否存在其它取值，3013 条里没出现。
 5. **DAT10 段 1（41 条）**：应是 BGM 的音量 / 音高属性，
    布局与 cue 相同（16 字节），但字段语义（尤其 `note` 位）未逐条验证。
+
+## 9. v0.13 修正与补充（本轮查证）
+
+### 9.1 文件定位：DAT10 是 DAT.BIN 的第 7 个容器条目
+
+`DAT.BIN` 的条目编号与社区编号差 3（社区 `DAT[n]` = 容器条目 `n-3`）：
+
+| 社区编号 | 容器条目 | 长度 | 内容 |
+|---|---|---|---|
+| DAT[10] | **7** | 48,896 B | 本文件（cue 属性 + BGM 属性） |
+| DAT[11] | 8 | 48,896 B | 同上的大端孪生（不使用） |
+| DAT[12] | 9 | 78,704 B | 3013 条名称 + 41 条 BGM 名称 |
+| DAT[13] | 10 | 78,704 B | 同上的大端孪生（不使用） |
+
+> 早期脚本把「条目 10」当成 DAT10，实际读到的是 DAT[13]（名称表）。凡是按 `DAT[n]` 讨论时必须先做 `-3` 换算。
+
+### 9.2 DAT10 头部（小端）
+
+```
++0x00 u32 2           段数
++0x04 u32 0xBEFC      数据区结束偏移
++0x08 u32 0x1C        段0 指针（cue 记录）
++0x0C u32 0xBC6C      段1 指针（BGM 属性记录）
++0x10 u32 41          段1 条数
++0x14 u32 0x1C        段0 指针（重复）
++0x18 u32 0xBC5=3013  段0 条数
++0x1C ...             段0：3013 × 16 B cue 记录
++0xBC6C ...           段1：41 × 16 B BGM 属性记录
+```
+`0x1C + 3013 × 16 = 0xBC6C`、`0xBC6C + 41 × 16 = 0xBEFC`，与头部字段精确吻合。
+
+### 9.3 cue 记录（16 B，小端）
+
+```
++0 u16 section_id   PSPSND 段号，1 基（0xFFFF = 无段）
++2 u16 kind         0 = SE（走 PPTN 程序表），1 = 语音（note 即 PPVA 记录号）
++4 u16 prgno        本作恒 0
++6 u16 note         SE：音符；语音：记录号
++8 u16 恒 0
++10 u16 volume      100 / 200
++12 u16 pitch       127 = 原速
++14 u16 恒 0
+```
+
+### 9.4 PPTN 程序表（`Shade_SeGetPhdAttr` 读的就是它）
+
+```
+PPTN 头 8 × u32：magic / size / 0x60（项长）/ -1 / 0 / count / -1 / -1
+项：+0x20 起，每项 0x60 字节
+    +0x00 u32 record     目标 PPVA 记录号
+    +0x04 u32 volume
+    +0x10 u16 note_lo
+    +0x14 u16 note_hi    **本作恒 0**
+```
+**关键修正**：`note_hi` 恒为 0，所以匹配**不是区间**，而是 `note_lo == note` 的**精确相等**。
+`note_lo` 的取值规律是 `base + 项序号`，`base` 因段而异：多数 SE 段用 36（即 note 36 起），
+少数段用 0（例如段 184 的 `0..13`）。
+
+铁证（段 184，`SE_ADV_*`）：程序表 `note 0..13`，其中 `prg5 → record 2 (note 5)`、
+`prg7 → record 1 (note 7)`，因此 `SE_ADV_05_PUSH` 与 `SE_ADV_02_BLOW2` 共用同一段音频，
+`SE_ADV_08_WALK` 落在 `record 6` —— 与 DTALK 事件里的用法一致。
+
+### 9.5 DAT10 段 1：BGM 属性表（41 条，本作是占位）
+
+41 条记录全部是同一个模式：`sid = 1..40`（第 41 条 `0xFFFF` 结尾）、`kind 0`、
+`prg 0`、`note 455`、`vol 0`、`pitch 0`。也就是说这一版游戏**没有为任何 BGM 写入
+单独的增益/音高属性**，字段结构保留但内容为占位值。
+
+### 9.6 未解析的 126 条与空记录 6 条：是构建差异，不是解析错误
+
+* **126 条未解析** = 125 条 `note-out-of-range` + 1 条 `no-section`。
+  125 条里集中在两类：`SE_INDEX_RESULT_LVUP` 及 `DUMMY1..6`（段 2）、
+  `SE_INDEX_SCENESEL_COMP` 及 `DUMMY1..6`（段 4），其余同类散落在若干 SE 段。
+  这些段在该版本里只导出了 5 / 1 个程序，而 cue 表要求的 note 在其范围之外
+  （段 2 只有 note 36..40，cue 却要 41..47）⇒ **cue 表比本作实际导出的音频更新**。
+* **6 条 `empty-record`**（`SE_ACEL_ATK_STEP` / `SE_ACEL_ATK_KICK` / `SE_ITSU_PART_ROLL_SPEAR` /
+  `SE_KAZA_ATK_FLIP` / `SE_KAZA_ATK_SHOT_IMPACT` / `SE_KAZA_ATK_POD_BURST`）指向
+  段 24 / 41 / 42 中不存在的记录号（程序表给到 record 6/4/1/8，而该段实际只有更少的样本）。
+  同样是「表比音频多」的同一现象。
+* 结论：这 132 条**在本作里不会发声**，编辑器把它们显示为 `(unresolved: …)` 是正确行为，
+  不需要再猜映射。若要补齐，只能新增对应音频（编辑器已支持「追加 WAV…」+ 手工采样率）。
+

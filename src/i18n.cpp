@@ -127,6 +127,10 @@ const wchar_t* kZh[] = {
     L"待更改",
     L"待探明",
     L"有意思",
+    L"追加 WAV…",
+    L"采样率",
+    L"已追加新条目：段 %d #%d（%u Hz，%zu 字节）",
+    L"追加失败",
 };
 
 const wchar_t* kEn[] = {
@@ -242,6 +246,10 @@ const wchar_t* kEn[] = {
     L"To change",
     L"To investigate",
     L"Interesting",
+    L"Append WAV…",
+    L"Rate",
+    L"Added a new entry: segment %d #%d (%u Hz, %zu bytes)",
+    L"Append failed",
 };
 
 const wchar_t* kJa[] = {
@@ -357,6 +365,10 @@ const wchar_t* kJa[] = {
     L"変更予定",
     L"調査予定",
     L"興味あり",
+    L"WAV を追加…",
+    L"サンプルレート",
+    L"新しい項目を追加しました：セクション %d #%d（%u Hz、%zu バイト）",
+    L"追加に失敗しました",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");

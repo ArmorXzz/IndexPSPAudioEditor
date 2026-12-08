@@ -103,9 +103,7 @@ indexpspaudio other-list "E:\path\to\vaw"        # a folder or a single file
   1  aruki1.vaw    VAW      22050    1    16   2.794s    123406
 indexpspaudio other-wav "E:\path\to\vaw\ame.vaw" -o ame.wav
 ```
-In the web UI (`--web`) the tab lists the same files, the player previews them and
-`Export WAV…` writes the decoded audio.  Set `IPSAUDIO_WEB_PORT=18080` if you want
-a fixed port instead of a random one.
+The same files can be previewed and decoded from the command line shown above.
 
 ## Base files (original BINs)
 
@@ -117,42 +115,18 @@ base instead of a half-edited file (re-encoding the same sample repeatedly degra
 Use them only with a copy of the game you legally own; they contain no code, only audio containers
 from *Toaru Majutsu no Index PSP*.
 
-## Web UI mode
+## Appending new entries
 
-```
-indexpspaudio-gui.exe --web [path\to\PSPSND.BIN | PSPBGM.BIN]
-```
+Select a row, put the target sample rate in the **Rate** field (leave `0` to keep
+the WAV's own rate), optionally set A/B loop points, then press **Append WAV…**:
 
-The editor then
+* PSPSND — a new sample is encoded as PS-ADPCM and appended to the segment of the
+  selected row;
+* PSPBGM — the WAV is resampled to the requested rate and encoded with `at3tool`
+  (ATRAC3+), then appended as a new track.
 
-1. starts a tiny HTTP server bound to `127.0.0.1` on a free port,
-2. opens Microsoft Edge or Google Chrome with `--app=<url>` so it looks like a
-   normal application window (resizable, `⛶` enters full screen),
-3. serves the player UI from resources compiled into the executable.
-
-All decoding, encoding, loop-point editing, note/mark sidecars and the index
-rebuild still run in the C++ core; the browser is only a view. Nothing is
-exposed outside `127.0.0.1`, and `/api/quit` (or closing the console window)
-shuts the server down.
-
-The web UI can append new entries: pick a WAV, choose the sample rate, set
-optional A/B loop points, and the entry is encoded and appended in memory. The
-index is rebuilt only when you press **Save & export…**.
-### If the browser window does not open
-
-The server always starts, even when no browser can be launched. In that case:
-
-1. the URL is printed on the console **and** written to `IndexPSPAudioEditor.log`
-   next to the executable — open it manually;
-2. add `--no-browser` to keep the server running without launching anything;
-3. add `--webtest` to only start the server, hit `/`, `/app.css`, `/app.js` and
-   `/api/rows`, print the result and exit (proves the backend is fine);
-4. add `--weblaunch` to start the server, launch a browser and exit;
-5. `--browser <path-to-msedge.exe|chrome.exe>`, `--profile <dir>` and the
-   `IPSAUDIO_WEB_PORT=<port>` environment variable override the detection,
-   the `--user-data-dir` and the port.
-
-
+The new entry only lives in memory until you press **Save & export…**, which
+rebuilds the container index once and writes the BIN.
 ## Cue names (DAT12)
 
 The game stores the human readable name of every sound in **DAT12** (slot 12 of
@@ -181,7 +155,6 @@ indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
 - `sndnames --q <text>` searches both tables, `--limit N` caps the output.
 - Chinese translations of all names, the full cross reference and the format
   description are in [docs/DAT12.md](docs/DAT12.md) and `docs/dat12/*.csv`.
-- The web UI has a search box above the list that filters on the same names.
 
 ## Other formats
 
