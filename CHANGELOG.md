@@ -1,3 +1,26 @@
+## v0.13.4
+
+### Layout: the transport card follows the branch row
+
+When the branch tabs appear the list of sub-folders used to be drawn right on
+top of the transport card (play / stop / time / seek bar) — the card was
+positioned from a constant offset that ignored the extra row.
+
+* New `branch_row_h()` returns the height of the branch row (0 when no branch
+  button is shown); both `layout()` and `card_rect()` use it, so the action row,
+  the transport card, the note row, the hint line and the list all move down
+  together.
+* `refresh_branches()` now re-runs `layout()` after showing or hiding the
+  buttons, so the geometry no longer depends on the caller's call order.
+* Verified with `--uiprobe` (new `rects` line):
+
+```
+branches 3 [<- SDB] [se] [sys]
+rects play=28,148  act=14,90  br0=14,52  card=14,134  list=14,338   (rows 146)
+branches 0
+rects play=28,110  act=14,52  br0=0,0    card=14,96   list=14,300   (PSPSND)
+```
+
 ## v0.13.3
 
 ### Other page: sub-folders as branch tabs

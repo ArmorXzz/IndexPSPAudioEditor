@@ -1166,6 +1166,17 @@ bool read_loop_edits(std::uint32_t rate, std::size_t* a, std::size_t* b) {
 
 RECT card_rect(HWND hwnd);
 
+// Height of the branch-tab row: 0 when no branch button is shown.  The
+// transport card and the action row both start below this row, so the card has
+// to move down whenever the branch tabs appear.
+int branch_row_h(HWND hwnd) {
+    for (int i = 0; i < kBranchBtns; ++i) {
+        HWND b = GetDlgItem(hwnd, kBranchBtnBase + i);
+        if (b && (GetWindowLongW(b, GWL_STYLE) & WS_VISIBLE)) return rowHeight() + 8 + 8;
+    }
+    return 0;
+}
+
 void layout(HWND hwnd) {
     RECT rc;
     GetClientRect(hwnd, &rc);
@@ -1183,12 +1194,8 @@ void layout(HWND hwnd) {
         tx += 108 + gap;
     }
     int actionY = pad + tabH + 8;
-    int branchN = 0;
-    for (int i = 0; i < kBranchBtns; ++i) {
-        HWND b = GetDlgItem(hwnd, kBranchBtnBase + i);
-        if (b && IsWindowVisible(b)) ++branchN;
-    }
-    if (branchN > 0) {
+    const int branchH = branch_row_h(hwnd);
+    if (branchH > 0) {
         int bxx = pad;
         for (int i = 0; i < kBranchBtns; ++i) {
             HWND b = GetDlgItem(hwnd, kBranchBtnBase + i);
@@ -1196,7 +1203,7 @@ void layout(HWND hwnd) {
             MoveWindow(b, bxx, actionY, 132, tabH, TRUE);
             bxx += 132 + gap;
         }
-        actionY += tabH + 8;
+        actionY += branchH;
     }
 
     // ---- action row
@@ -1405,24 +1412,28 @@ void refresh_branches(HWND hwnd) {
     for (int i = 0; i < kBranchBtns; ++i) {
         if (HWND b = GetDlgItem(hwnd, kBranchBtnBase + i)) ShowWindow(b, SW_HIDE);
     }
-    if (g_kind != KIND_OTHER || !g_other.is_dir) return;
-    const std::wstring rootW = widen(g_other.root);
-    const std::wstring up = parent_dir(rootW);
-    if (!up.empty()) g_branchTarget.push_back(up);
-    for (const std::wstring& d : list_subdirs(rootW)) {
-        if ((int)g_branchTarget.size() >= kBranchBtns) break;
-        g_branchTarget.push_back(d);
+    if (g_kind == KIND_OTHER && g_other.is_dir) {
+        const std::wstring rootW = widen(g_other.root);
+        const std::wstring up = parent_dir(rootW);
+        if (!up.empty()) g_branchTarget.push_back(up);
+        for (const std::wstring& d : list_subdirs(rootW)) {
+            if ((int)g_branchTarget.size() >= kBranchBtns) break;
+            g_branchTarget.push_back(d);
+        }
+        for (size_t i = 0; i < g_branchTarget.size(); ++i) {
+            HWND b = GetDlgItem(hwnd, kBranchBtnBase + (int)i);
+            if (!b) continue;
+            std::wstring label = leaf_name(g_branchTarget[i]);
+            if (label.size() > 15) label = label.substr(0, 14) + L"\u2026";
+            if (i == 0 && !up.empty()) label = L"\u2190 " + label;
+            SetWindowTextW(b, label.c_str());
+            ShowWindow(b, SW_SHOW);
+        }
+        logf("gui: branches %zu", g_branchTarget.size());
     }
-    for (size_t i = 0; i < g_branchTarget.size(); ++i) {
-        HWND b = GetDlgItem(hwnd, kBranchBtnBase + (int)i);
-        if (!b) continue;
-        std::wstring label = leaf_name(g_branchTarget[i]);
-        if (label.size() > 15) label = label.substr(0, 14) + L"\u2026";
-        if (i == 0 && !up.empty()) label = L"\u2190 " + label;
-        SetWindowTextW(b, label.c_str());
-        ShowWindow(b, SW_SHOW);
-    }
-    logf("gui: branches %zu", g_branchTarget.size());
+    // The branch row changes the height of everything above the transport card,
+    // so re-lay out here instead of relying on the caller's ordering.
+    layout(hwnd);
 }
 
 void doOpen(HWND hwnd) {
@@ -1608,7 +1619,7 @@ RECT card_rect(HWND hwnd) {
     const int pad = 14;
     const int btnH = rowHeight() + 12;
     const int cardH = rowHeight() * 3 + 64;
-    const int top = pad + (rowHeight() + 8) + 8 + btnH + 10;
+    const int top = pad + (rowHeight() + 8) + 8 + branch_row_h(hwnd) + btnH + 10;
     RECT r{pad, top, rc.right - pad, top + cardH};
     return r;
 }
@@ -2857,6 +2868,26 @@ void dumpUi(const wchar_t* file) {
                 std::printf(" [%s]", u8(bt).c_str());
             }
             std::printf("\n");
+        }
+        {
+            auto pr = [](const char* tag, HWND h) {
+                if (!h) { std::printf(" %s=-", tag); return; }
+                RECT r{};
+                GetWindowRect(h, &r);
+                POINT p{r.left, r.top}, q{r.right, r.bottom};
+                ScreenToClient(g_hwnd, &p);
+                ScreenToClient(g_hwnd, &q);
+                std::printf(" %s=%d,%d,%dx%d", tag, (int)p.x, (int)p.y,
+                            (int)(q.x - p.x), (int)(q.y - p.y));
+            };
+            std::printf("rects");
+            pr("play", GetDlgItem(g_hwnd, 1002));
+            pr("act", GetDlgItem(g_hwnd, 1001));
+            pr("br0", GetDlgItem(g_hwnd, kBranchBtnBase));
+            pr("list", g_list);
+            const RECT cr = card_rect(g_hwnd);
+            std::printf(" card=%d,%d,%dx%d\n", (int)cr.left, (int)cr.top,
+                        (int)(cr.right - cr.left), (int)(cr.bottom - cr.top));
         }
         std::printf("seek   [%s] vis=%d  time [%s] vis=%d\n", u8(g_seek ? L"seek" : L"-").c_str(),
                     g_seek ? (int)IsWindowVisible(g_seek) : 0, u8(tl).c_str(),
