@@ -2480,6 +2480,22 @@ void dumpUi(const wchar_t* file) {
         std::printf("rate   [%s] vis=%d enabled=%d\n", u8(rt).c_str(),
                     (int)IsWindowVisible(g_rateEdit), (int)IsWindowEnabled(g_rateEdit));
     }
+    {
+        RECT cr;
+        GetClientRect(g_hwnd, &cr);
+        std::printf("client %ld x %ld\n", (long)cr.right, (long)cr.bottom);
+        const int probeIds[] = {1001, 1005, 1014, 1010, 1013, 1008, 1029, 1040, 1041};
+        for (int id : probeIds) {
+            HWND w = GetDlgItem(g_hwnd, id);
+            if (!w) { std::printf("rect %d (none)\n", id); continue; }
+            RECT r;
+            GetWindowRect(w, &r);
+            MapWindowPoints(nullptr, g_hwnd, (LPPOINT)&r, 2);
+            std::printf("rect %d  %ld,%ld %ldx%ld  vis=%d\n", id, (long)r.left, (long)r.top,
+                        (long)(r.right - r.left), (long)(r.bottom - r.top),
+                        (int)IsWindowVisible(w));
+        }
+    }
     const wchar_t* btns[] = {L"open",    L"play",  L"stop",   L"export", L"exportwav", L"replace",
                              L"append",  L"apply", L"revert", L"log",    L"notesave",  L"loopsave"};
     const int idsB[] = {1001, 1002, 1003, 1004, 1012, 1005, 1014, 1010, 1011, 1008, 1021, 1025};
@@ -2741,7 +2757,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
                                    GetSystemMetrics(SM_CYSMICON), LR_DEFAULTCOLOR);
     RegisterClassExW(&wc);
 
-    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"IndexPSPAudioEditor", WS_OVERLAPPEDWINDOW,
+    HWND hwnd = CreateWindowExW(0, wc.lpszClassName, L"IndexPSPAudioEditor v0.13.0", WS_OVERLAPPEDWINDOW,
                                 60, 50, 1240, 700, nullptr, nullptr, inst, nullptr);
     // The task bar button is created from the window icon, not from the class icon, so set
     // both sizes explicitly once the window exists.
