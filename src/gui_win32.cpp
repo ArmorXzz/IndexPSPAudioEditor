@@ -20,6 +20,7 @@
 #endif
 #include <windows.h>
 #include <shlobj.h>
+#include <shobjidl.h>
 #include <windowsx.h>
 #include <commctrl.h>
 #include <mmsystem.h>
@@ -557,8 +558,10 @@ bool parse_span(const std::wstring& text, std::uint32_t rate, std::uint32_t* out
     return true;
 }
 
-// Reads the WAV that the ATRAC3+ decoder wrote (16-bit PCM) keeping its channel
-// count, so the music preview stays stereo instead of being down-mixed.
+// Reads a PCM/float WAV and converts it to 16-bit samples, keeping the channel
+// count so previews stay stereo.  8/16/24/32-bit integer PCM and 32/64-bit IEEE
+// float are all accepted: game rips are frequently 24-bit (e.g. YuzuSoft VAW
+// banks), and refusing those made perfectly valid files look "unrecognised".
 bool load_wav16(const std::wstring& path, ipsaudio::AudioClip* clip, std::string* err) {
     FILE* f = _wfopen(path.c_str(), L"rb");
     if (!f) {
@@ -575,22 +578,23 @@ bool load_wav16(const std::wstring& path, ipsaudio::AudioClip* clip, std::string
         return false;
     }
     size_t pos = 12;
-    uint16_t channels = 0, bits = 0;
+    uint16_t tag = 0, channels = 0, bits = 0, block_align = 0;
     uint32_t rate = 0;
     size_t data_off = 0, data_len = 0;
     while (pos + 8 <= b.size()) {
-        uint32_t len;
+        uint32_t len = 0;
         std::memcpy(&len, &b[pos + 4], 4);
         const char* id = (const char*)&b[pos];
         if (std::memcmp(id, "fmt ", 4) == 0 && pos + 8 + 16 <= b.size()) {
-            uint16_t tag;
             std::memcpy(&tag, &b[pos + 8], 2);
             std::memcpy(&channels, &b[pos + 10], 2);
             std::memcpy(&rate, &b[pos + 12], 4);
+            std::memcpy(&block_align, &b[pos + 20], 2);
             std::memcpy(&bits, &b[pos + 22], 2);
-            if (tag != 1) {
-                if (err) *err = "decoded wav is not integer PCM";
-                return false;
+            // WAVE_FORMAT_EXTENSIBLE: the real format is the first two bytes of
+            // the SubFormat GUID at +24.
+            if (tag == 0xFFFE && len >= 40 && pos + 8 + 26 <= b.size()) {
+                std::memcpy(&tag, &b[pos + 8 + 24], 2);
             }
         } else if (std::memcmp(id, "data", 4) == 0) {
             data_off = pos + 8;
@@ -600,15 +604,58 @@ bool load_wav16(const std::wstring& path, ipsaudio::AudioClip* clip, std::string
         }
         pos += 8 + len + (len & 1);
     }
-    if (!channels || bits != 16 || !rate || !data_len) {
-        if (err) *err = "decoded wav has no 16-bit PCM data";
+    if (!channels || !rate || !data_len || !block_align || !bits) {
+        if (err) *err = "wav has no usable fmt/data chunk";
+        return false;
+    }
+    const size_t bps = bits / 8;
+    if (!bps || block_align < channels * bps) {
+        if (err) *err = "wav has an inconsistent block alignment";
+        return false;
+    }
+    const size_t frames = data_len / block_align;
+    if (!frames) {
+        if (err) *err = "wav has no frames";
+        return false;
+    }
+    const bool is_float = (tag == 3);
+    if (!(tag == 1 || tag == 3)) {
+        if (err) *err = "wav is neither integer PCM nor IEEE float";
+        return false;
+    }
+    if (tag == 1 && !(bits == 8 || bits == 16 || bits == 24 || bits == 32)) {
+        if (err) *err = "unsupported PCM bit depth";
+        return false;
+    }
+    if (tag == 3 && !(bits == 32 || bits == 64)) {
+        if (err) *err = "unsupported float bit depth";
         return false;
     }
     clip->rate = rate;
     clip->channels = channels;
-    clip->frames = data_len / (2 * (size_t)channels);
-    clip->pcm.resize(clip->frames * channels);
-    std::memcpy(clip->pcm.data(), &b[data_off], clip->frames * channels * 2);
+    clip->frames = frames;
+    clip->pcm.resize(frames * channels);
+    const unsigned char* p = &b[data_off];
+    for (size_t i = 0; i < frames * channels; ++i) {
+        const unsigned char* q = p + i * bps;
+        double v = 0.0;
+        if (tag == 1) {
+            if (bits == 8) v = ((int)q[0] - 128) / 128.0;
+            else if (bits == 16) { int16_t t; std::memcpy(&t, q, 2); v = t / 32768.0; }
+            else if (bits == 24) {
+                int32_t t = (int32_t)((uint32_t)q[0] | ((uint32_t)q[1] << 8) |
+                                      ((uint32_t)q[2] << 16));
+                if (t & 0x800000) t |= (int32_t)0xFF000000;  // sign extend
+                v = t / 8388608.0;
+            } else { int32_t t; std::memcpy(&t, q, 4); v = t / 2147483648.0; }
+        } else {
+            if (bits == 32) { float t; std::memcpy(&t, q, 4); v = t; }
+            else { double t; std::memcpy(&t, q, 8); v = t; }
+        }
+        if (v > 1.0) v = 1.0;
+        if (v < -1.0) v = -1.0;
+        clip->pcm[i] = (std::int16_t)(v * 32767.0 + (v >= 0 ? 0.5 : -0.5));
+    }
     return true;
 }
 
@@ -1216,19 +1263,66 @@ void closeCurrent() {
     g_rows.clear();
 }
 
+// Vista+ folder picker.  BIF_NEWDIALOGSTYLE (the classic shell dialog) silently
+// fails unless the thread has initialised COM, which is exactly what made
+// "Open…" on the Other page look dead.  IFileOpenDialog has no such trap and is
+// the dialog users expect for "pick a folder".
+bool pick_folder(HWND owner, std::wstring* out) {
+    IFileOpenDialog* dlg = nullptr;
+    HRESULT hr = CoCreateInstance(CLSID_FileOpenDialog, nullptr, CLSCTX_INPROC_SERVER,
+                                  IID_PPV_ARGS(&dlg));
+    if (FAILED(hr) || !dlg) {
+        logf("pick_folder: CoCreateInstance failed hr=0x%08lx", (unsigned long)hr);
+        return false;
+    }
+    DWORD opts = 0;
+    if (SUCCEEDED(dlg->GetOptions(&opts))) {
+        dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM | FOS_PATHMUSTEXIST);
+    }
+    bool ok = false;
+    hr = dlg->Show(owner);
+    if (SUCCEEDED(hr)) {
+        IShellItem* item = nullptr;
+        if (SUCCEEDED(dlg->GetResult(&item)) && item) {
+            PWSTR psz = nullptr;
+            if (SUCCEEDED(item->GetDisplayName(SIGDN_FILESYSPATH, &psz)) && psz) {
+                *out = psz;
+                CoTaskMemFree(psz);
+                ok = true;
+            }
+            item->Release();
+        }
+    } else {
+        logf("pick_folder: Show hr=0x%08lx", (unsigned long)hr);
+    }
+    dlg->Release();
+    return ok;
+}
+
+// Classic fallback (also used when COM is unavailable).
+bool pick_folder_classic(HWND owner, std::wstring* out) {
+    BROWSEINFOW bi{};
+    bi.hwndOwner = owner;
+    bi.lpszTitle = T(ipsaudio::S_OPEN_FOLDER);
+    bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_USENEWUI;
+    LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
+    if (!pidl) return false;
+    wchar_t dir[MAX_PATH] = L"";
+    const BOOL got = SHGetPathFromIDListW(pidl, dir);
+    CoTaskMemFree(pidl);
+    if (!got || !dir[0]) return false;
+    *out = dir;
+    return true;
+}
+
 void doOpen(HWND hwnd) {
     if (g_tab == 2) {
-        // Other page: browse for a folder (game audio banks are folder-shaped).
-        BROWSEINFOW bi{};
-        bi.hwndOwner = hwnd;
-        bi.lpszTitle = T(ipsaudio::S_OPEN);
-        bi.ulFlags = BIF_RETURNONLYFSDIRS | BIF_NEWDIALOGSTYLE;
-        LPITEMIDLIST pidl = SHBrowseForFolderW(&bi);
-        if (!pidl) return;
-        wchar_t dir[MAX_PATH] = L"";
-        SHGetPathFromIDListW(pidl, dir);
-        CoTaskMemFree(pidl);
-        if (!dir[0]) return;
+        // Other page: pick a folder (game audio banks are folder-shaped).
+        std::wstring dir;
+        if (!pick_folder(hwnd, &dir) && !pick_folder_classic(hwnd, &dir)) {
+            logf("gui: folder picker returned nothing");
+            return;
+        }
         ipsaudio::OtherScan scan;
         std::string err;
         closeCurrent();
@@ -2128,7 +2222,8 @@ void applyKindLabels(HWND hwnd) {
     for (int id : {1040, 1041, 1042}) {
         if (HWND b = GetDlgItem(hwnd, id)) InvalidateRect(b, nullptr, TRUE);
     }
-    SetWindowTextW(GetDlgItem(hwnd, 1001), T(ipsaudio::S_OPEN));
+    SetWindowTextW(GetDlgItem(hwnd, 1001),
+                   T((g_tab == 2) ? ipsaudio::S_OPEN_FOLDER : ipsaudio::S_OPEN));
     SetWindowTextW(GetDlgItem(hwnd, 1004), T(bgm ? ipsaudio::S_EXPORT_AT3 : ipsaudio::S_EXPORT));
     SetWindowTextW(GetDlgItem(hwnd, 1005), T(bgm ? ipsaudio::S_REPLACE_AT3 : ipsaudio::S_REPLACE));
     if (g_loopChk) {
@@ -2740,6 +2835,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_LISTVIEW_CLASSES | ICC_BAR_CLASSES};
     InitCommonControlsEx(&icc);
+    // The shell dialogs (folder picker) need COM on this thread.
+    const HRESULT hrcom = OleInitialize(nullptr);
+    logf("wWinMain: OleInitialize hr=0x%08lx", (unsigned long)hrcom);
 
     std::vector<std::wstring> args;
     int argc = 0;
@@ -2908,6 +3006,44 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
                         ipsaudio::ui_font_height(), w, (int)ipsaudio::ui_font_oppo_loaded());
         }
         return 0;
+    }
+    if (args.size() >= 3 && args[1] == L"--wavcheck") {
+        ipsaudio::AudioClip clip;
+        std::string werr;
+        const bool ok = load_wav16(args[2], &clip, &werr);
+        if (!ok) {
+            std::printf("wavcheck     FAIL %s\n", werr.c_str());
+            return 2;
+        }
+        double peak = 0.0;
+        for (std::int16_t v : clip.pcm) {
+            const double a = v < 0 ? -(double)v : (double)v;
+            if (a > peak) peak = a;
+        }
+        std::printf("wavcheck     OK rate=%u ch=%u frames=%zu peak=%.0f\n", clip.rate,
+                    clip.channels, clip.frames, peak);
+        return 0;
+    }
+    if (args.size() >= 2 && args[1] == L"--foldertest") {
+        const HRESULT hro = OleInitialize(nullptr);
+        IFileOpenDialog* dlg = nullptr;
+        const HRESULT hrc = CoCreateInstance(CLSID_FileOpenDialog, nullptr,
+                                             CLSCTX_INPROC_SERVER, IID_PPV_ARGS(&dlg));
+        HRESULT hropt = E_FAIL, hrset = E_FAIL;
+        DWORD opts = 0;
+        if (SUCCEEDED(hrc) && dlg) {
+            hropt = dlg->GetOptions(&opts);
+            hrset = dlg->SetOptions(opts | FOS_PICKFOLDERS | FOS_FORCEFILESYSTEM |
+                                    FOS_PATHMUSTEXIST);
+            dlg->Release();
+        }
+        std::printf("oleinit     0x%08lx\n", (unsigned long)hro);
+        std::printf("cocreate    0x%08lx\n", (unsigned long)hrc);
+        std::printf("getoptions  0x%08lx\n", (unsigned long)hropt);
+        std::printf("setoptions  0x%08lx\n", (unsigned long)hrset);
+        const bool ok = SUCCEEDED(hrc) && SUCCEEDED(hrset);
+        std::printf("folder_picker=%s\n", ok ? "OK" : "BROKEN");
+        return ok ? 0 : 2;
     }
     if (args.size() >= 3 && args[1] == L"--shot") {
         shotPath = args[2];

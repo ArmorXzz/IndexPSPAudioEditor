@@ -138,6 +138,7 @@ const wchar_t* kZh[] = {
     L"比特",
     L"已扫描 %d 个音频文件",
     L"    （外部格式：可选文件或文件夹，双击试听，导出 WAV 另存）",
+    L"打开文件夹…",
 };
 
 const wchar_t* kEn[] = {
@@ -264,6 +265,7 @@ const wchar_t* kEn[] = {
     L"Bits",
     L"%d audio file(s) scanned",
     L"    (Other formats: open a file or a folder; double-click to listen, export to WAV)",
+    L"Open folder…",
 };
 
 const wchar_t* kJa[] = {
@@ -390,6 +392,7 @@ const wchar_t* kJa[] = {
     L"bit",
     L"%d 個の音声ファイルを検出",
     L"    （その他形式：ファイルまたはフォルダーを開き、ダブルクリックで試聴、WAV で書き出し）",
+    L"フォルダーを開く…",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");

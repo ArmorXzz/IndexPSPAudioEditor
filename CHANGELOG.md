@@ -1,3 +1,32 @@
+## v0.13.2
+
+### Other page: 24-bit and float WAVs play again
+
+`baibu.vaw` / `baibu_fo.vaw` in a YuzuSoft SE bank are ordinary VAW files, but
+they are **24-bit PCM at 96 kHz** instead of the usual 16-bit.  The decoder only
+accepted `bits == 16`, so those two looked "unrecognised": they were listed
+correctly yet every attempt to listen failed.
+
+* `load_wav16()` now converts **8 / 16 / 24 / 32-bit integer PCM** and
+  **32 / 64-bit IEEE float** to 16-bit, including sign extension for 24-bit and
+  `WAVE_FORMAT_EXTENSIBLE` sub-formats.
+* Verified: `baibu.vaw` -> `rate=96000 ch=1 frames=560834 peak=4141`,
+  `baibu_fo.vaw` -> `rate=96000 ch=1 frames=149170 peak=4151`,
+  `ame.vaw` (16-bit 22.05 kHz) unchanged at `frames=144560 peak=5677`.
+* New dev flag `--wavcheck <file.wav>` prints rate/channels/frames/peak and exits
+  non-zero when the file cannot be loaded, so this stays testable headless.
+
+### Other page: folder picker reliability
+
+* `OleInitialize` is now called once at start-up and the folder picker uses
+  `IFileOpenDialog` (+`FOS_PICKFOLDERS`), falling back to
+  `SHBrowseForFolder` — `BIF_NEWDIALOGSTYLE` silently fails on a thread without
+  COM, which is what made the first `Open…` attempt do nothing.
+* The button on that page is labelled `Open folder…` instead of `Open…`.
+* `-loleaut32 -luuid` added (MinGW / MSVC / CMake).
+* `--foldertest` prints the `OleInitialize` / `CoCreateInstance` / `SetOptions`
+  results and `folder_picker=OK`.
+
 ## v0.13.1
 
 ### Native "Other formats" tab

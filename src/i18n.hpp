@@ -133,6 +133,7 @@ enum StrId {
     S_COL_BITS,
     S_ST_SCANNED,
     S_NOTE_HINT_OTHER,
+    S_OPEN_FOLDER,
     S_COUNT
 };
 
