@@ -875,6 +875,16 @@ int main(int argc, char** argv) {
         check(resolved == 2977, "cues: 2977 cues resolve to a real record");
         check(empty == 7, "cues: 7 cues point at an empty record slot");
         check(unresolved == 29, "cues: 29 cues have no program (28 DUMMY + terminator)");
+        // A footstep section puts 22 aliases on one record; the list cell shows the first
+        // three plus a counter, the full list is still available for CSV export.
+        const std::string lab = ipsaudio::snd_sample_label(16, 0, 3);
+        check(lab.find("SE_FOOT_MUD_WALK00") != std::string::npos,
+              "label: keeps the first alias of a shared record");
+        check(lab.find("(+19)") != std::string::npos,
+              "label: 22 aliases collapse to 3 names + (+19)");
+        const std::string full = ipsaudio::snd_sample_names(16, 0);
+        check(full.find("SE_FOOT_MUD_DOWN") != std::string::npos,
+              "label: the full alias list still contains the last alias");
     }
     } else {
         std::printf("  (skip real-file test: pass PSPSND.BIN as argv[1])\n");

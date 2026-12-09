@@ -701,7 +701,7 @@ int main(int argc, char** argv) {
                             : sec.samples.back().abs_off + sec.samples.back().size);
             for (const auto& s : sec.samples) {
                 const double dur = (double)s.size / 16.0 * 28.0 / (s.rate ? s.rate : 1);
-                const std::string nm = ipsaudio::snd_sample_names(sec.index, s.index);
+                const std::string nm = ipsaudio::snd_sample_label(sec.index, s.index, 3);
                 std::printf("  #%-2d off=%-7u rate=%-6u size=%-7u %.2fs  %s\n", s.index, s.off,
                             s.rate, s.size, dur, nm.empty() ? "-" : nm.c_str());
             }

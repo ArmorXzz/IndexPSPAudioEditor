@@ -3081,4 +3081,31 @@ std::string snd_sample_names(int section, int record) {
     return it == index_map().end() ? std::string() : it->second;
 }
 
+std::string snd_sample_label(int section, int record, int max_names) {
+    const std::string all = snd_sample_names(section, record);
+    if (all.empty() || max_names <= 0) return all;
+    // The separator is exactly " / " and no cue name contains it.
+    std::vector<std::string> parts;
+    std::string cur;
+    for (std::size_t i = 0; i + 2 < all.size();) {
+        if (all[i] == ' ' && all[i + 1] == '/' && all[i + 2] == ' ') {
+            parts.push_back(cur);
+            cur.clear();
+            i += 3;
+        } else {
+            cur.push_back(all[i]);
+            ++i;
+        }
+    }
+    parts.push_back(cur);
+    if ((int)parts.size() <= max_names) return all;
+    std::string out;
+    for (int i = 0; i < max_names; ++i) {
+        if (!out.empty()) out += " / ";
+        out += parts[(std::size_t)i];
+    }
+    out += " (+" + std::to_string((int)parts.size() - max_names) + ")";
+    return out;
+}
+
 }  // namespace ipsaudio

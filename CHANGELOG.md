@@ -24,6 +24,9 @@
   `DAT[58]` is the story-voice script, `DAT[42]/[52]/[54]/[56]` are unrelated.
 * Docs: `docs/DAT12.md` (§3.2.2, §3.4, §9.4, §9.6) and `docs/PSPSND.md` (§2) now describe
   the `prog_last` convention and the corrected statistics.
+* The name cell now stops after three aliases and appends `(+N)`: a footstep section puts
+  22 names on one record (`SE_FOOT_MUD_WALK00 / … / WALK02 (+19)`), which used to overflow
+  the column. CSV export and the CLI dump keep the full list.
 
 ## v0.13.6
 

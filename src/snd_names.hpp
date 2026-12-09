@@ -44,6 +44,12 @@ void snd_index_build(const Pspsnd& ps);
 // (0-based), joined with " / ".  Empty string when no cue points there.
 std::string snd_sample_names(int section, int record);
 
+// Same list, but shortened for a list cell: at most `max_names` names and a
+// trailing " (+N)" when more cues share the sample (a footstep section can have
+// 22 aliases on one record).  Full text stays available through
+// snd_sample_names() for CSV export.
+std::string snd_sample_label(int section, int record, int max_names);
+
 // Case-insensitive substring test (public so the CLI/GUI can share it).
 bool snd_name_contains(const char* hay, const char* needle);
 

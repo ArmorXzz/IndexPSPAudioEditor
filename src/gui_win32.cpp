@@ -983,7 +983,9 @@ void fillList() {
                 std::wstring note = g_notes.get("pspsnd", s.seg, s.index);
                 std::wstring cname;
                 {
-                    const std::string nm = ipsaudio::snd_sample_names(s.seg, s.index);
+                    // Cap the aliases that share one record: a footstep section puts
+                    // 22 names on record 0, which would blow the cell away.
+                    const std::string nm = ipsaudio::snd_sample_label(s.seg, s.index, 3);
                     if (!nm.empty()) cname = widen(nm);
                 }
                 std::wstring ls = L"-", le = L"-";
