@@ -28,23 +28,29 @@
           +0x14  u32 → PPTN（相对段起始）
           +0x18  u32 → PPVA（相对段起始，指向目录头，不是记录表）
 +0x060  PPPG
-...     PPTN（+0x08 = 96）
-...     PPVA 目录头
-+0x800  16 字节记录表（本文件的真正样本表）
-...     音频数据
+...     PPTN（程序表：头 8×u32，+0x14 = prog_last，其后 prog_last+1 项 × 0x60）
+...     PPVA 目录头（+0x14 = last，是最后一条记录的**下标**，不是条数）
+PPVA+0x20  16 字节记录表（last+1 条：off / rate / size / -1）
+...     音频数据（起点见第 3 节）
 ```
 
 > `PPHD+0x14` 指向的是 **PPTN**，不是 PPVA —— 这是旧工具最致命的一处错位。
 
+> **PPTN 的 `+0x14` 是 `prog_last`（最后一条的下标），不是条数** —— 和 PPVA 的 `last`
+> 同一套惯例，所以程序项有 `prog_last + 1` 条。对全部 2124 段测
+> `PPVA − PPTN − 0x20`：2121 段正好等于 `(prog_last+1) × 0x60`。按条数读会丢掉每段
+> 最后一条程序项，表现为一部分 `SE_HIT_*` / `SE_FOOT_*` 的 cue 解析不到样本。
+
 ## 3. 记录与音频起点
 
-`seg + 0x800` 开始是 16 字节记录数组（`(last+1)` 条，`last` 在 `PPVA+0x14`）：
+记录表从 **`PPVA+0x20`** 开始，共 `last+1` 条 16 字节记录（`last` 在 `PPVA+0x14`，
+是**最后一条的下标**）：
 
 ```
-u32 unk   （常为 -1 / 0xFFFFFFFF）
-u32 off   （相对 audio_base）
+u32 off   （相对 audio_base；0xFFFFFFFF 表示空槽）
 u32 rate  （采样率，如 16000 / 22050 / 26000）
-u32 size  （字节数，必须 %16==0）
+u32 size  （字节数，通常 %16==0；0xFFFFFFFF 表示空槽）
+u32 unk   （常为 -1 / 0xFFFFFFFF）
 ```
 
 **音频起点 = 段起始 + (content_len − max(off+size))**，其中

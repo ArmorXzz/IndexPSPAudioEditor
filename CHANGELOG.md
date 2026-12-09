@@ -1,3 +1,30 @@
+## v0.13.7
+
+### SE names: the PPTN program table has one more entry than we read
+
+* `PPTN+0x14` is not a count, it is the **index of the last program entry** (same convention
+  as `PPVA+0x14`). The loader read `count` entries and therefore dropped the **last program
+  entry of every section**, which is why plenty of `SE_HIT_*`, `SE_FOOT_*`, `SE_BTL_INDEX_*`
+  and character SE rows showed an empty name.
+* Proof: for all 2124 sections, `PPVA - PPTN - 0x20` equals `(prog_last + 1) * 0x60` in
+  2121 of them (2 sections equal `prog_last * 0x60`, section 26 is `0x180`). Reading
+  `prog_last + 1` entries while clamping to the PPVA start reproduces the tables exactly.
+* Cue resolution went from **2881 resolved / 126 unresolved** to **2977 resolved /
+  29 unresolved / 7 empty**. The remaining 29 are 28 rows whose names contain `DUMMY`
+  (their note has no program entry at all — the version really has no audio for them)
+  and the `0xFFFF` terminator row. Those never get a display name.
+* The 7 empty rows (`SE_TOMA_ATK_FOOTSTEP`, `SE_ACEL_ATK_STEP`, `SE_ACEL_ATK_KICK`,
+  `SE_ITSU_PART_ROLL_SPEAR`, `SE_KAZA_ATK_FLIP`, `SE_KAZA_ATK_SHOT_IMPACT`,
+  `SE_KAZA_ATK_POD_BURST`) point at all-zero PPVA slots (`off = 0`, `size = 0`);
+  they stay empty instead of falling back to some other sample.
+* Sample level: **2772 of 2923** records now carry a name (was 2708). 151 records are
+  still unnamed because no non-placeholder cue references them.
+* `DAT10`/`DAT12` were re-scanned for a second SE name source: there is none. Only
+  `DAT[10]`/`DAT[11]` (cue table) and `DAT[12]`/`DAT[13]` (names) describe SE;
+  `DAT[58]` is the story-voice script, `DAT[42]/[52]/[54]/[56]` are unrelated.
+* Docs: `docs/DAT12.md` (§3.2.2, §3.4, §9.4, §9.6) and `docs/PSPSND.md` (§2) now describe
+  the `prog_last` convention and the corrected statistics.
+
 ## v0.13.6
 
 ### Export WAV: repeat the loop body N times

@@ -8,8 +8,8 @@
 > 2. 真正的「名称 → 样本」映射来自 **DAT10**（3013 条 cue 记录）
 >    + 每个 PSPSND 段内的 **PPTN 程序表**（note 区间 → PPVA 记录号）。
 > 3. DAT12 头部两处计数以前读错（把指针当成了计数），本版一并修正。
-> 4. 解析结果：**2881 条 cue 指向真实音频**、6 条指向空记录、126 条无法解析
->    （125 条音符超出该段所有程序区间 + 1 条 section_id 非法）。
+> 4. 解析结果：**2977 条 cue 指向真实音频**、7 条指向全零记录槽、29 条为占位符
+>    （28 条名字含 `DUMMY` 的占位 + 1 条 `section_id = 0xFFFF`）。
 
 ---
 
@@ -200,11 +200,17 @@ S1_4A_0200_TOMA       65 02 | 01 00 | 00 00 | 00 00 | 00 00 | C8 00 | 7F 00 | 00
 段起始 +0x00  0x20 字节前缀
 段起始 +0x20  PPHD（56 字节）      +0x14 → PPTN 相对偏移
                                    +0x18 → PPVA 相对偏移
-             PPTN                  'PPTN' | size | 0x60 | -1 | 0 | prog_count | -1 | -1
-                                   +0x20 起：prog_count 个程序项，每项 0x60 字节
+             PPTN                  'PPTN' | size | 0x60 | -1 | 0 | prog_last | -1 | -1
+                                   +0x20 起：prog_last+1 个程序项，每项 0x60 字节
              PPVA                  目录头 + 16 字节记录表（off / rate / size / -1）
              音频                   起点 = 段起始 + (content_len − max(off+size))
 ```
+
+> `prog_last` 与 PPVA 头里的 `last` 是同一套惯例：**它是「最后一条的下标」，不是条数**，
+> 所以程序项实际有 `prog_last + 1` 条。证据：对全部 2124 段检查 `PPVA − PPTN − 0x20`，
+> **2121 段正好等于 `(prog_last+1) × 0x60`**（另 2 段等于 `prog_last × 0x60`，
+> section 26 为 `0x180`）。早期按 `prog_last` 条读取会**丢掉每段最后一条程序项**，
+> 这正是「一部分 `SE_HIT_*` / `SE_FOOT_*` / `SE_BTL_INDEX_*` 找不到名字」的根因。
 
 程序项（`PPTN+0x20 + 0x60*k`）用到两个字段：
 
@@ -260,19 +266,36 @@ note:   0  1  2  3  4  5  6  7  8  ...
 
 | 分类 | 条数 | 说明 |
 |---|---|---|
-| **mapped** | **2881** | 指向真实存在的 PPVA 记录 |
-| empty-record | 6 | 记录号存在但那段没有该记录（DAT12 里没有音频的空槽） |
-| note-out-of-range | 125 | 音符超出该段所有程序区间 —— 段 2 的 `SE_INDEX_RESULT_LVUP` 与 `DUMMY1..6`（note 41..47）、段 4 的 `SE_INDEX_SCENESEL_COMP`（note 37）与 `DUMMY1..6` |
-| no-section | 1 | `section_id = 0xFFFF`（占位） |
+| **mapped** | **2977** | program（或 `kind == 1` 直接用的 note）指向真实存在且有音频的 PPVA 记录 |
+| empty-record | 7 | program 指向的记录是「全零槽」（`off = 0`、`size = 0`）——数据里本来就是静音 |
+| placeholder | 28 | 名字含 `DUMMY` 的占位 cue：它们的 note 在该段程序表里没有条目（真的没有音频），同时按约定也不参与显示名 |
+| no-section | 1 | `section_id = 0xFFFF`（表尾终结记录） |
 
 按名字覆盖的样本数：
 
-- 命名到 **2708 个不同样本**（`2708 / 2923`）；
-- **31 个样本被多条 cue 共用**，例如：
-  - `(51, 0)` 被 13 条 cue 共用 —— `SE_BTL_INDEX_DUMMY2/3/4/HEATUP/UNISON_CUTIN` 等
-    直接复用 `SE_BTL_INDEX_BLOCK_OK` 的音频；
-  - `(48, 0)` 12 条、`(19, 0)` 6 条（`SE_HIT_BLOW_C/D` 之类）。
-- **215 个样本没有任何名称**（例如段 5 的 `#3`、段 20 的 `#0..#3`、段 22 的 `#8/#10/#11`）。
+- 命名到 **2772 个样本**（`2772 / 2923`）；
+- **21 个样本被多条 cue 共用**，例如：
+  - `(16, 0)`/`(17, 0)`/`(18, 0)` 各被 **22 条** cue 共用 —— `SE_FOOT_MUD_*` /
+    `SE_FOOT_GRASS_*` / `SE_FOOT_SHALLOWS_*` 的 walk / run / landing / down 全是
+    同一个样本，靠播放参数区分；
+  - `(15, 0)`/`(15, 1)` 各 10 条（`SE_FOOT_STONE_WALK/RUN00..09` 交替两个样本）；
+  - `(55, 0)` 6 条、`(19, 0)` 3 条（`SE_BTL_INDEX_BLOCK_OK` / `HEATUP` /
+    `UNISON_CUTIN` 共用）；
+  - `(55, 10)`..`(55, 19)` 是 `VCE_TOMA_ACT_01` / `VCE_TOMA_ACT_1` 这类**新旧别名**。
+- **151 个样本没有任何名称**（例如段 5 的 `#3`、段 20 的 `#0..#3`、段 22 的
+  `#8/#10/#11`）：原版数据里就没有非占位 cue 引用它们，或只被 `DUMMY` 引用。
+
+7 条指向全零槽的 cue（**真实数据如此，不做回退猜测**）：
+
+| cue 序号 | 段（1 基） | note | program 记录号 | 名字 |
+|---|---|---|---|---|
+| 204 | 21 | 42 | 4 | `SE_TOMA_ATK_FOOTSTEP` |
+| 228 | 25 | 36 | 6 | `SE_ACEL_ATK_STEP` |
+| 229 | 25 | 37 | 3 | `SE_ACEL_ATK_KICK` |
+| 364 | 42 | 40 | 4 | `SE_ITSU_PART_ROLL_SPEAR` |
+| 371 | 43 | 37 | 1 | `SE_KAZA_ATK_FLIP` |
+| 374 | 43 | 40 | 4 | `SE_KAZA_ATK_SHOT_IMPACT` |
+| 378 | 43 | 44 | 8 | `SE_KAZA_ATK_POD_BURST` |
 
 > 这不是解析缺陷：原版数据里就是「多名字共用一个音频」+「一部分音频没有被任何
 > cue 引用」。编辑器里前者显示为 `A / B / C`，后者显示 `-`。
@@ -433,16 +456,12 @@ indexpspaudio PSPSND.BIN sndnames --csv docs/dat12/DAT12_to_PSPSND.csv
 
 ## 8. 仍未确定的部分
 
-1. **125 条 `note-out-of-range` 的 cue**：段 2 与段 4 的程序表只覆盖
-   `note 36..40 / 36..37`，而这些 cue 用 `41..47`。可能：
-   - 这些 cue 在原版里就是无效数据（对应 `DUMMY` 命名，可能性较高）；
-   - 或者存在「程序号（prgno）非 0 时另有一张表」的分支，但实测
-     `prgno` 全为 0；
-   - 或者这些 cue 由另一处代码（非 `SND_PlaySe`）使用。
-   要确认需要在这些 cue 上做静态交叉引用。
-2. **6 条 `empty-record`**：记录号存在但段内无该 PPVA 记录。
-   怀疑是「被删掉的音频留下的名字」，未验证。
-3. **215 个无名样本**：一部分是 `SE` 的变体（例如同一音效的多档音量版本），
+1. **~~125 条 `note-out-of-range`~~ → 已解决**：根因不是音符越界，而是 PPTN 的
+   `+0x14` 是「最后一条的下标」，旧代码按条数读，**每段少读最后一条程序项**。
+   修正后 unknown 只剩 28 条 `DUMMY` 占位 + 1 条表尾 `0xFFFF`。
+2. **7 条 `empty-record`**：program 指向的 PPVA 记录是 `off = 0 / size = 0` 的全零槽，
+   数据本身就是空槽（见 §3.4 表），不再猜测回退到别的样本。
+3. **151 个无名样本**：一部分是 `SE` 的变体（例如同一音效的多档音量版本），
    一部分可能是未使用的残留。它们是否由别的表（如 `DAT30` 的动作表、
    `EVT` 脚本）直接按记录号引用，尚未查。
 4. **`kind` 的完整语义**：目前确认 `0` = 走程序表（SE），`1` = 直接用记录号（语音）。
@@ -496,8 +515,8 @@ indexpspaudio PSPSND.BIN sndnames --csv docs/dat12/DAT12_to_PSPSND.csv
 ### 9.4 PPTN 程序表（`Shade_SeGetPhdAttr` 读的就是它）
 
 ```
-PPTN 头 8 × u32：magic / size / 0x60（项长）/ -1 / 0 / count / -1 / -1
-项：+0x20 起，每项 0x60 字节
+PPTN 头 8 × u32：magic / size / 0x60（项长）/ -1 / 0 / prog_last / -1 / -1
+项：+0x20 起，共 prog_last+1 项，每项 0x60 字节
     +0x00 u32 record     目标 PPVA 记录号
     +0x04 u32 volume
     +0x10 u16 note_lo
@@ -517,17 +536,18 @@ PPTN 头 8 × u32：magic / size / 0x60（项长）/ -1 / 0 / count / -1 / -1
 `prg 0`、`note 455`、`vol 0`、`pitch 0`。也就是说这一版游戏**没有为任何 BGM 写入
 单独的增益/音高属性**，字段结构保留但内容为占位值。
 
-### 9.6 未解析的 126 条与空记录 6 条：是构建差异，不是解析错误
+### 9.6 占位符 28 条与空记录 7 条：数据本身如此，不是解析错误
 
-* **126 条未解析** = 125 条 `note-out-of-range` + 1 条 `no-section`。
-  125 条里集中在两类：`SE_INDEX_RESULT_LVUP` 及 `DUMMY1..6`（段 2）、
-  `SE_INDEX_SCENESEL_COMP` 及 `DUMMY1..6`（段 4），其余同类散落在若干 SE 段。
-  这些段在该版本里只导出了 5 / 1 个程序，而 cue 表要求的 note 在其范围之外
-  （段 2 只有 note 36..40，cue 却要 41..47）⇒ **cue 表比本作实际导出的音频更新**。
-* **6 条 `empty-record`**（`SE_ACEL_ATK_STEP` / `SE_ACEL_ATK_KICK` / `SE_ITSU_PART_ROLL_SPEAR` /
-  `SE_KAZA_ATK_FLIP` / `SE_KAZA_ATK_SHOT_IMPACT` / `SE_KAZA_ATK_POD_BURST`）指向
-  段 24 / 41 / 42 中不存在的记录号（程序表给到 record 6/4/1/8，而该段实际只有更少的样本）。
-  同样是「表比音频多」的同一现象。
-* 结论：这 132 条**在本作里不会发声**，编辑器把它们显示为 `(unresolved: …)` 是正确行为，
-  不需要再猜映射。若要补齐，只能新增对应音频（编辑器已支持「追加 WAV…」+ 手工采样率）。
+* **28 条 `DUMMY` 占位**：名字里带 `DUMMY`（`SE_INDEX_RESULT_DUMMY1..6`、
+  `SE_INDEX_SCENESEL_DUMMY1..6`、`SE_INDEX_PNOTE_DUMMY1..7`、`SE_ITSU_PART_ROLL_DUMMY1..5`、
+  `SE_KAZA_ATK_DUMMY01/02`、`SE_MUGI_DUMMY04/05`）。它们的 note 在该段程序表里**没有对应
+  程序项**（`note-out-of-range`），也就是原版就没给它们音频；编辑器也不把它们当作显示名。
+* **1 条 `no-section`**：`section_id = 0xFFFF` 的表尾终结记录（名字字段为 `'\x02'`）。
+* **7 条 `empty-record`**（`SE_TOMA_ATK_FOOTSTEP` / `SE_ACEL_ATK_STEP` /
+  `SE_ACEL_ATK_KICK` / `SE_ITSU_PART_ROLL_SPEAR` / `SE_KAZA_ATK_FLIP` /
+  `SE_KAZA_ATK_SHOT_IMPACT` / `SE_KAZA_ATK_POD_BURST`）指向段 21 / 25 / 42 / 43 的
+  **全零记录槽**（`off = 0`、`rate = 0`、`size = 0`）——本作导出时这些槽位就是空的。
+* 结论：这 36 条**在本作里不会发声**；编辑器把它们显示为空白/`-` 是正确行为，
+  不需要回退猜测到别的样本。若要补齐，只能新增对应音频（编辑器已支持
+  「追加 WAV…」+ 手工采样率）。
 

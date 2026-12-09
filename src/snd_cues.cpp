@@ -3043,6 +3043,9 @@ unsigned long long key_of(int section, int record) {
 
 void index_add(int section, int record, const char* name) {
     if (!name || !*name) return;
+    // "SE_*_DUMMY*" entries are placeholders that reuse another sample; they are not real
+    // names and only clutter the list, so they never become a display name.
+    if (std::string(name).find("DUMMY") != std::string::npos) return;
     std::string& slot = index_map()[key_of(section, record)];
     if (!slot.empty()) slot += " / ";
     slot += name;

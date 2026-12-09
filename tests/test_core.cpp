@@ -841,8 +841,10 @@ int main(int argc, char** argv) {
               "cues: section 184 record 6");
         check(ipsaudio::snd_sample_names(78, 1).find("VCE_TOMA_CALL_TSUC") != std::string::npos,
               "cues: voice uses the note as the record number");
-        check(ipsaudio::snd_sample_names(19, 0).find("SE_BTL_INDEX_DUMMY2") != std::string::npos,
-              "cues: dummy alias resolves to a real record");
+        // Placeholder aliases ("SE_*_DUMMY*") resolve to a real record for playback but are
+        // filtered out of the display name, so a placeholder slot never shows up as a name.
+        check(ipsaudio::snd_sample_names(19, 0).find("DUMMY") == std::string::npos,
+              "cues: placeholder aliases are filtered from the display name");
         // Resolve every cue the way the engine does and compare the totals.
         int resolved = 0, empty = 0, unresolved = 0;
         const ipsaudio::Cue* cues = ipsaudio::snd_cues();
@@ -865,9 +867,14 @@ int main(int argc, char** argv) {
             if (real) ++resolved; else ++empty;
         }
         std::printf("  cues: resolved %d empty %d unresolved %d\n", resolved, empty, unresolved);
-        check(resolved == 2881, "cues: 2881 cues resolve to a real record");
-        check(empty == 6, "cues: 6 cues point at an empty record");
-        check(unresolved == 126, "cues: 126 cues have no audio");
+        // PPTN's header field at +0x14 is the last entry index (not a count), so the
+        // program table has count+1 entries; reading only `count` of them left 126 cues
+        // without a program.  After the fix 2984 SE/voice cues have a program: 7 point at
+        // a record slot with no audio (sparse PPVA list) and 29 are 28 SE_*_DUMMY* aliases
+        // of sections the cue table never populates plus the 0xFFFF terminator record.
+        check(resolved == 2977, "cues: 2977 cues resolve to a real record");
+        check(empty == 7, "cues: 7 cues point at an empty record slot");
+        check(unresolved == 29, "cues: 29 cues have no program (28 DUMMY + terminator)");
     }
     } else {
         std::printf("  (skip real-file test: pass PSPSND.BIN as argv[1])\n");

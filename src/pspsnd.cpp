@@ -212,14 +212,19 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
         sec.va_size = rd32(&data[sec.ppva + 4]);
         sec.last = rd32(&data[sec.ppva + 0x14]);
         // PPTN program table: header {magic, size, 0x60, -1, 0, count, -1, -1},
-        // then `count` entries of 0x60 bytes at +0x20 with
+        // then 0x60-byte entries at +0x20 with
         // {u32 record, u32 volume, .., u32 note_lo @+0x10, u32 note_hi @+0x14}.
+        // The header field at +0x14 is the *last entry index*, not the entry count
+        // (same convention as PPVA's `last`). For the sample table the space between
+        // PPTN+0x20 and PPVA is exactly (count+1)*0x60, which proves it.
         if (sec.pptn + 0x20 <= data.size() && std::memcmp(&data[sec.pptn], "PPTN", 4) == 0) {
             uint32_t np = rd32(&data[sec.pptn + 0x14]);
+            if (np < 0xFFFFu) ++np; else np = 0;
             if (np > 256) np = 256;
+            const size_t pend = sec.ppva > sec.pptn + 0x20 ? sec.ppva : data.size();
             for (uint32_t p = 0; p < np; ++p) {
                 size_t e = sec.pptn + 0x20 + 0x60ull * p;
-                if (e + 0x18 > data.size()) break;
+                if (e + 0x18 > pend) break;
                 SndProgram pr;
                 pr.record = rd32(&data[e]);
                 pr.volume = rd32(&data[e + 4]);
