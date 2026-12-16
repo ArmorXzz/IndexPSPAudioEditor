@@ -5,7 +5,9 @@
 // Without an argument the synthetic checks still run.
 #include <cstdio>
 #include <cstring>
+#include <filesystem>
 #include <string>
+#include <system_error>
 #include <vector>
 
 #include "../src/bgm.hpp"
@@ -236,6 +238,78 @@ int main(int argc, char** argv) {
         check(d.check().empty(), "real: mixed container check clean");
         check(d.tracks()[11].size == c.track_image(12).size(), "real: mixed size applied");
         check(d.tracks()[12].size == c.track_image(12).size(), "real: neighbour untouched");
+    }
+
+    // WAV export: the extracted AT3 must be cleaned up (wide/UTF-8 paths!) unless
+    // the caller asks to keep it (keep_at3).  Needs an at3dec binary: the test
+    // target does not embed the decoder resource.
+    {
+        namespace fs = std::filesystem;
+        std::string dec_path;
+        for (const char* cand : {"tools/at3dec.exe", "build/ipsaudio_at3dec.exe", "at3dec.exe"}) {
+            std::error_code ec0;
+            if (fs::exists(fs::u8path(cand), ec0)) {
+                dec_path = cand;
+                break;
+            }
+        }
+        if (dec_path.empty()) {
+            std::printf("  (skip decode/keep_at3 checks: no at3dec.exe found)\n");
+        } else {
+            Psbgm::Decoder dec;
+            dec.path = dec_path;
+            dec.kind = Psbgm::DecoderKind::Embedded;
+            // A non-ASCII directory is the case where std::remove() used to fail
+            // and leave "*.wav.src.at3" behind.
+            const std::string dir = "build/tmp/bgm_test_音效解包";
+            std::error_code ec;
+            fs::create_directories(fs::u8path(dir), ec);
+            Psbgm b;
+            std::string err;
+            check(b.load(argv[1], &err), "decode: load container");
+
+            // 1) keep_at3: the AT3 is written next to the WAV and kept.
+            const std::string wav1 = dir + "/测试_keep.wav";
+            const std::string at3 = dir + "/测试_keep.at3";
+            fs::remove(fs::u8path(wav1), ec);
+            fs::remove(fs::u8path(at3), ec);
+            bool ok1 = b.decode_wav(15, dec, wav1, &err, &at3);
+            if (!ok1) std::printf("    err1: %s\n", err.c_str());
+            check(ok1, "decode: wav + keep_at3");
+            check(fs::exists(fs::u8path(wav1), ec) && fs::file_size(fs::u8path(wav1), ec) > 44,
+                  "decode: wav written");
+            check(fs::exists(fs::u8path(at3), ec) && fs::file_size(fs::u8path(at3), ec) > 100,
+                  "decode: AT3 kept");
+            check(!fs::exists(fs::u8path(wav1 + ".src.at3"), ec),
+                  "decode: no temp AT3 next to wav");
+
+            // 2) default (keep_at3 == nullptr): the temp AT3 must be removed.
+            const std::string wav2 = dir + "/测试_temp.wav";
+            fs::remove(fs::u8path(wav2), ec);
+            bool ok2 = b.decode_wav(15, dec, wav2, &err);
+            if (!ok2) std::printf("    err2: %s\n", err.c_str());
+            check(ok2, "decode: wav (temp AT3)");
+            check(fs::exists(fs::u8path(wav2), ec), "decode: temp wav written");
+            check(!fs::exists(fs::u8path(wav2 + ".src.at3"), ec),
+                  "decode: temporary AT3 removed (UTF-8 path)");
+
+            // 3) looped export: keep_at3 is honoured and the loop temp is removed.
+            const std::string wav3 = dir + "/测试_loop.wav";
+            const std::string at3b = dir + "/测试_loop.at3";
+            fs::remove(fs::u8path(wav3), ec);
+            fs::remove(fs::u8path(at3b), ec);
+            // loops = 2 so the spliced body carries two loop passes and is
+            // measurably longer than the plain decode (loops = 1 equals the
+            // original body length and would make the size check meaningless).
+            bool ok3 = b.decode_wav_looped(15, dec, wav3, 2, &err, &at3b);
+            if (!ok3) std::printf("    err3: %s\n", err.c_str());
+            check(ok3, "decode: looped + keep_at3");
+            check(fs::exists(fs::u8path(at3b), ec), "decode: looped AT3 kept");
+            check(!fs::exists(fs::u8path(wav3 + ".loop.tmp.wav"), ec),
+                  "decode: loop temp wav removed");
+            check(fs::file_size(fs::u8path(wav3), ec) > fs::file_size(fs::u8path(wav1), ec),
+                  "decode: looped wav is longer");
+        }
     }
 
     std::printf("%s: %d checks, %d failed\n", g_fail ? "FAILED" : "OK", g_checks, g_fail);

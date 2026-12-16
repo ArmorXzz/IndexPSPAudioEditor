@@ -142,6 +142,16 @@ const wchar_t* kZh[] = {
     L"循环导出",
     L"按循环点循环导出（次数 0 = 只导出一次）",
     L"次数：",
+    L"是否同时导出 AT3 文件？",
+    L"已导出 WAV：%ls；同时导出 AT3：%ls",
+    L"导出成功",
+    L"已导出 WAV：\n%ls",
+    L"已导出 AT3：\n%ls",
+    L"已导出 WAV：\n%ls\n\n同时导出 AT3：\n%ls",
+    L"已保存并导出：\n%ls（%zu 字节）",
+    L"与原音频一致",
+    L"自定义",
+    L"采样率需在 4000–96000 Hz 之间",
 };
 
 const wchar_t* kEn[] = {
@@ -272,6 +282,16 @@ const wchar_t* kEn[] = {
     L"Loop export",
     L"Repeat the loop body while exporting (0 = export once)",
     L"Times:",
+    L"Also export the AT3 file?",
+    L"Exported WAV: %ls; also wrote AT3: %ls",
+    L"Export complete",
+    L"WAV exported:\n%ls",
+    L"AT3 exported:\n%ls",
+    L"WAV exported:\n%ls\n\nAT3 also written:\n%ls",
+    L"Saved and exported:\n%ls (%zu bytes)",
+    L"Same as original",
+    L"Custom",
+    L"Sample rate must be within 4000-96000 Hz",
 };
 
 const wchar_t* kJa[] = {
@@ -402,6 +422,16 @@ const wchar_t* kJa[] = {
     L"ループ書き出し",
     L"ループ区間を繰り返して書き出します（0 = 1 回だけ）",
     L"回数：",
+    L"AT3 ファイルも一緒に書き出しますか？",
+    L"WAV を書き出しました：%ls。AT3 も書き出しました：%ls",
+    L"書き出し完了",
+    L"WAV を書き出しました：\n%ls",
+    L"AT3 を書き出しました：\n%ls",
+    L"WAV を書き出しました：\n%ls\n\nAT3 も書き出しました：\n%ls",
+    L"保存して書き出しました：\n%ls（%zu バイト）",
+    L"元のレートと同じ",
+    L"カスタム",
+    L"サンプルレートは 4000～96000 Hz の範囲で指定してください",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");

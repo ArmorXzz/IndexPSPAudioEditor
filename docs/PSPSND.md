@@ -20,7 +20,7 @@
 ## 2. 段内布局
 
 ```
-+0x000  0x20 B 前缀（不透明，含段号等）
++0x000  0x20 B 条目头（+0x04 / +0x08 = desc1 / desc2 段描述符，见第 3 节与第 13 节）
 +0x020  PPHD  56 B
           +0x04  u32 0x38（本块长）
           +0x08  u16 0 / u16 1
@@ -29,8 +29,8 @@
           +0x18  u32 → PPVA（相对段起始，指向目录头，不是记录表）
 +0x060  PPPG
 ...     PPTN（程序表：头 8×u32，+0x14 = prog_last，其后 prog_last+1 项 × 0x60）
-...     PPVA 目录头（+0x14 = last，是最后一条记录的**下标**，不是条数）
-PPVA+0x20  16 字节记录表（last+1 条：off / rate / size / -1）
+...     PPVA 目录头（+0x10 = base 记录起始号，+0x14 = last，是最后一条记录的**下标**，不是条数）
+PPVA+0x20  16 字节记录表（记录号 base..last，共 last-base+1 条：off / rate / size / -1）
 ...     音频数据（起点见第 3 节）
 ```
 
@@ -43,8 +43,12 @@ PPVA+0x20  16 字节记录表（last+1 条：off / rate / size / -1）
 
 ## 3. 记录与音频起点
 
-记录表从 **`PPVA+0x20`** 开始，共 `last+1` 条 16 字节记录（`last` 在 `PPVA+0x14`，
-是**最后一条的下标**）：
+记录表从 **`PPVA+0x20`** 开始，记录号是 `base..last`，共 `last-base+1` 条 16 字节记录。
+`base` 在 `PPVA+0x10`，`last` 在 `PPVA+0x14`（**最后一条记录的下标，不是条数**）；
+记录 `k` 的槽位在 `PPVA+0x20+16*(k-base)`，`Sample.index` 是 **绝对记录号** `k`。
+零售版只有 4 个段 `base = 1`（段 20 / 24 / 41 / 42），其余 2120 段 `base = 0`；
+对 4 个 `base = 1` 的段核对 `PPVA 负载 == 0x18 + (last-base+1)×0x10` 全部成立
+（见 `docs/DAT12.md` §9.7）：
 
 ```
 u32 off   （相对 audio_base；0xFFFFFFFF 表示空槽）
@@ -53,18 +57,39 @@ u32 size  （字节数，通常 %16==0；0xFFFFFFFF 表示空槽）
 u32 unk   （常为 -1 / 0xFFFFFFFF）
 ```
 
-**音频起点 = 段起始 + (content_len − max(off+size))**，其中
-`content_len = (表项 & 0x7FFF) * 64`。`off`/`size` 都相对这个基址。
+> v0.14.0 之前 loader 固定从记录 0 读 `last+1` 条，把 `base` 当成保留 0；于是在这 4 段上
+> 每个样本都错位一位、还从相邻内存多读一条记录。表现为 `sndnames` 里 7 条 cue 指向
+> 「全零槽」（`SE_TOMA_ATK_FOOTSTEP` 等）。现在 `load()` / `load_raw()` / `rebuild()` 都以
+> `rec_base` 为起点，重建时保留头部的 `base` 与 `last`，段 24 的 base=1 往返有单元测试覆盖
+>（`tests/test_core.cpp`）。
 
-依据：`content_len` 由容器表直接给出，段尾就是音频尾；对全部 **2124 段**验证，
-推出来的基址 **100% 满足 16 字节对齐**，且重排/重解析可逐字节复现（见第 6 节）。
+**音频起点 = 段起始 + desc2_off**（v0.14.0 起；由条目头 `+0x08` 的 desc2 描述符给出）。
+desc1/desc2 格式相同：`u32 = (off >> 5) << 16 | (len >> 5)`，即
+`off = (u32 >> 16) * 0x20`、`len = (u32 & 0xFFFF) * 0x20`；`desc1`（`+0x04`）覆盖
+PPHD…记录表（原版恒 `off=0x20`、`len=desc2_off−0x20`），`desc2` 覆盖样本区。
+`off`/`size` 都相对 `desc2_off`。
+
+原版 2123 个正常段的全量规则（`_chk_fields` 统计；段 41 是原版自带的唯一怪癖）：
+
+* `desc2_off == align32(记录表末尾)`：2122/2123（例外段 41：desc2_off=0x4A0 < align32=0x4B0）
+* `desc2_len == align32(max(off+size))`：1118 段 `== maxend`，1005 段 `== align32(maxend)`，合 2123
+* `content_len == align64(desc2_off + desc2_len)`：2123/2123；`content_len = (表项 & 0x7FFF) * 64`
+
+游戏侧证据：`Shade_SeRegist`（EBOOT label `0x08926660`）只把 desc1/desc2 两段拷进 64B 对齐堆；
+`SND_Sub_1487B4`（label `0x089487B4`）取样本地址 = `*(页+4) + PPVA.off`，页的 +4 正是 desc2 副本
+（页表 label `0x08A6BEAC`，128 项）——所以**运行时音频基址就是 desc2_off**，与 `content_len` 无关。
+
+> 旧版（v0.14.0 之前）用 `content_len − max(off+size)` 当基址，在有段尾 padding 的 1534 段上和真值
+> 差 16/32/48 字节；`rebuild()` 又没重写条目头 desc1/desc2：替换使样本区变长/移动后，游戏仍按旧
+> desc2_len 拷贝，同一段内后面的样本就被读成越界垃圾（同组音频杂音/识别错误）。修复见第 13 节。
 
 > 旧版本曾用 `seg + 0x800` 作为基址：对 2923 条记录做「帧头合法率」统计只有 1.2% 坏帧，
 > 看起来很像，实际每个样本都偏了几百字节（段 5 偏 848 B ≈ 53 帧）。原因就是
 > `seg + 0x800` 恰好接近多数段的音频起点，但不是精确值。
 
 段 2 / 段 4 各有一条尾记录的 `off+size` 略越段尾（段 2 约 480 B），读取时按
-`abs_off + size <= seg_end` 过滤即可。
+`abs_off + size <= seg_end` 过滤即可。v0.14.0 起 `load()` 优先按 desc2 定位样本区，
+desc2 校验失败才回退旧公式（记日志，`check` 报 problem）。
 
 ## 4. 音频编码
 
@@ -102,10 +127,11 @@ python pspsnd2.py <PSPSND.BIN> repl  --seg 5 --idx 1 --wav new.wav -o out/_mod.B
 
 * `repl` 默认**允许变长**：长度不同就整份重建索引（段偏移、记录 `off/size`、下一段表项），
   未改样本逐字节不变；`--same` 退回等长替换，`--relayout` 强制重建
-* 重建后的不变式（`check` 会逐段校验）：
-  `content_len % 64 == 0` 且 `(content_len − max(off+size)) % 16 == 0`，
-  做法是在**记录表与音频之间**补 0…63 字节（不是补在段尾），因此
-  `content_len − maxend == audio_off` 精确成立、重解析不会漂移
+* 重建后的不变式（`check` 会逐段校验；v0.14.0 起）：
+  `content_len % 64 == 0`、`desc2_off % 32 == 0`、`desc2_len % 32 == 0`、
+  `desc2_off + desc2_len <= content_len`、`desc2_len >= maxend`；做法是样本区紧跟记录表
+  （`desc2_off = align32(记录表末尾)`），`desc2_len = align32(maxend)`，段尾补 0 到 64 对齐，
+  并同步重写条目头的 desc1/desc2
 * 写盘后自动回读自检（段数 / 样本数 / 结构问题）
 * 实测：`check` → `{'sections': 2124, 'samples': 2923, 'problems': []}`；
   canonical `rebuild` → 2923/2923 样本逐字节相同、二次重建幂等；
@@ -127,8 +153,10 @@ python pspsnd2.py <PSPSND.BIN> repl  --seg 5 --idx 1 --wav new.wav -o out/_mod.B
 2. **支持**：整数 PCM 8 / 16 / 24 / 32 bit；IEEE float 32 / 64 bit；单声道或任意声道数
 3. **下混为 16 bit 单声道**：整型走 `(累加 ± 声道数/2) / 声道数`（**平均**，不是取第 0 声道）；
    float 先归一到 [-1,1] 再 ×32767 并夹取
-4. **重采样到该样本自己的采样率**（`Sample.rate`）：Blackman 窗 sinc（半宽 12 抽头），
-   降采样时 `cutoff = dst/src` 兼作抗混叠低通；采样率相同则原样拷贝
+4. **重采样到目标采样率**：默认是该样本自己的 `Sample.rate`（「与原音频一致」）；PSPSND 页也可用
+   采样率下拉选「自定义」（4000–96000 Hz，替换/追加时重采样到该率并把记录里的 rate 一并改写）。
+   算法：Blackman 窗 sinc（半宽 12 抽头），降采样时 `cutoff = dst/src` 兼作抗混叠低通；
+   采样率相同则原样拷贝
 5. **编码成 PS-ADPCM 裸帧**：逐帧穷举 `filter 0..4 × shift 0..12`（65 组），取平方误差最小者，
    胜者的解码样本作为下一帧的 `hist1/hist2`（实测同一段素材 1.4 dB → 41.5 dB）；
    输出 16 字节/帧 + 1 帧终结帧
@@ -182,6 +210,7 @@ python pspsnd2.py <PSPSND.BIN> repl  --seg 5 --idx 1 --wav new.wav -o out/_mod.B
 | 动作 | 内部行为 | 界面表现 |
 |---|---|---|
 | 替换 WAV / 替换 AT3 / 保存循环点 | `stage_*()` 只写 `over[{seg,index}]`（暂存），不碰 `data` | 序号前加 `*`、序号红色 |
+| 改采样率（Rate 选自定义，v0.14.0） | `stage_rate()` 重编码并写 `over` + `over_rate`（仅改率时记 `rate_only`，回原值撤销） | 行内 rate/bytes/时长立即变、序号红色；切回「与原音频一致」即撤销 |
 | 应用（Apply） | 只收集当前暂存集合进 `g_applied`，不写盘 | 序号变绿、状态栏「已应用 N 项（尚未保存）」 |
 | 保存并导出（Save） | `commit(path)` = `rebuild()` → 写盘 → 重新 `load()` → `over.clear()`，随后保存 notes/marks | 序号恢复正常、状态栏「已保存：…（N 字节）」 |
 | 还原（每行） | `unstage()` 单条 + 清该条 applied | 该行回到原状 |
@@ -209,3 +238,78 @@ PSPSND.BIN.marks.txt     # IndexPSPAudioEditor marks v1
 - notes 的第 4 列是自由文本，转义规则 `\\` `\t` `\n` `\r`
 - marks 的第 4 列是 `1`=待更改（红）、`2`=待探明（黄）、`3`=有意思（绿），其它值视为无标记
 - 写入按 key 排序，保证 diff 稳定；`load()` 缺文件不算错
+
+## 13. 条目头 desc1/desc2 与重排规则（v0.14.0 修正）
+
+### 13.1 字段
+
+段内 `+0x00` 起 0x20 字节条目头里有两个段描述符（其余字节：`+0x00` 实测恒 2、`+0x0C` 起为 0）：
+
+```
++0x04  u32  desc1 = (off_hi16 << 16) | len_lo16   （单位 0x20；原版 off=0x20, len=desc2_off−0x20）
++0x08  u32  desc2 = (off_hi16 << 16) | len_lo16   （样本区起点 desc2_off、长度 desc2_len）
+```
+
+### 13.2 原版统计（见第 3 节）
+
+`content_len = align64(desc2_off + desc2_len)`、`desc2_off = align32(记录表末尾)`、
+`desc2_len = align32(maxend)`；2123 个正常段里只有段 41 的 `desc2_off`（0x4A0）比
+`align32(记录表末尾)`（0x4B0）小 0x10（原版就如此，`check` 对这条怪癖不报错）。
+
+### 13.3 游戏端行为（EBOOT 反汇编）
+
+* `Shade_SeRegist`（label `0x08926660`）：读出 desc1、desc2，各自 memcpy 到堆上 64B 对齐块；
+  调 `0x08946864` 把 `{desc1 副本, desc2 副本}` 挂到页表 `0x08A6BEAC`（128 项）的空槽，返回页号。
+* `SND_Sub_1487B4`（label `0x089487B4`）：样本地址 = `*(页+4) + PPVA.off`
+  （`lw t7,0x4(t9); addu t5,t7,s1`），rate/size 取自 PPVA 记录。
+* ⇒ 运行时**只认 desc2** 作为样本区：desc2_len 之外的数据不会被拷贝，desc2_off 之外的旧数据仍留在堆里。
+
+### 13.4 修复（v0.14.0）
+
+* `load()`：用条目的 desc2 定位样本区（校验 `desc2_off>=0x20`、`desc2_off+desc2_len<=content_len`、
+  `desc2_len>=maxend`）；不满足才回退旧公式 `content_len−maxend`（`check` 会给出 problem）。
+* `rebuild()`（`pspsnd.cpp`）：`desc2_off = align32(记录表末尾)`、`desc2_len = align32(maxend)`、
+  `content_len = align64(desc2_off + desc2_len)`；写回 `+0x04`/`+0x08`；样本紧随记录表，段尾补 0。
+* `check()`：按 13.2 的规则校验；违规样例：`section 19: desc2 length 213376 is smaller than audio end 229664`。
+* 旧版产物（`PSPSND_mod.BIN`，更早版本生成）正好命中这条：把 `+0x08` 的低 16 位从 `0x1A0C` 改成
+  `0x1C09`（全文件唯一违规段）后 `check` 通过，且与游戏端读取一致（修好的副本见
+  `PSPSND_mod_fixed.BIN`，149,809,152 B）。
+
+### 13.5 实跑（修复后）
+
+* `list` 原版 seg 19：`audio 0xAB1A0..`（desc2_off=0x9A0）；旧版按 `clen−maxend` 得 0xAB1C0（偏 0x20）。
+* `check PSPSND_mod_fixed.BIN`：`"sections": 2124, "problems": []`。
+* `tests.exe`：`sections 2124 samples 2923 problems 0`；`rebuild` 2923/0 differ；`relayout` 2922/0 changed。
+
+## 14. 实时改采样率（v0.14.0）
+
+v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 WAV**：改完数值点「应用并保存…」
+或「保存并导出…」不会改到任何样本，列表仍显示内存里的旧 `rate/size`；`updateEditors()` 每次刷新
+还会把下拉重置回「与原音频一致」。v0.14.0 改为**选「自定义」即改即生效**：
+
+* `stage_rate(seg, index, new_rate, &si, &err)`（`pspsnd.cpp`）：
+  - 源音频：该样本有暂存音频（替换/追加/先前改率的结果，`over`）就用它并沿用 `over_rate`，
+    否则用原始样本；
+  - 解码 → 重采样（`4000..96000`，否则报错）→ `encode_best` → 按 `new_size/old_size` 等比缩放
+    loop 标记（帧回退）→ 写入 `over`/`over_rate`；不碰 `data`；
+  - 只有改率、没有暂存音频时记入 `rate_only`；`new_rate` 回到原值时 `unstage()` 撤销（等价于
+    把下拉切回「与原音频一致」）；否则按普通暂存处理；
+  - 若源音频自身的 `src_rate` 已等于 `new_rate` 则什么也不做（不重采样）。
+* GUI（`gui_win32.cpp`）：
+  - 改 Rate 下拉或输入框（`EN_CHANGE`）且值有效时立即调用 `stage_rate`，随后 `fillList` 刷新
+    该行（采样率/字节/时长/循环点），不需要先替换 WAV；`EN_KILLFOCUS` 时把非法文本还原为有效值；
+    `applyRateField(hwnd, true)` 供「应用/保存」调用并弹错误框；
+  - 有效的暂存 `stage_rate` 会从 `g_applied` 中移除该行（重新算未应用）；「应用」把行号变绿，
+    「保存并导出」一次性 `commit()`（循环点已缩放、索引重排）；
+  - `updateEditors()` 使用有效值（`snd_eff_rate/snd_eff_bytes/snd_eff_loop`，优先 `over`/`over_rate`）
+    而不是内存旧值；有 `over_rate` 的行刷新后仍保持「自定义」；
+  - 改率触发 `fillList` 后按当前行重新选中，`LVN_ITEMCHANGED` 会把编辑器恢复成该行的有效值。
+* CLI：`indexpspaudio PSPSND.BIN repl --seg N --idx N --rate R -o OUT.BIN`（不带 `--wav/--silence`）
+  只改采样率；与 `--wav`/`--silence` 同用则先重采样到 R 再写入（`--keep-rate` 仍保留）。
+* 验证（真实 `PSPSND.BIN`，2124 段 / 2923 样本）：
+  - `tests.exe`：`stage_rate` 暂存/撤销/区间校验、循环点缩放、WAV 导入 + 改率叠加、重建重载；
+  - GUI `--rateprobe <PSPSND>`：自定义→32000 后行立即 `rate=32000 size=768` 且
+    `pending=1 staged=1 overRate=32000`；应用后 `applied=1`；切回「与原音频一致」恢复
+    `rate=22050 size=528` 且 `pending=0`；非法输入忽略；
+  - CLI `repl --seg 0 --idx 0 --rate 32000` → 写出 768 B、`check` 问题 0、回读 `#0 rate=32000 size=768`，
+    其余样本 offset 顺移、逐字节不变。

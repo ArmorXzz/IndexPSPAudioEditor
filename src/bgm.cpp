@@ -208,6 +208,67 @@ bool run_tool(const std::string& exe, const std::vector<std::string>& args, std:
     }
     return true;
 }
+
+// The bundled at3dec hands its argv through the C runtime's ANSI conversion, so
+// its FFmpeg input layer cannot open a path containing non-ASCII characters on a
+// GBK Windows install (the bytes are not valid UTF-8).  The destination may also
+// be any CJK name the user typed.  Whenever either side is non-ASCII the decode
+// runs inside an ASCII scratch directory and the finished files are moved into
+// place with the wide Win32 API.
+bool path_is_ascii(const std::string& s) {
+    for (unsigned char c : s) {
+        if (c >= 0x80) return false;
+    }
+    return true;
+}
+
+bool move_file_replace(const std::string& from, const std::string& to) {
+    const std::wstring wf = utf8_to_wide(from);
+    const std::wstring wt = utf8_to_wide(to);
+    if (MoveFileExW(wf.c_str(), wt.c_str(), MOVEFILE_REPLACE_EXISTING | MOVEFILE_COPY_ALLOWED))
+        return true;
+    // Fallback for filesystems where MoveFileExW is unavailable: copy through
+    // the wide helpers and drop the scratch file.
+    std::vector<std::uint8_t> data;
+    if (!read_file_bytes(from, &data)) return false;
+    if (!write_file_bytes(to, data)) return false;
+    DeleteFileW(wf.c_str());
+    return true;
+}
+
+// ASCII writable scratch directory for tool I/O.  %TEMP% is normally ASCII even
+// on CJK systems; when it is not, fall back to the editor's own folder.
+std::string ascii_scratch_dir() {
+    std::vector<std::string> cand;
+    const std::string t = temp_dir();
+    if (t != "." && path_is_ascii(t)) cand.push_back(t);
+    wchar_t exe[MAX_PATH + 1] = {0};
+    const DWORD n = GetModuleFileNameW(nullptr, exe, MAX_PATH + 1);
+    if (n > 0 && n <= MAX_PATH) {
+        const std::wstring w(exe, n);
+        const std::size_t p = w.find_last_of(L"\\/");
+        if (p != std::wstring::npos) {
+            const std::string d = wide_to_utf8(w.substr(0, p));
+            if (!d.empty() && path_is_ascii(d)) cand.push_back(d);
+        }
+    }
+    for (const std::string& c : cand) {
+        const std::string probe = c + "\\__indexpspaudio_probe.tmp";
+        if (write_file_bytes(probe, std::vector<std::uint8_t>())) {
+            DeleteFileW(utf8_to_wide(probe).c_str());
+            return c;
+        }
+    }
+    return std::string();
+}
+
+std::string scratch_leaf(const char* ext) {
+    static long seq = 0;
+    char name[96];
+    std::snprintf(name, sizeof(name), "ipsaudio_%lu_%ld%s",
+                  static_cast<unsigned long>(GetCurrentProcessId()), ++seq, ext);
+    return name;
+}
 #endif
 
 }  // namespace
@@ -679,7 +740,7 @@ Psbgm::Decoder Psbgm::find_decoder(const std::string& exe_dir, const std::string
 }
 
 bool Psbgm::decode_wav(int index, const Decoder& dec, const std::string& out_wav,
-                       std::string* err) const {
+                       std::string* err, const std::string* keep_at3) const {
     const BgmTrack* t = track(index);
     if (!t || !t->riff_ok) {
         if (err) *err = "track has no RIFF image";
@@ -689,46 +750,78 @@ bool Psbgm::decode_wav(int index, const Decoder& dec, const std::string& out_wav
         if (err) *err = "no ATRAC3+ decoder available (ffmpeg.exe or at3tool.exe)";
         return false;
     }
-    const std::string src = out_wav + ".src.at3";
-    if (!extract(index, src, err)) return false;
 #ifdef _WIN32
-    std::vector<std::string> args;
+    // keep_at3 != nullptr: the caller wants the extracted ATRAC3+ RIFF kept at
+    // that path ("also export the AT3").  Otherwise it is a throwaway that must
+    // be removed once decoding finishes.
+    const bool ascii_targets = path_is_ascii(out_wav) && (!keep_at3 || path_is_ascii(*keep_at3));
+    std::string work_at3;
+    std::string work_wav;
+    if (ascii_targets) {
+        work_at3 = keep_at3 ? *keep_at3 : (out_wav + ".src.at3");
+        work_wav = out_wav;
+    } else {
+        const std::string scratch = ascii_scratch_dir();
+        if (scratch.empty()) {
+            if (err) *err = "no ASCII scratch directory available for decoding";
+            return false;
+        }
+        work_at3 = scratch + "\\" + scratch_leaf(".at3");
+        work_wav = scratch + "\\" + scratch_leaf(".wav");
+    }
+    auto cleanup = [&]() {
+        if (keep_at3 && ascii_targets) return;  // asked to keep it at its destination
+        DeleteFileW(utf8_to_wide(work_at3).c_str());
+        if (!ascii_targets) DeleteFileW(utf8_to_wide(work_wav).c_str());
+    };
+    if (!extract(index, work_at3, err)) {
+        cleanup();
+        return false;
+    }
+    std::string e;
+    bool ok = false;
     if (dec.kind == DecoderKind::Embedded) {
         // at3dec <in.at3> <out.wav>: the decoder shipped inside the editor.
         // Cap at fact[0] samples: the RIFF image carries block padding past the
         // musical end, and decoding it would append garbage to the preview.
-        const std::vector<std::string> dec_args = {src, out_wav,
+        const std::vector<std::string> dec_args = {work_at3, work_wav,
                                                   std::to_string(t->total_samples)};
-        std::string e;
-        const bool ok = run_tool(dec.path, dec_args, &e);
-        std::remove(src.c_str());
-        DeleteFileW(utf8_to_wide(src).c_str());
-        if (!ok && err) *err = e;
-        return ok;
-    }
-    if (dec.kind == DecoderKind::At3Tool) {
+        ok = run_tool(dec.path, dec_args, &e);
+    } else if (dec.kind == DecoderKind::At3Tool) {
         // "-repeat 1" makes at3tool write exactly fact[0] samples (the default
         // appends one loop iteration).
-        args = {"-d", "-repeat", "1", src, out_wav};
+        ok = run_tool(dec.path, {"-d", "-repeat", "1", work_at3, work_wav}, &e);
     } else {
-        args = {"-y", "-v", "error", "-i", src, "-map_metadata", "-1", "-f", "wav", out_wav};
+        ok = run_tool(dec.path,
+                      {"-y", "-v", "error", "-i", work_at3, "-map_metadata", "-1", "-f", "wav",
+                       work_wav},
+                      &e);
     }
-    std::string e;
-    const bool ok = run_tool(dec.path, args, &e);
-    std::remove(src.c_str());
     if (!ok) {
-        // std::remove cannot open a wide path; use DeleteFileW as a fallback.
-        DeleteFileW(utf8_to_wide(src).c_str());
+        cleanup();
         if (err) *err = e;
         return false;
     }
+    if (!ascii_targets) {
+        if (keep_at3 && !move_file_replace(work_at3, *keep_at3)) {
+            cleanup();
+            if (err) *err = "cannot write " + *keep_at3;
+            return false;
+        }
+        if (!move_file_replace(work_wav, out_wav)) {
+            cleanup();
+            if (err) *err = "cannot write " + out_wav;
+            return false;
+        }
+    }
+    cleanup();
+    return true;
 #else
     (void)dec;
-    std::remove(src.c_str());
+    (void)keep_at3;
     if (err) *err = "decoding requires Windows";
     return false;
 #endif
-    return true;
 }
 
 namespace {
@@ -801,15 +894,15 @@ bool splice_wav_loop(const std::string& in_path, const std::string& out_path,
 }  // namespace
 
 bool Psbgm::decode_wav_looped(int index, const Decoder& dec, const std::string& out_wav,
-                              int loops, std::string* err) const {
+                              int loops, std::string* err, const std::string* keep_at3) const {
     const BgmTrack* t = track(index);
     if (!t) {
         if (err) *err = "track not found";
         return false;
     }
-    if (loops <= 0 || !t->has_smpl) return decode_wav(index, dec, out_wav, err);
+    if (loops <= 0 || !t->has_smpl) return decode_wav(index, dec, out_wav, err, keep_at3);
     const std::string tmp = out_wav + ".loop.tmp.wav";
-    if (!decode_wav(index, dec, tmp, err)) return false;
+    if (!decode_wav(index, dec, tmp, err, keep_at3)) return false;
     std::string e;
     const bool ok = splice_wav_loop(tmp, out_wav, t->music_loop_start(), t->music_loop_end(),
                                     loops, &e);
@@ -826,21 +919,62 @@ bool Psbgm::decode_file(const std::string& src, const Decoder& dec, const std::s
         return false;
     }
 #ifdef _WIN32
+    // Same non-ASCII caveat as decode_wav(): route tool I/O through an ASCII
+    // scratch directory whenever either path is non-ASCII.
+    const bool direct = path_is_ascii(src) && path_is_ascii(out_wav);
+    std::string work_src = src;
+    std::string work_out = out_wav;
+    bool copied_src = false;
+    if (!direct) {
+        const std::string scratch = ascii_scratch_dir();
+        if (scratch.empty()) {
+            if (err) *err = "no ASCII scratch directory available for decoding";
+            return false;
+        }
+        if (!path_is_ascii(src)) {
+            work_src = scratch + "\\" + scratch_leaf(".src");
+            std::vector<std::uint8_t> data;
+            if (!read_file_bytes(src, &data)) {
+                if (err) *err = "cannot read " + src;
+                return false;
+            }
+            if (!write_file_bytes(work_src, data)) {
+                if (err) *err = "cannot write scratch file";
+                return false;
+            }
+            copied_src = true;
+        }
+        if (!path_is_ascii(out_wav)) work_out = scratch + "\\" + scratch_leaf(".wav");
+    }
+    auto cleanup = [&]() {
+        if (copied_src) DeleteFileW(utf8_to_wide(work_src).c_str());
+        if (work_out != out_wav) DeleteFileW(utf8_to_wide(work_out).c_str());
+    };
     std::vector<std::string> args;
     if (dec.kind == DecoderKind::Embedded) {
         // at3dec <in> <out>: the decoder embedded in the editor.
-        args = {src, out_wav};
+        args = {work_src, work_out};
     } else if (dec.kind == DecoderKind::At3Tool) {
         // at3tool only understands its own ATRAC containers; "-repeat 1" keeps
         // the output at one pass instead of appending a loop iteration.
-        args = {"-d", "-repeat", "1", src, out_wav};
+        args = {"-d", "-repeat", "1", work_src, work_out};
     } else {
-        args = {"-y", "-v", "error", "-i", src, "-map_metadata", "-1", "-f", "wav", out_wav};
+        args = {"-y", "-v", "error", "-i", work_src, "-map_metadata", "-1", "-f", "wav", work_out};
     }
     std::string e;
     const bool ok = run_tool(dec.path, args, &e);
-    if (!ok && err) *err = e;
-    return ok;
+    if (!ok) {
+        cleanup();
+        if (err) *err = e;
+        return false;
+    }
+    if (work_out != out_wav && !move_file_replace(work_out, out_wav)) {
+        cleanup();
+        if (err) *err = "cannot write " + out_wav;
+        return false;
+    }
+    cleanup();
+    return true;
 #else
     (void)src;
     (void)out_wav;

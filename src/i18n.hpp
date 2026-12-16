@@ -137,6 +137,16 @@ enum StrId {
     S_EXPORT_LOOP_TITLE,
     S_EXPORT_LOOP_ASK,
     S_EXPORT_LOOP_TIMES,
+    S_ASK_EXPORT_AT3,   // BGM WAV export: ask whether to keep the AT3 too
+    S_ST_EXPORTED_AT3,  // status line when both WAV and AT3 were written
+    S_EXPORT_DONE_TITLE,    // message box title after a successful export
+    S_EXPORT_DONE_WAV,      // "WAV exported:\n%ls"
+    S_EXPORT_DONE_AT3,      // "AT3 exported:\n%ls"
+    S_EXPORT_DONE_WAV_AT3,  // "WAV exported:\n%ls\nAT3 also written:\n%ls"
+    S_EXPORT_DONE_BIN,      // "Saved and exported:\n%ls (%zu bytes)"
+    S_RATE_ORIG,            // rate dropdown: keep the sample's original rate
+    S_RATE_CUSTOM,          // rate dropdown: custom sample rate
+    S_RATE_BAD,             // error: custom sample rate out of range
     S_COUNT
 };
 

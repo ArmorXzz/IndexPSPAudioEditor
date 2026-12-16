@@ -75,6 +75,9 @@ HWND g_loopEndLabel = nullptr;
 HWND g_loopChk = nullptr;
 HWND g_rateEdit = nullptr;
 HWND g_rateLabel = nullptr;
+HWND g_rateModeCombo = nullptr;   // 0 = same as the original sample, 1 = custom rate
+bool g_rateCustom = false;
+bool g_rateBusy = false;   // suppresses EN_CHANGE while editors are refreshed programmatically
 bool g_loopPlay = true;   // "follow the loop points" checkbox
 
 Kind g_kind = KIND_NONE;
@@ -94,10 +97,12 @@ std::wstring g_playFile;                  // BGM preview file, deleted on exit
 std::string g_exePath;
 void applyKindLabels(HWND hwnd);   // per-container button labels
 void layout(HWND hwnd);
-void fillList();
+void fillList(int keepTop = -1, int keepSel = -1);
 void updateEditors(bool forceRow);
 void doStop();
 void doAppend(HWND hwnd);
+int selRow();
+int rowHeight();
 std::string exeDir();   // directory of the executable (for tool lookup)
 ipsaudio::Psbgm::Decoder g_decoder;   // ATRAC3+ backend (ffmpeg or at3tool)
 
@@ -152,6 +157,10 @@ bool g_dragging = false;
 
 // ---- tabs: the PSPSND page and the PSPBGM page hold independent documents
 int g_tab = 0;  // 0 = PSPSND page, 1 = PSPBGM page
+// Per-tab list viewport memory: switching pages (or rebuilding the list after an
+// edit) must leave the user where they were instead of jumping back to row 0.
+int g_top_tab[3] = {0, 0, 0};
+int g_sel_tab[3] = {-1, -1, -1};
 Kind g_kind_snd = KIND_NONE, g_kind_bgm = KIND_NONE, g_kind_other = KIND_NONE;
 std::vector<std::pair<int, int>> g_rows_snd, g_rows_bgm, g_rows_other;
 std::set<std::pair<int, int>> g_applied, g_applied_snd, g_applied_bgm, g_applied_other;
@@ -683,12 +692,14 @@ void rebuildColumns() {
     while (ListView_DeleteColumn(g_list, 0)) {
     }
     if (g_kind == KIND_OTHER) {
+        // External files are never staged, so a state/op column would always be
+        // blank; the space is better spent on the file name.
         const wchar_t* names[] = {T(ipsaudio::S_COL_ORD),    T(ipsaudio::S_COL_NAME),
                                   T(ipsaudio::S_COL_FORMAT), T(ipsaudio::S_COL_RATE),
                                   T(ipsaudio::S_COL_CH),     T(ipsaudio::S_COL_BITS),
-                                  T(ipsaudio::S_COL_DUR),    T(ipsaudio::S_COL_STATE)};
-        const int widths[] = {52, 330, 74, 88, 56, 56, 92, 40};
-        g_numCols = 8;
+                                  T(ipsaudio::S_COL_DUR)};
+        const int widths[] = {52, 640, 74, 88, 56, 56, 92};
+        g_numCols = 7;
         g_colW.assign(widths, widths + g_numCols);
         for (int i = 0; i < g_numCols; ++i) {
             LVCOLUMNW c{};
@@ -724,7 +735,7 @@ void rebuildColumns() {
                               T(ipsaudio::S_COL_DUR),        T(ipsaudio::S_COL_LOOP_START),
                               T(ipsaudio::S_COL_LOOP_END),   T(ipsaudio::S_COL_NOTE),
                               T(ipsaudio::S_COL_STATE),      T(ipsaudio::S_COL_OP)};
-    const int widths[] = {52, 260, 58, 50, 88, 82, 76, 108, 108, 140, 40, 64};
+    const int widths[] = {52, 300, 58, 50, 88, 82, 76, 108, 108, 150, 40, 64};
     g_numCols = 12;
     g_colW.assign(widths, widths + g_numCols);
     for (int i = 0; i < g_numCols; ++i) {
@@ -843,9 +854,107 @@ std::uint32_t default_rate() {
 
 void applyDefaultRate() {
     if (!g_rateEdit) return;
+    // On the SND page updateEditors() shows the selected sample's own rate; the default
+    // (first sample) only fills the field while nothing is selected.
+    if (g_kind == KIND_SND && selRow() >= 0) return;
     wchar_t rb[32];
     swprintf(rb, 32, L"%u", default_rate());
     SetWindowTextW(g_rateEdit, rb);
+}
+
+// Rate dropdown on the SND page: 0 = "same as the original sample" (no override),
+// 1 = "custom", in which case the rate field next to it is read and validated.
+bool read_rate_mode(std::uint32_t* custom_rate, std::wstring* err) {
+    if (custom_rate) *custom_rate = 0;
+    if (!g_rateModeCombo || !IsWindowVisible(g_rateModeCombo)) return true;
+    if (SendMessageW(g_rateModeCombo, CB_GETCURSEL, 0, 0) != 1) return true;
+    wchar_t rb[32] = L"";
+    if (g_rateEdit) GetWindowTextW(g_rateEdit, rb, 32);
+    const long v = _wtol(rb);
+    if (v < 4000 || v > 96000) {
+        if (err) *err = T(ipsaudio::S_RATE_BAD);
+        return false;
+    }
+    if (custom_rate) *custom_rate = (std::uint32_t)v;
+    return true;
+}
+
+// Effective (pending-aware) values of a PSPSND sample: a staged audio replacement or a
+// pending rate change wins over the stored fields, so the list and the rate editor show
+// exactly what commit() would write.
+std::uint32_t snd_eff_rate(const Sample& s) {
+    const auto it = g_ps.over_rate.find({s.seg, s.index});
+    if (it != g_ps.over_rate.end() && it->second) return it->second;
+    return s.rate;
+}
+size_t snd_eff_bytes(const Sample& s) {
+    const auto it = g_ps.over.find({s.seg, s.index});
+    return it != g_ps.over.end() ? it->second.size() : (size_t)s.size;
+}
+struct EffLoop {
+    bool has = false;
+    uint32_t sf = 0;
+    uint32_t ef = 0;
+};
+// Loop markers of the pending audio (a staged WAV / rate change carries its own 0x06/0x03
+// flags), falling back to the stored sample's markers.
+EffLoop snd_eff_loop(const Sample& s) {
+    EffLoop r{s.has_loop, s.loop_start_frame, s.loop_end_frame};
+    const auto it = g_ps.over.find({s.seg, s.index});
+    if (it != g_ps.over.end() && it->second.size() >= 32) {
+        Sample tmp = s;
+        Pspsnd::scan_loop(it->second.data(), it->second.size(), &tmp);
+        r.has = tmp.has_loop;
+        r.sf = tmp.loop_start_frame;
+        r.ef = tmp.loop_end_frame;
+    }
+    return r;
+}
+
+// Applies the rate dropdown / field to the selected PSPSND sample as a rate-only edit:
+// "custom" resamples the sample's audio to the typed rate (then fills the list with the
+// new rate and duration right away), "same as the original" drops a pending rate change.
+// This is what makes the rate field work live and lets "Apply"/"Save" honour it without a
+// WAV replacement.  Returns 1 when a rate edit was staged, 0 when nothing changed and -1
+// when the typed value is invalid (a message box is shown only with show_error).
+int applyRateField(HWND hwnd, bool show_error) {
+    if (g_kind != KIND_SND || !g_rateModeCombo || !IsWindowVisible(g_rateModeCombo)) return 0;
+    const int r = selRow();
+    if (r < 0 || r >= (int)g_rows.size()) return 0;
+    const int seg = g_rows[r].first, idx = g_rows[r].second;
+    const Sample* sp = g_ps.find(seg, idx);
+    if (!sp) return 0;
+    const std::pair<int, int> key{seg, idx};
+    const bool custom = SendMessageW(g_rateModeCombo, CB_GETCURSEL, 0, 0) == 1;
+    const bool has_override = g_ps.over_rate.find(key) != g_ps.over_rate.end();
+    std::uint32_t want = sp->rate;
+    if (custom) {
+        std::wstring rerr;
+        if (!read_rate_mode(&want, &rerr)) {
+            if (show_error)
+                MessageBoxW(hwnd, rerr.c_str(), T(ipsaudio::S_RATE), MB_ICONINFORMATION);
+            return -1;
+        }
+        if (!want) return 0;
+        if (want == snd_eff_rate(*sp)) return 0;
+    } else if (!has_override) {
+        return 0;
+    }
+    ipsaudio::StageInfo si;
+    std::string err;
+    if (!g_ps.stage_rate(seg, idx, want, &si, &err)) {
+        if (show_error) MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_RATE), MB_ICONERROR);
+        return -1;
+    }
+    // Editing the rate makes the row a freshly staged edit again: it is no longer
+    // "applied" until the user presses Apply.
+    g_applied.erase(key);
+    logf("gui: rate %d#%d -> %u Hz (custom=%d)", seg, idx, (unsigned)want, (int)custom);
+    const int top = ListView_GetTopIndex(g_list);
+    g_rateBusy = true;
+    fillList(top, r);
+    g_rateBusy = false;
+    return 1;
 }
 
 void updateEditors(bool forceRow) {
@@ -887,31 +996,59 @@ void updateEditors(bool forceRow) {
         }
     } else if (g_kind == KIND_SND) {
         const Sample* sp = has ? g_ps.find(g_rows[row].first, g_rows[row].second) : nullptr;
-        if (sp && sp->has_loop) {
-            loopEditable = true;
-            const std::wstring cs = fmt_time(sp->loop_start_sample(), sp->rate);
-            const std::wstring ce = fmt_time(sp->loop_end_sample(), sp->rate);
-            wcscpy(s, cs.c_str());
-            wcscpy(e, ce.c_str());
-            const std::uint32_t body = sp->loop_end_sample() - sp->loop_start_sample() + 1;
-            wchar_t buf[400];
-            swprintf(buf, 400, T(ipsaudio::S_LOOP_INFO), cs.c_str(),
-                     fmt_secs(sp->loop_start_sample(), sp->rate).c_str(),
-                     (unsigned)sp->loop_start_sample(), fmt_time(body, sp->rate).c_str(),
-                     fmt_secs(body, sp->rate).c_str(), (unsigned)body);
-            info = buf;
-        } else if (sp) {
-            wchar_t buf[400];
-            swprintf(buf, 400, T(ipsaudio::S_LOOP_INFO_SND), (unsigned)(sp->frames() * 28u));
-            info = buf;
+        if (sp) {
+            // Effective values: a pending WAV replacement / rate change carries its own
+            // audio, rate and loop markers, so the editors show what commit() would write.
+            const EffLoop lp = snd_eff_loop(*sp);
+            const std::uint32_t er = snd_eff_rate(*sp);
+            const std::uint32_t eframes = (std::uint32_t)(snd_eff_bytes(*sp) / 16);
+            if (lp.has) {
+                loopEditable = true;
+                const std::uint32_t ls = lp.sf * 28u;
+                const std::uint32_t le = lp.ef * 28u + 27u;
+                const std::wstring cs = fmt_time(ls, er);
+                const std::wstring ce = fmt_time(le, er);
+                wcscpy(s, cs.c_str());
+                wcscpy(e, ce.c_str());
+                const std::uint32_t body = le - ls + 1;
+                wchar_t buf[400];
+                swprintf(buf, 400, T(ipsaudio::S_LOOP_INFO), cs.c_str(),
+                         fmt_secs(ls, er).c_str(), (unsigned)ls, fmt_time(body, er).c_str(),
+                         fmt_secs(body, er).c_str(), (unsigned)body);
+                info = buf;
+            } else {
+                // doSaveLoop() can create a brand new loop from the two editors, so
+                // they must stay usable even when the sample has no loop yet.  The
+                // info line already tells the user to fill them in.
+                loopEditable = true;
+                wchar_t buf[400];
+                swprintf(buf, 400, T(ipsaudio::S_LOOP_INFO_SND), (unsigned)(eframes * 28u));
+                info = buf;
+            }
         }
+        // Rate: show the effective rate (a pending rate change included) and keep the
+        // custom state while one is pending; a sample with no pending rate edit defaults
+        // back to "same as original" and the field is disabled until "custom" is picked.
+        const bool has_rate =
+            has && g_ps.over_rate.find({g_rows[row].first, g_rows[row].second}) != g_ps.over_rate.end();
+        g_rateCustom = has_rate;
+        g_rateBusy = true;
+        if (g_rateModeCombo) SendMessageW(g_rateModeCombo, CB_SETCURSEL, has_rate ? 1 : 0, 0);
+        EnableWindow(g_rateEdit, has_rate ? TRUE : FALSE);
+        if (sp) {
+            wchar_t rb[32];
+            swprintf(rb, 32, L"%u", snd_eff_rate(*sp));
+            SetWindowTextW(g_rateEdit, rb);
+        } else if (g_rateModeCombo == nullptr) {
+            // nothing to show
+        }
+        g_rateBusy = false;
     }
     if (g_loopInfo) {
         SetWindowTextW(g_loopInfo, info.c_str());
         ShowWindow(g_loopInfo, info.empty() ? SW_HIDE : SW_SHOW);
     }
     EnableWindow(g_loopStartEdit, loopEditable ? TRUE : FALSE);
-    EnableWindow(g_loopEndEdit, loopEditable ? FALSE : FALSE);
     EnableWindow(g_loopEndEdit, loopEditable ? TRUE : FALSE);
     EnableWindow(GetDlgItem(g_hwnd, 1025), loopEditable ? TRUE : FALSE);
     SetWindowTextW(g_loopStartEdit, s);
@@ -920,7 +1057,20 @@ void updateEditors(bool forceRow) {
 }
 
 
-void fillList() {
+// Puts `row` back at the top of the viewport.  LVM_SCROLL works in pixels, so the
+// target row is converted with the same height the list is drawn with; the
+// control clamps to the last page by itself.
+void scroll_list_to_row(int row) {
+    if (!g_list || g_rows.empty()) return;
+    const int last = (int)g_rows.size() - 1;
+    if (row < 0) row = 0;
+    if (row > last) row = last;
+    const int cur = ListView_GetTopIndex(g_list);
+    if (cur == row) return;
+    SendMessageW(g_list, LVM_SCROLL, 0, (row - cur) * rowHeight());
+}
+
+void fillList(int keepTop, int keepSel) {
     flushNote();
     ListView_DeleteAllItems(g_list);
     g_rows.clear();
@@ -969,15 +1119,20 @@ void fillList() {
         for (const auto& sec : g_ps.sections) {
             for (const auto& s : sec.samples) {
                 const bool st = g_ps.staged(s.seg, s.index);
+                // Pending edits win over the stored fields, so a staged WAV / rate change
+                // is visible in the list right away (rate, bytes, duration, loop times).
+                const std::uint32_t eff_rate = snd_eff_rate(s);
+                const size_t eff_bytes = snd_eff_bytes(s);
+                const EffLoop lp = snd_eff_loop(s);
                 std::wstring ord = std::to_wstring(row + 1);
                 if (st) ord = L"*" + ord;
                 std::wstring seg = std::to_wstring(s.seg);
                 std::wstring idx = std::to_wstring(s.index);
-                std::wstring rate = std::to_wstring(s.rate);
-                std::wstring bytes = std::to_wstring(s.size);
+                std::wstring rate = std::to_wstring(eff_rate);
+                std::wstring bytes = std::to_wstring(eff_bytes);
                 const double nsamples =
-                    s.has_loop ? (double)(s.loop_end_frame + 1) * 28.0 : s.frames() * 28.0;
-                double dur = s.rate ? nsamples / s.rate : 0.0;
+                    lp.has ? (double)(lp.ef + 1) * 28.0 : (double)(eff_bytes / 16) * 28.0;
+                double dur = eff_rate ? nsamples / eff_rate : 0.0;
                 wchar_t dbuf[32];
                 swprintf(dbuf, 32, L"%.2f", dur);
                 std::wstring note = g_notes.get("pspsnd", s.seg, s.index);
@@ -989,9 +1144,9 @@ void fillList() {
                     if (!nm.empty()) cname = widen(nm);
                 }
                 std::wstring ls = L"-", le = L"-";
-                if (s.has_loop) {
-                    ls = fmt_time(s.loop_start_sample(), s.rate);
-                    le = fmt_time(s.loop_end_sample(), s.rate);
+                if (lp.has) {
+                    ls = fmt_time(lp.sf * 28u, eff_rate);
+                    le = fmt_time(lp.ef * 28u + 27u, eff_rate);
                 }
                 LVITEMW it{};
                 it.mask = LVIF_TEXT;
@@ -1087,6 +1242,11 @@ void fillList() {
     }
     updateEditors(true);
     applyDefaultRate();
+    // Rebuilding the list resets the viewport to row 0.  Callers that rebuild
+    // after an in-place edit pass the old top row / selected row so the user
+    // keeps their place; opening new content leaves both at their defaults.
+    if (keepTop >= 0) scroll_list_to_row(keepTop);
+    if (keepSel >= 0 && keepSel < (int)g_rows.size()) selectRow(keepSel);
 }
 
 size_t pendingCount() {
@@ -1120,6 +1280,9 @@ void switchTab(int tab) {
     if (tab == g_tab) return;
     flushNote();
     doStop();
+    // Remember where this page was scrolled to before leaving it.
+    g_top_tab[g_tab] = ListView_GetTopIndex(g_list);
+    g_sel_tab[g_tab] = selRow();
     if (g_tab == 0) {
         g_kind_snd = g_kind;
         g_rows_snd = g_rows;
@@ -1148,11 +1311,10 @@ void switchTab(int tab) {
     g_selA = g_selB = -1;
     g_selNote.clear();
     if (g_hwnd) {
-        ShowWindow(GetDlgItem(g_hwnd, 1012), (g_kind == KIND_BGM) ? SW_SHOW : SW_HIDE);
         applyKindLabels(g_hwnd);
         layout(g_hwnd);
     }
-    fillList();
+    fillList(g_top_tab[tab], g_sel_tab[tab]);
     InvalidateRect(g_hwnd, nullptr, FALSE);
     logf("gui: tab -> %d (kind=%d)", g_tab, (int)g_kind);
 }
@@ -1167,7 +1329,7 @@ void revertRow(int row) {
         g_ps.unstage(key.first, key.second);
     }
     g_applied.erase(key);
-    fillList();
+    fillList(ListView_GetTopIndex(g_list), selRow());
     std::wstring what = std::to_wstring(key.first);
     if (g_kind == KIND_SND) what += L" #" + std::to_wstring(key.second);
     wchar_t st[300];
@@ -1270,15 +1432,18 @@ void layout(HWND hwnd) {
         MoveWindow(g_loopInfo, seekX, infoY, seekRight - seekX, rowHeight(), TRUE);
     }
 
-    // ---- note + loop editors
+    // ---- note + loop editors: note+save, loop start/end+save, rate at the far right
     const int row3 = card.bottom + 10;
     const int editH = rowHeight() + 8;
+    const bool hasEditorRow = (g_kind == KIND_SND || g_kind == KIND_BGM);
     int x = pad;
     MoveWindow(g_noteLabel, x, row3 + 4, 44, rowHeight(), TRUE);
     x += 46;
-    int noteW = 300;
+    const int noteW = 300;
     MoveWindow(g_noteEdit, x, row3, noteW, editH, TRUE);
     x += noteW + gap;
+    MoveWindow(GetDlgItem(hwnd, 1021), x, row3, 102, editH, TRUE);
+    x += 102 + 14;
     if (g_kind != KIND_NONE) {
         MoveWindow(g_loopStartLabel, x, row3 + 4, 76, rowHeight(), TRUE);
         x += 78;
@@ -1289,21 +1454,20 @@ void layout(HWND hwnd) {
         MoveWindow(g_loopEndEdit, x, row3, 92, editH, TRUE);
         x += 92 + gap;
         MoveWindow(GetDlgItem(hwnd, 1025), x, row3, 96, editH, TRUE);
-        x += 96 + gap;
+        x += 96 + 14;
     }
-    MoveWindow(GetDlgItem(hwnd, 1021), card.right - 102, row3, 102, editH, TRUE);
-    const int saveNoteX = card.right - 102 - 10;
     const int rateEditW = 74;
-    const int rateEditX = saveNoteX - rateEditW;
+    const int rateEditX = card.right - rateEditW;
     if (g_rateEdit) {
         MoveWindow(g_rateEdit, rateEditX, row3, rateEditW, editH, TRUE);
         MoveWindow(g_rateLabel, rateEditX - 52, row3 + 4, 50, rowHeight(), TRUE);
-        ShowWindow(g_rateEdit, g_kind == KIND_NONE ? SW_HIDE : SW_SHOW);
-        ShowWindow(g_rateLabel, g_kind == KIND_NONE ? SW_HIDE : SW_SHOW);
+        if (g_rateModeCombo)
+            MoveWindow(g_rateModeCombo, rateEditX - 52 - 8 - 128, row3, 128, 120, TRUE);
+        // visibility is owned by applyKindLabels (container pages only)
     }
 
     // ---- hint line + list + status
-    const int hintY = row3 + editH + 6;
+    const int hintY = hasEditorRow ? (row3 + editH + 6) : row3;
     MoveWindow(g_hint, pad, hintY, rc.right - 2 * pad, rowHeight(), TRUE);
     const int top = hintY + rowHeight() + 6;
     const int statusH = rowHeight() + 8;
@@ -1431,6 +1595,8 @@ bool openOtherDir(HWND hwnd, const std::wstring& dir) {
     g_rows_other.clear();
     g_applied.clear();
     g_applied_other.clear();
+    g_top_tab[2] = 0;
+    g_sel_tab[2] = -1;
     applyKindLabels(hwnd);
     layout(hwnd);
     fillList();
@@ -1535,18 +1701,14 @@ void doOpen(HWND hwnd) {
     logf("gui: opened kind=%d notes=%zu", (int)kind, g_notes.size());
 
     const BOOL bgm = (g_kind == KIND_BGM);
-    ShowWindow(GetDlgItem(hwnd, 1012), bgm ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_loopStartLabel, bgm ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_loopStartEdit, bgm ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_loopEndLabel, bgm ? SW_SHOW : SW_HIDE);
-    ShowWindow(g_loopEndEdit, bgm ? SW_SHOW : SW_HIDE);
-    ShowWindow(GetDlgItem(hwnd, 1025), bgm ? SW_SHOW : SW_HIDE);
     if (bgm && !g_decoder.ok()) {
         g_decoder = Psbgm::find_decoder(exeDir(), ipsaudio::pref_get(g_exePath.c_str(), "decoder"));
     }
     ipsaudio::ui_font_apply(hwnd);
     applyKindLabels(hwnd);
     layout(hwnd);
+    g_top_tab[g_tab] = 0;
+    g_sel_tab[g_tab] = -1;
     fillList();
 
     wchar_t st[300];
@@ -1650,7 +1812,10 @@ RECT card_rect(HWND hwnd) {
     GetClientRect(hwnd, &rc);
     const int pad = 14;
     const int btnH = rowHeight() + 12;
-    const int cardH = rowHeight() * 4 + 68;
+    // The loop check boxes only exist on the container pages; the external-file
+    // page just needs the play/stop buttons and the seek bar.
+    const bool compact = (g_kind == KIND_OTHER || g_kind == KIND_NONE);
+    const int cardH = compact ? 84 : (rowHeight() * 4 + 68);
     const int top = pad + (rowHeight() + 8) + 8 + branch_row_h(hwnd) + btnH + 10;
     RECT r{pad, top, rc.right - pad, top + cardH};
     return r;
@@ -2055,39 +2220,74 @@ bool ask_loop_export(HWND parent, int* loops) {
     return true;
 }
 
-void doExport(HWND hwnd) {
-    flushNote();
-    const int r = selRow();
-    if (r < 0 || r >= (int)g_rows.size()) {
-        MessageBoxW(hwnd, T(ipsaudio::S_SELECT_FIRST), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
-        return;
+// ---- default export file names --------------------------------------------
+// Windows rejects < > : " / \ | ? * and control characters in file names, so
+// propose a sanitized stem instead of letting the save dialog fail silently.
+std::wstring sanitize_export_stem(const std::wstring& raw) {
+    std::wstring out;
+    out.reserve(raw.size());
+    for (wchar_t ch : raw) {
+        if (ch < 0x20 || ch == L'<' || ch == L'>' || ch == L':' || ch == L'"' ||
+            ch == L'/' || ch == L'\\' || ch == L'|' || ch == L'?' || ch == L'*')
+            ch = L'_';
+        out.push_back(ch);
     }
-    std::string err;
-    if (g_kind == KIND_BGM) {
-        wchar_t file[MAX_PATH];
-        swprintf(file, MAX_PATH, L"track_%03d.at3", g_rows[r].first);
-        OPENFILENAMEW ofn{};
-        ofn.lStructSize = sizeof(ofn);
-        ofn.hwndOwner = hwnd;
-        ofn.lpstrFilter = filter_at3();
-        ofn.lpstrFile = file;
-        ofn.nMaxFile = MAX_PATH;
-        ofn.lpstrDefExt = L"at3";
-        if (!GetSaveFileNameW(&ofn)) return;
-        if (!g_bg.extract(g_rows[r].first, narrow(file), &err)) {
-            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_EXPORTFAIL), MB_ICONERROR);
-            return;
+    size_t b = 0, e = out.size();
+    while (b < e && (out[b] == L' ' || out[b] == L'.')) ++b;
+    while (e > b && (out[e - 1] == L' ' || out[e - 1] == L'.')) --e;
+    out = out.substr(b, e - b);
+    if (out.size() > 120) out.resize(120);
+    return out;
+}
+
+// The default WAV/AT3 file name for the selected row: the user's note (备注)
+// first, then the cue / track name (名称).  Returns an empty string when
+// neither exists so the caller can fall back to its generic default name.
+std::wstring default_export_stem(int kind, int row) {
+    std::wstring name;
+    if (row >= 0 && row < (int)g_rows.size()) {
+        const int a = g_rows[row].first, b = g_rows[row].second;
+        if (kind == KIND_BGM) {
+            name = g_notes.get("bgm", a, -1);
+            if (name.empty()) {
+                if (const char* bn = ipsaudio::bgm_name_at(a)) name = widen(bn);
+            }
+        } else if (kind == KIND_SND) {
+            name = g_notes.get("pspsnd", a, b);
+            if (name.empty()) {
+                // snd_sample_names() joins aliases with " / "; take the first.
+                std::string nm = ipsaudio::snd_sample_names(a, b);
+                const size_t sep = nm.find(" / ");
+                if (sep != std::string::npos) nm.erase(sep);
+                if (nm.empty()) nm = ipsaudio::snd_sample_label(a, b, 3);
+                name = widen(nm);
+            }
+        } else if (kind == KIND_OTHER) {
+            if (a >= 0 && a < (int)g_other.entries.size()) {
+                name = widen(g_other.entries[a].name);
+                const size_t dot = name.find_last_of(L'.');
+                if (dot != std::wstring::npos && dot > 0) name.erase(dot);
+            }
         }
-        wchar_t st[512];
-        swprintf(st, 512, L"%ls  %s", T(ipsaudio::S_EXPORT), file);
-        setStatus(st);
-        return;
     }
+    return sanitize_export_stem(name);
+}
+
+// PSPSND: export the selected sample to a 16-bit PCM WAV.  Shared by the
+// "Export WAV…" button and the generic export handler so the SND page can
+// never fall through to the BGM path.
+void exportSndWav(HWND hwnd, int r) {
+    std::string err;
     const Sample* sp = g_ps.find(g_rows[r].first, g_rows[r].second);
     if (!sp) return;
     int loops = 0;
     if (sp->has_loop && !ask_loop_export(hwnd, &loops)) return;
-    wchar_t file[MAX_PATH] = L"sample.wav";
+    wchar_t file[MAX_PATH];
+    const std::wstring stem = default_export_stem(KIND_SND, r);
+    if (stem.empty())
+        wcscpy(file, L"sample.wav");
+    else
+        swprintf(file, MAX_PATH, L"%ls.wav", stem.c_str());
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
@@ -2105,6 +2305,50 @@ void doExport(HWND hwnd) {
     wchar_t st[512];
     swprintf(st, 512, T(ipsaudio::S_ST_EXPORTED), ns, file);
     setStatus(st);
+    logf("gui: exported SND WAV seg=%d idx=%d -> %s (%zu samples)", g_rows[r].first,
+         g_rows[r].second, narrow(file).c_str(), ns);
+    wchar_t done[700];
+    swprintf(done, 700, T(ipsaudio::S_EXPORT_DONE_WAV), file);
+    MessageBoxW(hwnd, done, T(ipsaudio::S_EXPORT_DONE_TITLE), MB_ICONINFORMATION);
+}
+
+void doExport(HWND hwnd) {
+    flushNote();
+    const int r = selRow();
+    if (r < 0 || r >= (int)g_rows.size()) {
+        MessageBoxW(hwnd, T(ipsaudio::S_SELECT_FIRST), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
+        return;
+    }
+    std::string err;
+    if (g_kind == KIND_BGM) {
+        wchar_t file[MAX_PATH];
+        const std::wstring stem = default_export_stem(KIND_BGM, r);
+        if (stem.empty())
+            swprintf(file, MAX_PATH, L"track_%03d.at3", g_rows[r].first);
+        else
+            swprintf(file, MAX_PATH, L"%ls.at3", stem.c_str());
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = filter_at3();
+        ofn.lpstrFile = file;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.lpstrDefExt = L"at3";
+        if (!GetSaveFileNameW(&ofn)) return;
+        if (!g_bg.extract(g_rows[r].first, narrow(file), &err)) {
+            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_EXPORTFAIL), MB_ICONERROR);
+            return;
+        }
+        wchar_t st[512];
+        swprintf(st, 512, L"%ls  %s", T(ipsaudio::S_EXPORT), file);
+        setStatus(st);
+        logf("gui: exported BGM AT3 track=%d -> %s", g_rows[r].first, narrow(file).c_str());
+        wchar_t done[700];
+        swprintf(done, 700, T(ipsaudio::S_EXPORT_DONE_AT3), file);
+        MessageBoxW(hwnd, done, T(ipsaudio::S_EXPORT_DONE_TITLE), MB_ICONINFORMATION);
+        return;
+    }
+    exportSndWav(hwnd, r);
 }
 
 // PSPBGM: decode the selected track to a WAV file (needs ffmpeg, no ATRAC3+
@@ -2117,6 +2361,10 @@ void doExportWav(HWND hwnd) {
         return;
     }
     std::string err;
+    if (g_kind == KIND_SND) {
+        exportSndWav(hwnd, r);
+        return;
+    }
     if (g_kind == KIND_OTHER) {
         const int ei = g_rows[r].first;
         if (ei < 0 || ei >= (int)g_other.entries.size()) return;
@@ -2149,6 +2397,10 @@ void doExportWav(HWND hwnd) {
         wchar_t st[512];
         swprintf(st, 512, L"%ls  %ls", T(ipsaudio::S_EXPORT_WAV), file);
         setStatus(st);
+        logf("gui: exported OTHER WAV '%s' -> %s", e.name.c_str(), narrow(file).c_str());
+        wchar_t done[700];
+        swprintf(done, 700, T(ipsaudio::S_EXPORT_DONE_WAV), file);
+        MessageBoxW(hwnd, done, T(ipsaudio::S_EXPORT_DONE_TITLE), MB_ICONINFORMATION);
         return;
     }
     int loops = 0;
@@ -2157,7 +2409,11 @@ void doExportWav(HWND hwnd) {
     const ipsaudio::Psbgm::Decoder dec = ensureDecoder(hwnd, true);
     if (!dec.ok()) return;
     wchar_t file[MAX_PATH];
-    swprintf(file, MAX_PATH, L"track_%03d.wav", g_rows[r].first);
+    const std::wstring stem = default_export_stem(KIND_BGM, r);
+    if (stem.empty())
+        swprintf(file, MAX_PATH, L"track_%03d.wav", g_rows[r].first);
+    else
+        swprintf(file, MAX_PATH, L"%ls.wav", stem.c_str());
     OPENFILENAMEW ofn{};
     ofn.lStructSize = sizeof(ofn);
     ofn.hwndOwner = hwnd;
@@ -2166,13 +2422,41 @@ void doExportWav(HWND hwnd) {
     ofn.nMaxFile = MAX_PATH;
     ofn.lpstrDefExt = L"wav";
     if (!GetSaveFileNameW(&ofn)) return;
-    if (!g_bg.decode_wav_looped(g_rows[r].first, dec, narrow(file), loops, &err)) {
+    // Ask whether the extracted AT3 (ATRAC3+) should be kept next to the WAV.
+    const bool want_at3 =
+        MessageBoxW(hwnd, T(ipsaudio::S_ASK_EXPORT_AT3), T(ipsaudio::S_TIP),
+                    MB_ICONQUESTION | MB_YESNO) == IDYES;
+    std::string at3_path;
+    if (want_at3) {
+        std::wstring p(file);
+        const size_t slash = p.find_last_of(L"\\/");
+        const size_t dot = p.find_last_of(L'.');
+        if (dot != std::wstring::npos && (slash == std::wstring::npos || dot > slash))
+            p.resize(dot);
+        p += L".at3";
+        at3_path = narrow(p);
+    }
+    if (!g_bg.decode_wav_looped(g_rows[r].first, dec, narrow(file), loops, &err,
+                                want_at3 ? &at3_path : nullptr)) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_EXPORTFAIL), MB_ICONERROR);
         return;
     }
     wchar_t st[512];
-    swprintf(st, 512, L"%ls  %s", T(ipsaudio::S_EXPORT_WAV), file);
+    if (want_at3) {
+        const std::wstring aw = widen(at3_path);
+        swprintf(st, 512, T(ipsaudio::S_ST_EXPORTED_AT3), file, aw.c_str());
+    } else {
+        swprintf(st, 512, L"%ls  %s", T(ipsaudio::S_EXPORT_WAV), file);
+    }
     setStatus(st);
+    logf("gui: exported BGM WAV track=%d -> %s (at3=%d)", g_rows[r].first,
+         narrow(file).c_str(), want_at3 ? 1 : 0);
+    wchar_t done[900];
+    if (want_at3)
+        swprintf(done, 900, T(ipsaudio::S_EXPORT_DONE_WAV_AT3), file, widen(at3_path).c_str());
+    else
+        swprintf(done, 900, T(ipsaudio::S_EXPORT_DONE_WAV), file);
+    MessageBoxW(hwnd, done, T(ipsaudio::S_EXPORT_DONE_TITLE), MB_ICONINFORMATION);
 }
 
 
@@ -2256,7 +2540,7 @@ void doReplace(HWND hwnd) {
                 MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
                 return;
             }
-            fillList();
+            fillList(ListView_GetTopIndex(g_list), r);
             const ipsaudio::BgmTrack* after2 = g_bg.track(idx);
             wchar_t st2[600];
             swprintf(st2, 600, T(ipsaudio::S_ST_BGM_ENCODED),
@@ -2268,7 +2552,7 @@ void doReplace(HWND hwnd) {
             MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
             return;
         }
-        fillList();
+        fillList(ListView_GetTopIndex(g_list), r);
         const ipsaudio::BgmTrack* after = g_bg.track(idx);
         wchar_t st[600];
         swprintf(st, 600, T(ipsaudio::S_ST_BGM_STAGED), idx, old_size, after ? after->size : (size_t)0,
@@ -2284,12 +2568,19 @@ void doReplace(HWND hwnd) {
     ofn.lpstrFile = file;
     ofn.nMaxFile = MAX_PATH;
     if (!GetOpenFileNameW(&ofn)) return;
+    std::uint32_t custom_rate = 0;
+    std::wstring rerr;
+    if (!read_rate_mode(&custom_rate, &rerr)) {
+        MessageBoxW(hwnd, rerr.c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
+        return;
+    }
     ipsaudio::StageInfo si;
-    if (!g_ps.stage_wav(g_rows[r].first, g_rows[r].second, narrow(file), &si, &err)) {
+    if (!g_ps.stage_wav(g_rows[r].first, g_rows[r].second, narrow(file), &si, &err, false,
+                        custom_rate)) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
         return;
     }
-    fillList();
+    fillList(ListView_GetTopIndex(g_list), r);
     wchar_t st[700];
     swprintf(st, 700, T(ipsaudio::S_ST_STAGED_ONE), g_rows[r].first, g_rows[r].second, si.src_rate,
              si.src_channels, si.src_bits, si.dst_rate, si.src_frames, si.dst_frames, si.raw_bytes,
@@ -2322,7 +2613,15 @@ void doAppend(HWND hwnd) {
     if (!GetOpenFileNameW(&ofn)) return;
 
     std::uint32_t rate = 0;
-    if (g_rateEdit) {
+    if (g_kind == KIND_SND) {
+        // "Same as original" has no meaning for a brand new entry, so that mode keeps
+        // the WAV's own rate (rate = 0) and "custom" resamples to the typed rate.
+        std::wstring rerr;
+        if (!read_rate_mode(&rate, &rerr)) {
+            MessageBoxW(hwnd, rerr.c_str(), T(ipsaudio::S_TITLE_APPENDFAIL), MB_ICONERROR);
+            return;
+        }
+    } else if (g_rateEdit) {
         wchar_t rb[32] = L"";
         GetWindowTextW(g_rateEdit, rb, 32);
         const long v = _wtol(rb);
@@ -2348,7 +2647,7 @@ void doAppend(HWND hwnd) {
         const int idx = g_bg.count() - 1;
         const ipsaudio::BgmTrack* t = g_bg.track(idx);
         flushNote();
-        fillList();
+        fillList(ListView_GetTopIndex(g_list), r);
         wchar_t st[300];
         swprintf(st, 300, T(ipsaudio::S_ST_APPENDED), idx, 0, t ? t->rate : 0u,
                  t ? t->size : (size_t)0);
@@ -2372,7 +2671,7 @@ void doAppend(HWND hwnd) {
     int newIdx = 0;
     const ipsaudio::Section sec = g_ps.section(seg);
     if (!sec.samples.empty()) newIdx = (int)sec.samples.size() - 1;
-    fillList();
+    fillList(ListView_GetTopIndex(g_list), r);
     wchar_t st[300];
     const ipsaudio::Sample* sp = nullptr;
     if (newIdx >= 0 && newIdx < (int)sec.samples.size()) sp = &sec.samples[(size_t)newIdx];
@@ -2390,7 +2689,7 @@ void doSaveNote(HWND hwnd) {
     }
     std::wstring text = g_notes.get(g_selKind.c_str(), g_selA, g_selB);
     swprintf(st, 600, T(ipsaudio::S_ST_NOTE_SAVED), text.empty() ? L"" : text.c_str());
-    fillList();
+    fillList(ListView_GetTopIndex(g_list), selRow());
     setStatus(st);
 }
 
@@ -2427,7 +2726,7 @@ void doSaveLoop(HWND hwnd) {
             MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
             return;
         }
-        fillList();
+        fillList(ListView_GetTopIndex(g_list), r);
         wchar_t st[300];
         const std::wstring s1 = fmt_time(ps, t->rate);
         const std::wstring s2 = fmt_time(pe, t->rate);
@@ -2444,7 +2743,7 @@ void doSaveLoop(HWND hwnd) {
             MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
             return;
         }
-        fillList();
+        fillList(ListView_GetTopIndex(g_list), r);
         setStatus(T(ipsaudio::S_ST_LOOP_CLEARED));
         return;
     }
@@ -2464,7 +2763,7 @@ void doSaveLoop(HWND hwnd) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
         return;
     }
-    fillList();
+    fillList(ListView_GetTopIndex(g_list), r);
     wchar_t st[300];
     const std::wstring s1 = fmt_time(ps, s->rate);
     const std::wstring s2 = fmt_time(pe, s->rate);
@@ -2478,6 +2777,9 @@ void doSaveLoop(HWND hwnd) {
 void doApply(HWND hwnd) {
     flushNote();
     if (g_kind == KIND_NONE) return;
+    // A custom rate typed in the Rate field is an edit too: stage it before applying so
+    // the field works without picking a WAV replacement first.
+    if (applyRateField(hwnd, true) < 0) return;
     const size_t pending = pendingCount();
     if (!pending) {
         MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOPENDING), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
@@ -2490,7 +2792,7 @@ void doApply(HWND hwnd) {
     } else {
         for (const auto& kv : g_ps.over) g_applied.insert(kv.first);
     }
-    fillList();
+    fillList(ListView_GetTopIndex(g_list), selRow());
     wchar_t st[300];
     swprintf(st, 300, T(ipsaudio::S_ST_APPLY_PENDING), (int)g_applied.size());
     setStatus(st);
@@ -2501,6 +2803,8 @@ void doApply(HWND hwnd) {
 void doSave(HWND hwnd) {
     flushNote();
     if (g_kind == KIND_NONE) return;
+    // Honour a custom rate typed in the Rate field even when nothing else is pending.
+    if (applyRateField(hwnd, true) < 0) return;
     if (!pendingCount()) {
         MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOPENDING), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
         return;
@@ -2528,17 +2832,21 @@ void doSave(HWND hwnd) {
     }
     if (!ok) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_APPLYFAIL), MB_ICONERROR);
-        fillList();
+        fillList(ListView_GetTopIndex(g_list), selRow());
         return;
     }
     // Labels and marks belong to the file that was just written.
     g_notes.save(narrow(file));
     g_marks.save(narrow(file));
     g_applied.clear();
-    fillList();
+    fillList(ListView_GetTopIndex(g_list), selRow());
     wchar_t st[600];
     swprintf(st, 600, T(ipsaudio::S_ST_SAVED_FILE), file, bytes);
     setStatus(st);
+    logf("gui: saved container (%s) %zu bytes", narrow(file).c_str(), bytes);
+    wchar_t done[700];
+    swprintf(done, 700, T(ipsaudio::S_EXPORT_DONE_BIN), file, bytes);
+    MessageBoxW(hwnd, done, T(ipsaudio::S_EXPORT_DONE_TITLE), MB_ICONINFORMATION);
 }
 
 void doRevert(HWND hwnd) {
@@ -2554,7 +2862,7 @@ void doRevert(HWND hwnd) {
     g_ps.clear_pending();
     g_bg.clear_pending();
     g_applied.clear();
-    fillList();
+    fillList(ListView_GetTopIndex(g_list), selRow());
     wchar_t st[256];
     swprintf(st, 256, T(ipsaudio::S_ST_DISCARDED), (int)n);
     setStatus(st);
@@ -2612,7 +2920,11 @@ void applyKindLabels(HWND hwnd) {
     show(1002, true);
     show(1003, true);
     show(1008, true);
-    show(1012, loaded);                 // export a plain WAV (works on all pages)
+    // "Export WAV…": BGM decodes the track, OTHER copies/passes through, while
+    // the SND page's "Export WAV…" is the container-native button 1004 (which
+    // exports the selected sample).  Showing both on SND gave two identical
+    // buttons, one of which exported the wrong item.
+    show(1012, bgm || other);
     show(1004, snd || bgm);
     show(1005, snd || bgm);
     show(1014, snd || bgm);
@@ -2638,6 +2950,14 @@ void applyKindLabels(HWND hwnd) {
     for (HWND w : {g_rateLabel, g_rateEdit}) {
         if (w) ShowWindow(w, containers ? SW_SHOW : SW_HIDE);
     }
+    if (g_rateModeCombo) {
+        ShowWindow(g_rateModeCombo, snd ? SW_SHOW : SW_HIDE);
+        if (!snd) {
+            g_rateCustom = false;
+            SendMessageW(g_rateModeCombo, CB_SETCURSEL, 0, 0);
+        }
+    }
+    if (g_rateEdit) EnableWindow(g_rateEdit, (snd ? (g_rateCustom ? TRUE : FALSE) : TRUE));
     for (HWND w : {g_seek, g_timeLabel}) {
         if (w) ShowWindow(w, loaded ? SW_SHOW : SW_HIDE);
     }
@@ -2649,18 +2969,15 @@ void applyKindLabels(HWND hwnd) {
 void applyLang(HWND hwnd) {
     ipsaudio::ui_font_refresh();
     applyKindLabels(hwnd);
-    SetWindowTextW(GetDlgItem(hwnd, 1002), T(ipsaudio::S_PLAY));
-    SetWindowTextW(GetDlgItem(hwnd, 1003), T(ipsaudio::S_STOP));
-    SetWindowTextW(GetDlgItem(hwnd, 1012), T(ipsaudio::S_EXPORT_WAV));
-    SetWindowTextW(GetDlgItem(hwnd, 1010), T(ipsaudio::S_APPLY));
-    SetWindowTextW(GetDlgItem(hwnd, 1011), T(ipsaudio::S_REVERT));
-    SetWindowTextW(GetDlgItem(hwnd, 1008), T(ipsaudio::S_LOG));
-    SetWindowTextW(GetDlgItem(hwnd, 1021), T(ipsaudio::S_NOTE_SAVE));
-    SetWindowTextW(GetDlgItem(hwnd, 1025), T(ipsaudio::S_LOOP_SAVE));
     SetWindowTextW(g_noteLabel, T(ipsaudio::S_NOTE));
     SetWindowTextW(g_loopStartLabel, T(ipsaudio::S_LOOP_START));
     SetWindowTextW(g_loopEndLabel, T(ipsaudio::S_LOOP_END));
-    if (g_loopModeChk) SetWindowTextW(g_loopModeChk, T(ipsaudio::S_LOOP_MODE));
+    if (g_rateModeCombo) {
+        SendMessageW(g_rateModeCombo, CB_RESETCONTENT, 0, 0);
+        SendMessageW(g_rateModeCombo, CB_ADDSTRING, 0, (LPARAM)T(ipsaudio::S_RATE_ORIG));
+        SendMessageW(g_rateModeCombo, CB_ADDSTRING, 0, (LPARAM)T(ipsaudio::S_RATE_CUSTOM));
+        SendMessageW(g_rateModeCombo, CB_SETCURSEL, g_rateCustom ? 1 : 0, 0);
+    }
     updateTimeLabel();
     updatePlayButton();
     ipsaudio::ui_font_apply(hwnd);
@@ -2668,7 +2985,7 @@ void applyLang(HWND hwnd) {
     if (g_kind == KIND_NONE) {
         setStatus(T(ipsaudio::S_NOFILE));
     } else {
-        fillList();
+        fillList(ListView_GetTopIndex(g_list), selRow());
     }
 }
 
@@ -2760,6 +3077,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                           hwnd, nullptr, nullptr, nullptr);
             g_rateEdit = makeEdit(hwnd, 1029);
             SetWindowTextW(g_rateEdit, L"44100");
+            g_rateModeCombo = CreateWindowExW(0, L"COMBOBOX", L"",
+                                              WS_CHILD | CBS_DROPDOWNLIST | WS_VSCROLL, 0, 0, 0, 0,
+                                              hwnd, (HMENU)(INT_PTR)1043, nullptr, nullptr);
+            SendMessageW(g_rateModeCombo, CB_ADDSTRING, 0, (LPARAM)T(ipsaudio::S_RATE_ORIG));
+            SendMessageW(g_rateModeCombo, CB_ADDSTRING, 0, (LPARAM)T(ipsaudio::S_RATE_CUSTOM));
+            SendMessageW(g_rateModeCombo, CB_SETCURSEL, 0, 0);
             g_loopStartEdit = makeEdit(hwnd, 1023);
             g_loopEndEdit = makeEdit(hwnd, 1024);
             makeButton(hwnd, 1025, T(ipsaudio::S_LOOP_SAVE));
@@ -2799,6 +3122,54 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             layout(hwnd);
             return 0;
         case WM_COMMAND:
+            if (LOWORD(wp) == 1043 && HIWORD(wp) == CBN_SELCHANGE) {
+                g_rateCustom = SendMessageW(g_rateModeCombo, CB_GETCURSEL, 0, 0) == 1;
+                EnableWindow(g_rateEdit, g_rateCustom ? TRUE : FALSE);
+                logf("gui: rate mode custom=%d", (int)g_rateCustom);
+                if (g_rateCustom) {
+                    SetFocus(g_rateEdit);
+                    SendMessageW(g_rateEdit, EM_SETSEL, 0, -1);
+                } else if (!g_rateBusy) {
+                    // "Same as the original": drop a pending rate change, if any.
+                    applyRateField(hwnd, false);
+                }
+                return 0;
+            }
+            if (LOWORD(wp) == 1029) {
+                if (HIWORD(wp) == EN_CHANGE) {
+                    // Live edit: apply the typed rate as soon as it is valid (staging a
+                    // rate-only resample and refreshing the list).  Invalid partial text
+                    // is simply ignored until the number is complete / focus is lost.
+                    if (!g_rateBusy && g_rateCustom && g_kind == KIND_SND)
+                        applyRateField(hwnd, false);
+                    return 0;
+                }
+                if (HIWORD(wp) == EN_KILLFOCUS && !g_rateBusy && g_kind == KIND_SND) {
+                    // Leaving the field with an invalid number (or one that never became
+                    // valid while typing): show the effective rate again instead of
+                    // keeping the un-applied text.
+                    std::uint32_t rate = 0;
+                    std::wstring rerr;
+                    if (!read_rate_mode(&rate, &rerr)) {
+                        const int r = selRow();
+                        const Sample* sp =
+                            (r >= 0 && r < (int)g_rows.size())
+                                ? g_ps.find(g_rows[r].first, g_rows[r].second)
+                                : nullptr;
+                        if (sp) {
+                            wchar_t rb[32];
+                            swprintf(rb, 32, L"%u", snd_eff_rate(*sp));
+                            g_rateBusy = true;
+                            SetWindowTextW(g_rateEdit, rb);
+                            g_rateBusy = false;
+                        }
+                    } else if (g_rateCustom) {
+                        applyRateField(hwnd, false);
+                    }
+                    return 0;
+                }
+                return 0;
+            }
             if (LOWORD(wp) == kLangComboId && HIWORD(wp) == CBN_SELCHANGE) {
                 LRESULT sel = SendMessageW(g_langBox, CB_GETCURSEL, 0, 0);
                 if (sel >= 0 && sel <= 2) {
@@ -2882,9 +3253,16 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             if (nm->idFrom == 0 && nm->code == NM_CLICK) {
                 auto* nv = (LPNMITEMACTIVATE)lp;
-                if (nv->iItem >= 0 && nv->iSubItem == g_numCols - 1) {
-                    revertRow(nv->iItem);
-                    return 0;
+                // The "op" column only exists on the container pages and only
+                // means "revert" for staged rows; OTHER has no op column at all.
+                if (nv->iItem >= 0 && nv->iItem < (int)g_rows.size() &&
+                    nv->iSubItem == g_numCols - 1 &&
+                    (g_kind == KIND_BGM || g_kind == KIND_SND)) {
+                    const std::pair<int, int> key = g_rows[nv->iItem];
+                    if (row_modified(key.first, key.second)) {
+                        revertRow(nv->iItem);
+                        return 0;
+                    }
                 }
             }
             if (nm->idFrom == 0 && nm->code == NM_RCLICK) {
@@ -2909,8 +3287,10 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 AppendMenuW(menu, MF_STRING, 3004, T(ipsaudio::S_MARK_IDEA));
                 const int cur = row_mark(key.first, key.second);
                 if (cur >= 1 && cur <= 3) CheckMenuRadioItem(menu, 3001, 3004, 3001 + cur, MF_BYCOMMAND);
-                AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
-                AppendMenuW(menu, MF_STRING, 3005, T(ipsaudio::S_OP_REVERT));
+                if (g_kind == KIND_BGM || g_kind == KIND_SND) {
+                    AppendMenuW(menu, MF_SEPARATOR, 0, nullptr);
+                    AppendMenuW(menu, MF_STRING, 3005, T(ipsaudio::S_OP_REVERT));
+                }
                 g_markRow = row;
                 const int cmd = (int)TrackPopupMenu(menu, TPM_RETURNCMD | TPM_RIGHTBUTTON, pt.x, pt.y,
                                                    0, hwnd, nullptr);
@@ -2923,9 +3303,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_marks.erase(kind_key(), key.first, key.second);
                     const std::string cp = current_path();
                     if (!cp.empty()) g_marks.save(cp);
-                    fillList();
-                    ListView_SetItemState(g_list, row, LVIS_SELECTED | LVIS_FOCUSED,
-                                          LVIS_SELECTED | LVIS_FOCUSED);
+                    fillList(ListView_GetTopIndex(g_list), row);
                     logf("gui: mark row %d -> %d", row, val);
                 } else if (cmd == 3005) {
                     revertRow(row);
@@ -3257,6 +3635,69 @@ void dumpUi(const wchar_t* file) {
     }
 }
 
+// Headless scenario for the live custom-rate editor (`--rateprobe PSPSND.BIN`): drives the
+// real controls like a user (dropdown -> custom, type a rate, Apply, switch back to the
+// original) and reports the list row, the editors and the pending override after each
+// step.  Used to verify the live path without a human at the keyboard.
+void runRateProbe(HWND hwnd) {
+    const std::string probeOut = exeDir() + "\\rateprobe.txt";
+    _wfreopen(widen(probeOut).c_str(), L"w", stdout);
+    std::printf("rateprobe: %s rows=%zu\n", g_ps.path.c_str(), g_rows.size());
+    if (g_kind != KIND_SND || g_rows.empty()) {
+        std::printf("rateprobe: not a PSPSND file\n");
+        return;
+    }
+    const int r = 0;
+    selectRow(r);
+    updateEditors(true);
+    const std::pair<int, int> key = g_rows[r];
+    auto report = [&](const char* step) {
+        auto cell = [&](int col) {
+            wchar_t b[256] = L"";
+            ListView_GetItemText(g_list, r, col, b, 256);
+            return ipsaudio::wide_to_utf8(b);
+        };
+        wchar_t rt[32] = L"";
+        if (g_rateEdit) GetWindowTextW(g_rateEdit, rt, 32);
+        const auto ov = g_ps.over_rate.find(key);
+        std::printf(
+            "step=%-12s row0[rate=%s bytes=%s dur=%s status=%s] edit=[%s] custom=%d en=%d "
+            "sel=%d pending=%zu staged=%d overRate=%u applied=%d\n",
+            step, cell(4).c_str(), cell(5).c_str(), cell(6).c_str(), cell(10).c_str(),
+            ipsaudio::wide_to_utf8(rt).c_str(), (int)g_rateCustom,
+            g_rateEdit ? (int)IsWindowEnabled(g_rateEdit) : -1,
+            g_rateModeCombo ? (int)SendMessageW(g_rateModeCombo, CB_GETCURSEL, 0, 0) : -1,
+            g_ps.pending(), g_ps.staged(key.first, key.second) ? 1 : 0,
+            ov == g_ps.over_rate.end() ? 0u : (unsigned)ov->second, (int)g_applied.count(key));
+    };
+    auto combo = [&](int sel) {
+        SendMessageW(g_rateModeCombo, CB_SETCURSEL, sel, 0);
+        SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(1043, CBN_SELCHANGE), (LPARAM)g_rateModeCombo);
+    };
+    auto typeRate = [&](const wchar_t* text) {
+        SetWindowTextW(g_rateEdit, text);
+        // SetWindowTextW on an EDIT notifies the parent with EN_CHANGE synchronously, but
+        // send it once more explicitly so the probe does not depend on that detail.
+        SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(1029, EN_CHANGE), (LPARAM)g_rateEdit);
+    };
+    report("init");
+    combo(1);
+    report("custom");
+    typeRate(L"32000");
+    report("typed-32000");
+    SendMessageW(hwnd, WM_COMMAND, MAKEWPARAM(1010, BN_CLICKED), (LPARAM)GetDlgItem(hwnd, 1010));
+    report("applied");
+    combo(0);
+    report("back-orig");
+    combo(1);
+    typeRate(L"3");
+    report("typed-3");
+    typeRate(L"22050");
+    report("typed-22050");
+    combo(0);
+    report("final");
+}
+
 bool saveShot(HWND hwnd, const wchar_t* path) {
     RECT rc;
     GetClientRect(hwnd, &rc);
@@ -3328,6 +3769,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     }
     std::wstring shotPath;
     std::wstring openPath;
+    std::wstring rateProbeFile;
     bool fontcheck = false;
     bool uiProbe = false;
 bool askLoopTest = false;
@@ -3347,6 +3789,10 @@ bool askLoopTest = false;
         if (args[i] == L"--fontcheck") fontcheck = true;
         if (args[i] == L"--uiprobe") uiProbe = true;
         if (args[i] == L"--asklooptest") askLoopTest = true;
+        if (args[i] == L"--rateprobe" && i + 1 < args.size()) {
+            rateProbeFile = args[i + 1];
+            openPath = args[i + 1];
+        }
     }
     if (!sndTestFile.empty() && sndTestSeg >= 0 && sndTestIdx >= 0) {
         // Headless check of the PSPSND preview path, including the 0x06/0x03 loop
@@ -3576,6 +4022,8 @@ bool askLoopTest = false;
             g_rows_other.clear();
             logf("gui: other scanned %zu file(s) from '%s'", g_other.entries.size(),
                  narrow(openPath).c_str());
+            g_top_tab[2] = 0;
+            g_sel_tab[2] = -1;
             layout(hwnd);
             applyKindLabels(hwnd);
             fillList();
@@ -3613,14 +4061,11 @@ bool askLoopTest = false;
             g_marks.load(kind == KIND_BGM ? g_bg.path() : g_ps.path);
             g_notes.load(kind == KIND_BGM ? g_bg.path() : g_ps.path);
             const BOOL bgm = (g_kind == KIND_BGM);
-            for (int id : {1012, 1023, 1024, 1025}) {
-                ShowWindow(GetDlgItem(hwnd, id), bgm ? SW_SHOW : SW_HIDE);
-            }
-            ShowWindow(g_loopStartLabel, bgm ? SW_SHOW : SW_HIDE);
-            ShowWindow(g_loopEndLabel, bgm ? SW_SHOW : SW_HIDE);
             if (bgm && !g_decoder.ok()) {
-        g_decoder = ensureEmbeddedDecoder();
-    }
+                g_decoder = ensureEmbeddedDecoder();
+            }
+            g_top_tab[g_tab] = 0;
+            g_sel_tab[g_tab] = -1;
             layout(hwnd);
             applyKindLabels(hwnd);
             fillList();
@@ -3637,6 +4082,11 @@ bool askLoopTest = false;
         std::printf("askloop ok=%d loops=%d pref_loop=[%s] pref_times=[%s]\n", ok ? 1 : 0, loops,
                     ipsaudio::pref_get(g_exePath.c_str(), "export_loop").c_str(),
                     ipsaudio::pref_get(g_exePath.c_str(), "export_loop_times").c_str());
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (!rateProbeFile.empty()) {
+        runRateProbe(hwnd);
         DestroyWindow(hwnd);
         return 0;
     }

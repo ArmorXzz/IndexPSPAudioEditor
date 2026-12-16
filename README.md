@@ -36,8 +36,36 @@ Single `.exe`, no runtime dependencies.
 - **Loop-aware WAV export**: when the selection has loop points, *Export WAV…* asks
   *"repeat the loop body N times"* (default 0 = export once) and remembers the answer in the ini
   file; the CLI takes `--loop N` (`dump`, `bgmwav`)
-- **Keep the WAV's own sample rate** (`--keep-rate`): a 16 kHz or 22 kHz effect can be replaced by a
-  44.1 kHz recording instead of being resampled back down
+- **Export defaults & companion AT3**: *Export WAV…* suggests the row's **note** as the file name,
+  falling back to its **name** (first cue alias for SE, track title for BGM; illegal characters are
+  replaced with `_`). On the PSPSND page it exports the **selected SE sample** (not a BGM track);
+  on the PSPBGM page *Export WAV…* asks whether to **also keep the AT3** (default: no), and nothing
+  is left behind in the output folder when you decline. CJK paths work too.
+- **Export result prompts and UI fixes**: every successful WAV / AT3 / BIN export or save shows a
+  dialog with the written path (failures explain why). The PSPSND page no longer shows a duplicate
+  *Export WAV…* button, the Other-formats page is compact (no empty State/Action columns), the name
+  column is wider, and the note row runs note → save note → loop start/end → save loop → rate.
+  SE samples without loop points can now be given a new loop directly in the editors, and the
+  per-row *Revert* only acts on rows that actually have edits.
+- **The list keeps its scroll position**: saving a note/loop, replacing, appending, applying,
+  saving, reverting or marking a row no longer jumps the list back to the top — the viewport and
+  the selected row stay where they were. Each of the PSPSND / PSPBGM / Other-formats pages
+  remembers its own scroll position and selection across tab switches; only opening new content
+  starts at the top.
+- **Per-sample rate choice, live**: the *Rate* dropdown on the PSPSND page switches between
+  *Same as original* (default: keep the record's rate) and *Custom* (enter 4000–96000 Hz).
+  With *Custom* selected, editing the number **immediately** re-encodes the selected sample at
+  the new rate and stages it — the row shows the new rate/bytes/duration (loop points scaled)
+  at once and carries `*`; *Apply* and *Save and export…* commit it, and switching back to
+  *Same as original* cancels the pending change. Replace/append use the same dropdown and write
+  the rate into the sample record as well; appending in *Same as original* keeps the WAV's own
+  rate. `--keep-rate` remains available on the CLI, and `repl --rate R` without `--wav` changes
+  the rate only.
+- **Audio-base descriptor fix**: the sample area of a PSPSND section starts at the offset given by
+  the entry header's desc2 descriptor, which is what the game's loader uses. Rebuilding now rewrites
+  desc1/desc2 and lays the audio out on a 32-byte boundary; previously the descriptors were left
+  stale, so other samples in the same group were mis-addressed in-game (noise / wrong sample).
+  Details: `docs/PSPSND.md` section 13.
 - Flicker-free drawing (the seek bar and the button row are double buffered; the clock label is not
   erased on every tick)
 - **Import any WAV** (PSPSND): the editor reads the source format (8/16/24/32-bit PCM, 32/64-bit
@@ -66,7 +94,7 @@ The same window opens `PSPBGM.BIN` — recognised by content too — and the `PS
   region — no EBOOT change needed
 - **Preview** decodes the track with the built-in decoder and plays the WAV, trimmed to `fact[0]`
   samples so RIFF block padding never reaches the speaker. *Export AT3* writes the raw member,
-  *Export WAV* writes a decoded WAV
+  *Export WAV* writes a decoded WAV (and asks whether to keep the AT3 alongside)
 - **Replace** an AT3 member (validated: RIFF/WAVE + ATRAC3plus GUID + `fact` + `data`), staged like
   PSPSND edits and written with a single rebuild of the container table
 - **Replace from a WAV** as well: the editor resamples the file to the track's rate (44100 Hz),
@@ -125,8 +153,9 @@ from *Toaru Majutsu no Index PSP*.
 
 ## Appending new entries
 
-Select a row, put the target sample rate in the **Rate** field (leave `0` to keep
-the WAV's own rate), optionally set A/B loop points, then press **Append WAV…**:
+Select a row, choose the target in the **Rate** dropdown (*Same as original* keeps the
+WAV's own rate for appends, *Custom* uses the number you enter), optionally set A/B loop
+points, then press **Append WAV…**:
 
 * PSPSND — a new sample is encoded as PS-ADPCM and appended to the segment of the
   selected row;
@@ -154,11 +183,14 @@ indexpspaudio PSPBGM.BIN sndnames --bgm           # BGM_INDEX_TITLE ...
   cue record (`u16 section_id` 1-based, `u16 kind`, `u16 note`), and the target
   section's **PPTN program table** (`note_lo <= note <= note_hi` -> PPVA record
   number) picks the sample. For `kind == 1` (voices) the `note` field *is* the
-  record number.
-- Resolution over the retail file: **2881 mapped**, 6 pointing at an empty
-  record, 126 unresolvable (125 out-of-range notes + 1 invalid section id).
-  2708 distinct samples are named; 31 samples are shared by several cues (shown
-  as `A / B / C`); 215 samples have no name at all (shown as `-`).
+  record number. When several programs match one note the engine plays **all** of
+  them, so the editor and `sndnames` report every match (record numbers are
+  absolute); the PPVA header's `+0x10` field is the first record number (1 in four
+  retail sections, 0 elsewhere).
+- Resolution over the retail file: **2984 mapped**, 0 pointing at an empty
+  record, 29 unresolvable (28 out-of-range notes + 1 invalid section id).
+  2779 distinct samples are named; 22 samples are shared by several cues (shown
+  as `A / B / C`); 144 samples have no name at all (blank in the list, `-` in `list`).
 - The 41 entry BGM table does map **1:1** onto the 40 PSPBGM tracks.
 - `sndnames --q <text>` searches both tables, `--limit N` caps the output.
 - Chinese translations of all names, the full cross reference and the format
@@ -250,6 +282,7 @@ indexpspaudio dump   PSPSND.BIN --seg 5 --idx 1 -o out.wav
 indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav -o mod.BIN   :: rebuilds if length differs
 indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav --same -o mod.BIN   :: in place only
 indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --wav in.wav --keep-rate -o mod.BIN  :: store the WAV's own rate
+indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --rate 32000 -o mod.BIN              :: only change the rate
 indexpspaudio repl   PSPSND.BIN --seg 5 --idx 1 --silence -o mod.BIN
 indexpspaudio rebuild PSPSND.BIN -o canon.BIN       :: canonical relayout, no edits
 indexpspaudio vag    PSPSND.BIN --seg 5 --idx 1 -o sample.vag
@@ -343,6 +376,10 @@ container itself has no restriction.  The hardware and the codecs do:
 In practice: upgrading a 16 kHz / 22 kHz / 26 kHz effect to **44.1 kHz** is a real quality gain and
 is fully supported (`--keep-rate`); going **above 44.1 kHz** gives no benefit on a PSP, whose audio
 output tops out at 44.1 kHz.  PSPBGM tracks are ATRAC3+ and therefore 44.1 kHz by definition.
+
+Since v0.14.0 the editor changes the rate in place: select a row, switch the *Rate* dropdown to
+*Custom* and type the target — the sample is re-encoded and staged at once, and the list shows
+the new rate/bytes/duration before you press *Apply* / *Save and export…*.
 
 ## Known limitations
 

@@ -3047,7 +3047,13 @@ void index_add(int section, int record, const char* name) {
     // names and only clutter the list, so they never become a display name.
     if (std::string(name).find("DUMMY") != std::string::npos) return;
     std::string& slot = index_map()[key_of(section, record)];
-    if (!slot.empty()) slot += " / ";
+    if (!slot.empty()) {
+        // The same cue can reach the same record through two programs: keep one copy.
+        const std::string hay = " / " + slot + " / ";
+        const std::string needle = std::string(" / ") + name + " / ";
+        if (hay.find(needle) != std::string::npos) return;
+        slot += " / ";
+    }
     slot += name;
 }
 
@@ -3067,11 +3073,12 @@ void snd_index_build(const Pspsnd& ps) {
             index_add(sec, (int)c.note, c.name);  // voice: note is the record number
             continue;
         }
+        // Every program whose note range covers the cue is played by the engine
+        // (SND_Sub_14696C walks the whole tone list; there is no first-match stop).
+        // Some sections hold two variants for the same note - both carry the cue name.
         for (const SndProgram& p : s.programs) {
-            if (p.note_lo <= c.note && c.note <= p.note_hi) {
+            if (p.note_lo <= c.note && c.note <= p.note_hi)
                 index_add(sec, (int)p.record, c.name);
-                break;
-            }
         }
     }
 }

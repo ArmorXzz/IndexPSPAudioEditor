@@ -194,6 +194,199 @@ int main(int argc, char** argv) {
         std::remove("t_kr_k.bin");
     }
 
+    // --- custom sample rate + rebuilt entry descriptors (desc2) --------
+    {
+        auto img = make_fixture();
+        write_file("t_rd.bin", img);
+        std::vector<int16_t> pcm(4410, 0);  // 0.1 s of silence
+        auto w = ipsaudio::Pspsnd::wav_bytes(pcm, 44100);
+        FILE* f = std::fopen("t_rd.wav", "wb");
+        std::fwrite(w.data(), 1, w.size(), f);
+        std::fclose(f);
+        auto rd = [](const std::vector<uint8_t>& d, size_t o) {
+            return (uint32_t)d[o] | ((uint32_t)d[o + 1] << 8) | ((uint32_t)d[o + 2] << 16) |
+                   ((uint32_t)d[o + 3] << 24);
+        };
+
+        // Custom rate: encode at 32000 Hz and store 32000 in the PPVA entry, then check
+        // the rebuilt entry header follows the same rules as the original game files
+        // (desc2_off = align32(records_end), desc2_len = align32(maxend), content =
+        // align64(desc2_off + desc2_len)).
+        {
+            ipsaudio::Pspsnd ps;
+            std::string err;
+            check(ps.load("t_rd.bin", &err), "desc2: load");
+            ipsaudio::StageInfo si;
+            check(ps.stage_wav(0, 0, "t_rd.wav", &si, &err, false, 32000), "customrate: stage");
+            check(si.dst_rate == 32000, "customrate: StageInfo dst rate");
+            std::vector<uint8_t> nb;
+            check(ps.rebuild(&nb, &err), "customrate: rebuild");
+            write_file("t_rd_k.bin", nb);
+            ipsaudio::Pspsnd back;
+            check(back.load("t_rd_k.bin", &err), "customrate: reread");
+            const ipsaudio::Sample* s0 = back.find(0, 0);
+            check(s0 && s0->rate == 32000, "customrate: 32000 stored");
+            check(back.check().ok(), "customrate: check clean");
+            const ipsaudio::Section& sec = back.section(0);
+            const uint32_t e4 = rd(back.data, sec.start + 4);
+            const uint32_t e8 = rd(back.data, sec.start + 8);
+            uint32_t maxend = 0;
+            for (const auto& x : sec.samples) maxend = std::max(maxend, x.off + x.size);
+            check(sec.desc2_present && sec.desc2_ok, "desc2: header parsed and usable on reload");
+            check(sec.desc2_off ==
+                      (((sec.ppva + 0x20 + (sec.last + 1) * 16 + 31) & ~(size_t)31) - sec.start),
+                  "desc2: off == align32(records_end)");
+            check(sec.desc2_len == ((maxend + 31) & ~31u), "desc2: len == align32(maxend)");
+            check(sec.content_len ==
+                      ((sec.desc2_off + sec.desc2_len + 63) & ~(size_t)63),
+                  "desc2: content == align64(desc2_off+desc2_len)");
+            check((e4 >> 16) == 1 && (e4 & 0xFFFFu) * 0x20u == sec.desc2_off - 0x20,
+                  "desc2: raw desc1 covers [0x20, desc2_off)");
+            check((e8 >> 16) * 0x20u == sec.desc2_off && (e8 & 0xFFFFu) * 0x20u == sec.desc2_len,
+                  "desc2: raw desc2 matches parsed off/len");
+            check(sec.audio_base == sec.start + sec.desc2_off,
+                  "desc2: audio base == start + desc2_off");
+        }
+        // An out-of-range custom rate must be rejected instead of stored.
+        {
+            ipsaudio::Pspsnd ps;
+            std::string err;
+            check(ps.load("t_rd.bin", &err), "customrate: load bad");
+            ipsaudio::StageInfo si;
+            check(!ps.stage_wav(0, 0, "t_rd.wav", &si, &err, false, 1234),
+                  "customrate: 1234 Hz rejected");
+            check(ps.pending() == 0, "customrate: nothing staged after rejection");
+        }
+        std::remove("t_rd.bin");
+        std::remove("t_rd.wav");
+        std::remove("t_rd_k.bin");
+    }
+
+    // --- live custom rate edit (stage_rate: no WAV import) ---------------
+    {
+        auto img = make_fixture();
+        write_file("t_sr.bin", img);
+        std::vector<int16_t> pcm(4410, 0);  // 0.1 s of silence
+        auto w = ipsaudio::Pspsnd::wav_bytes(pcm, 44100);
+        FILE* f = std::fopen("t_sr.wav", "wb");
+        std::fwrite(w.data(), 1, w.size(), f);
+        std::fclose(f);
+
+        // Rate-only edit: resamples the stored audio and stages it (with the new rate in
+        // over_rate), so Apply / Save can persist a rate change without a WAV import.
+        {
+            ipsaudio::Pspsnd ps;
+            std::string err;
+            check(ps.load("t_sr.bin", &err), "stagerate: load");
+            ipsaudio::StageInfo si;
+            check(ps.stage_rate(0, 0, 32000, &si, &err), "stagerate: stage 32000");
+            check(si.src_rate == 22050 && si.dst_rate == 32000, "stagerate: StageInfo rates");
+            check(ps.staged(0, 0) && ps.pending() == 1, "stagerate: staged pending");
+            const auto ov = ps.over_rate.find({0, 0});
+            check(ov != ps.over_rate.end() && ov->second == 32000, "stagerate: over_rate 32000");
+            check(ps.find(0, 0) && ps.find(0, 0)->rate == 22050,
+                  "stagerate: stored rate untouched until commit");
+            check(ps.over.count({0, 0}) && ps.over[{0, 0}].size() >= 16,
+                  "stagerate: resampled bytes staged");
+            // Re-selecting the same rate is a no-op and keeps the staged edit.
+            check(ps.stage_rate(0, 0, 32000, &si, &err), "stagerate: same rate no-op");
+            check(ps.staged(0, 0) && ps.pending() == 1, "stagerate: still staged");
+            // A loop set on the pending audio survives a further rate change (scaled).
+            check(ps.set_sample_loop(0, 0, 1, 2, &err), "stagerate: loop on staged audio");
+            check(ps.stage_rate(0, 0, 16000, &si, &err), "stagerate: stage 16000");
+            check(si.src_rate == 32000 && si.dst_rate == 16000, "stagerate: resampled from 32000");
+            std::vector<uint8_t> nb;
+            check(ps.rebuild(&nb, &err), "stagerate: rebuild");
+            write_file("t_sr_k.bin", nb);
+            ipsaudio::Pspsnd back;
+            check(back.load("t_sr_k.bin", &err), "stagerate: reread");
+            check(back.check().ok(), "stagerate: check clean");
+            const ipsaudio::Sample* b0 = back.find(0, 0);
+            check(b0 && b0->rate == 16000, "stagerate: 16000 persisted");
+            check(b0 && b0->has_loop && b0->loop_start_frame <= b0->loop_end_frame &&
+                      b0->loop_end_frame < b0->size / 16,
+                  "stagerate: loop survives resampling");
+        }
+
+        // A stored loop keeps looping after a rate change, scaled into the new frame count.
+        {
+            ipsaudio::Pspsnd ps;
+            std::string err;
+            check(ps.load("t_sr.bin", &err), "stagerate: load stored loop");
+            check(ps.set_sample_loop(0, 0, 1, 2, &err), "stagerate: set stored loop");
+            ipsaudio::StageInfo si;
+            check(ps.stage_rate(0, 0, 32000, &si, &err), "stagerate: rate with stored loop");
+            std::vector<uint8_t> nb;
+            check(ps.rebuild(&nb, &err), "stagerate: rebuild stored loop");
+            write_file("t_sr_l.bin", nb);
+            ipsaudio::Pspsnd back;
+            check(back.load("t_sr_l.bin", &err) && back.check().ok(), "stagerate: loop reload");
+            const ipsaudio::Sample* b0 = back.find(0, 0);
+            check(b0 && b0->has_loop, "stagerate: stored loop preserved across rate change");
+            if (b0 && b0->has_loop) {
+                check(b0->loop_start_frame > 1 && b0->loop_end_frame > b0->loop_start_frame &&
+                          b0->loop_end_frame < b0->size / 16,
+                      "stagerate: stored loop scaled into new frame count");
+            }
+        }
+
+        // Back to the sample's own rate: the rate-only edit disappears completely.
+        {
+            ipsaudio::Pspsnd ps;
+            std::string err;
+            check(ps.load("t_sr.bin", &err), "stagerate: load undo");
+            ipsaudio::StageInfo si;
+            check(ps.stage_rate(0, 0, 32000, &si, &err), "stagerate: stage for undo");
+            check(ps.pending() == 1, "stagerate: pending before undo");
+            check(ps.stage_rate(0, 0, 22050, &si, &err), "stagerate: back to original");
+            check(!ps.staged(0, 0), "stagerate: unstaged on original rate");
+            check(ps.pending() == 0 && ps.over_rate.empty(), "stagerate: nothing left pending");
+            // Out-of-range rates are rejected and stage nothing.
+            check(!ps.stage_rate(0, 0, 3999, &si, &err) && ps.pending() == 0,
+                  "stagerate: 3999 rejected");
+            check(!ps.stage_rate(0, 0, 96001, &si, &err) && ps.pending() == 0,
+                  "stagerate: 96001 rejected");
+            check(!ps.stage_rate(7, 0, 32000, &si, &err), "stagerate: missing sample rejected");
+        }
+
+        // A WAV import followed by a rate edit: the rate edit resamples the staged WAV,
+        // the custom rate wins over the WAV's rate, and importing another WAV drops it.
+        {
+            ipsaudio::Pspsnd ps;
+            std::string err;
+            check(ps.load("t_sr.bin", &err), "stagerate: load combo");
+            ipsaudio::StageInfo si;
+            check(ps.stage_wav(0, 0, "t_sr.wav", &si, &err, false, 44100),
+                  "stagerate: stage wav 44100");
+            check(ps.over_rate.count({0, 0}) && ps.over_rate[{0, 0}] == 44100,
+                  "stagerate: wav custom rate recorded");
+            check(ps.stage_rate(0, 0, 32000, &si, &err), "stagerate: rate on staged wav");
+            check(si.src_rate == 44100 && si.dst_rate == 32000,
+                  "stagerate: resampled from wav rate");
+            check(ps.over_rate[{0, 0}] == 32000, "stagerate: 32000 wins over 44100");
+            check(ps.pending() == 1, "stagerate: combo one pending edit");
+            std::vector<uint8_t> nb;
+            check(ps.rebuild(&nb, &err), "stagerate: rebuild combo");
+            write_file("t_sr_c.bin", nb);
+            ipsaudio::Pspsnd back;
+            check(back.load("t_sr_c.bin", &err) && back.check().ok(),
+                  "stagerate: combo reload");
+            check(back.find(0, 0) && back.find(0, 0)->rate == 32000,
+                  "stagerate: combo 32000 persisted");
+            // Importing another WAV drops the pending rate change.
+            check(ps.stage_wav(0, 0, "t_sr.wav", &si, &err, false, 0),
+                  "stagerate: wav again");
+            check(ps.over_rate.empty(), "stagerate: wav import resets custom rate");
+            check(ps.pending() == 1, "stagerate: still one pending edit");
+        }
+
+        std::remove("t_sr.bin");
+        std::remove("t_sr.wav");
+        std::remove("t_sr_k.bin");
+        std::remove("t_sr_l.bin");
+        std::remove("t_sr_c.bin");
+    }
+
     // --- rebuild / relayout ---------------------------------------
     {
         auto img = make_fixture();
@@ -778,6 +971,64 @@ int main(int argc, char** argv) {
                     std::remove("t_st51.wav");
                     std::remove("t_st47.wav");
 
+                    // --- a base=1 section survives a rebuild (PPVA +0x10) ------------
+                    {
+                        ipsaudio::Pspsnd bp;
+                        std::string e3;
+                        check(bp.load(argv[1], &e3), "base: reload for rebuild test");
+                        const ipsaudio::Sample* b24 = bp.find(24, 3);
+                        check(b24 != nullptr && bp.find(24, 0) == nullptr &&
+                                  bp.sections.size() > 24 && bp.sections[24].rec_base == 1,
+                              "base: 24/3 exists and section 24 starts at record 1");
+                        if (b24) {
+                            auto raw = bp.frames(*b24);
+                            auto pcm = ipsaudio::Pspsnd::decode(raw.data(), raw.size());
+                            write_file("t_base24.wav", ipsaudio::Pspsnd::wav_bytes(pcm, b24->rate));
+                            std::vector<std::vector<uint8_t>> keep;
+                            bool existed[7] = {false};
+                            for (int r = 1; r <= 6; ++r) {
+                                const ipsaudio::Sample* z = bp.find(24, r);
+                                existed[r] = z != nullptr;
+                                keep.push_back(z ? bp.frames(*z) : std::vector<uint8_t>());
+                            }
+                            ipsaudio::StageInfo si{};
+                            std::string e4;
+                            check(bp.stage_wav(24, 3, "t_base24.wav", &si, &e4),
+                                  "base: stage into 24/3");
+                            std::vector<uint8_t> staged;
+                            {
+                                auto it = bp.over.find({24, 3});
+                                if (it != bp.over.end()) staged = it->second;
+                            }
+                            size_t wb = 0;
+                            check(bp.commit("t_base.bin", &wb, &e4), "base: commit base=1 section");
+                            ipsaudio::Pspsnd v;
+                            check(v.load("t_base.bin", &e4), "base: reload rebuilt file");
+                            check(v.sections.size() == 2124, "base: section count kept");
+                            if (v.sections.size() > 24) {
+                                check(v.sections[24].rec_base == 1, "base: +0x10 base stays 1");
+                                check(v.sections[24].last == 6, "base: +0x14 last stays 6");
+                                check(v.find(24, 0) == nullptr && v.find(24, 3) != nullptr &&
+                                          v.find(24, 6) != nullptr,
+                                      "base: records 1..6 round-trip, no record 0");
+                                bool others_same = true;
+                                for (int r = 1; r <= 6; ++r) {
+                                    if (r == 3) continue;
+                                    const ipsaudio::Sample* z = v.find(24, r);
+                                    if ((z != nullptr) != existed[r]) { others_same = false; continue; }
+                                    if (z && v.frames(*z) != keep[(size_t)(r - 1)]) others_same = false;
+                                }
+                                check(others_same, "base: untouched records stay byte-identical");
+                                const ipsaudio::Sample* n3 = v.find(24, 3);
+                                check(n3 && !staged.empty() && v.frames(*n3) == staged,
+                                      "base: rebuilt record 3 carries the staged audio");
+                                check(v.check().ok(), "base: rebuilt container is clean");
+                            }
+                            std::remove("t_base.bin");
+                            std::remove("t_base24.wav");
+                        }
+                    }
+
                     // --- loop markers in the frame flags (0x06 start / 0x03 end) -----
                     {
                         ipsaudio::Pspsnd lp;
@@ -845,6 +1096,23 @@ int main(int argc, char** argv) {
         // filtered out of the display name, so a placeholder slot never shows up as a name.
         check(ipsaudio::snd_sample_names(19, 0).find("DUMMY") == std::string::npos,
               "cues: placeholder aliases are filtered from the display name");
+        // PPVA record base (+0x10): four sections start at record 1, not 0.
+        check(!ps.find(20, 0) && ps.find(20, 1) && ps.find(20, 4),
+              "base: section 20 has records 1..4 (base=1)");
+        check(ipsaudio::snd_sample_names(20, 4).find("SE_TOMA_ATK_FOOTSTEP") != std::string::npos,
+              "base: section 20 record 4");
+        check(ipsaudio::snd_sample_names(24, 3).find("SE_ACEL_ATK_KICK") != std::string::npos,
+              "base: section 24 record 3");
+        check(ipsaudio::snd_sample_names(41, 4).find("SE_ITSU_PART_ROLL_SPEAR") != std::string::npos,
+              "base: section 41 record 4");
+        check(ipsaudio::snd_sample_names(42, 8).find("SE_KAZA_ATK_POD_BURST") != std::string::npos,
+              "base: section 42 record 8");
+        // A cue whose note range covers two tone entries names both records: the engine
+        // walks the whole PPTN tone list, it does not stop at the first match.
+        check(ipsaudio::snd_sample_names(21, 1).find("SE_TOMA_PART_IMGBRK_A") != std::string::npos,
+              "aliases: cue covers two tone entries (section 21 records 0 and 1)");
+        check(ipsaudio::snd_sample_names(185, 1).find("SE_ADV_51_BREAK1") != std::string::npos,
+              "aliases: cue covers two tone entries (section 185 records 0 and 1)");
         // Resolve every cue the way the engine does and compare the totals.
         int resolved = 0, empty = 0, unresolved = 0;
         const ipsaudio::Cue* cues = ipsaudio::snd_cues();
@@ -854,26 +1122,27 @@ int main(int argc, char** argv) {
             const int sec = (int)c.section_id - 1;
             if (sec < 0 || sec >= (int)ps.sections.size()) { ++unresolved; continue; }
             const ipsaudio::Section& z = ps.sections[(std::size_t)sec];
-            int record = -1;
+            std::vector<int> records;
             if (c.kind == 1) {
-                record = (int)c.note;
+                records.push_back((int)c.note);
             } else {
                 for (const ipsaudio::SndProgram& pr : z.programs)
-                    if (pr.note_lo <= c.note && c.note <= pr.note_hi) { record = (int)pr.record; break; }
+                    if (pr.note_lo <= c.note && c.note <= pr.note_hi) records.push_back((int)pr.record);
             }
-            if (record < 0) { ++unresolved; continue; }
-            bool real = false;
-            for (const ipsaudio::Sample& sp : z.samples) if (sp.index == record) real = true;
-            if (real) ++resolved; else ++empty;
+            if (records.empty()) { ++unresolved; continue; }
+            bool any_real = false;
+            for (int record : records)
+                for (const ipsaudio::Sample& sp : z.samples)
+                    if (sp.index == record) any_real = true;
+            if (any_real) ++resolved; else ++empty;
         }
         std::printf("  cues: resolved %d empty %d unresolved %d\n", resolved, empty, unresolved);
-        // PPTN's header field at +0x14 is the last entry index (not a count), so the
-        // program table has count+1 entries; reading only `count` of them left 126 cues
-        // without a program.  After the fix 2984 SE/voice cues have a program: 7 point at
-        // a record slot with no audio (sparse PPVA list) and 29 are 28 SE_*_DUMMY* aliases
-        // of sections the cue table never populates plus the 0xFFFF terminator record.
-        check(resolved == 2977, "cues: 2977 cues resolve to a real record");
-        check(empty == 7, "cues: 7 cues point at an empty record slot");
+        // PPTN's header field at +0x14 is the last entry index (not a count), and PPVA
+        // records are addressed absolutely (base +0x10 in four sections).  With all-match
+        // resolution 2984 cues land on a real record; none points at an empty slot; 29
+        // have no program (28 SE_*_DUMMY* aliases + the 0xFFFF terminator).
+        check(resolved == 2984, "cues: 2984 cues resolve to a real record");
+        check(empty == 0, "cues: no cue points at an empty record slot");
         check(unresolved == 29, "cues: 29 cues have no program (28 DUMMY + terminator)");
         // A footstep section puts 22 aliases on one record; the list cell shows the first
         // three plus a counter, the full list is still available for CSV export.

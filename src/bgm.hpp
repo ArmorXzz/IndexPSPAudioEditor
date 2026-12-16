@@ -130,13 +130,16 @@ public:
 
     // Decodes one track to a 16-bit PCM WAV.  Returns false and sets err when
     // no decoder is available or the tool failed.
+    // When keep_at3 is non-null the extracted ATRAC3+ RIFF is written to
+    // *keep_at3 and kept; otherwise it goes to a temporary next to out_wav and
+    // is removed after decoding.
     bool decode_wav(int index, const Decoder& dec, const std::string& out_wav,
-                    std::string* err = nullptr) const;
+                    std::string* err = nullptr, const std::string* keep_at3 = nullptr) const;
     // Same as decode_wav(), but the loop body is repeated `loops` times before
     // the tail: intro + body*loops + tail.  `loops` <= 0 or a track without a
     // `smpl` chunk behaves like decode_wav().
     bool decode_wav_looped(int index, const Decoder& dec, const std::string& out_wav, int loops,
-                           std::string* err) const;
+                           std::string* err, const std::string* keep_at3 = nullptr) const;
 
     // Decode an arbitrary audio file (not necessarily a track of this container)
     // to 16-bit PCM WAV. Used by the "Other" tab, which scans folders of game

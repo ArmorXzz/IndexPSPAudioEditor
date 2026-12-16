@@ -1,3 +1,187 @@
+## v0.14.0 - 2026-12-16
+
+*Everything since v0.13.7 in one release: the work previously listed as v0.13.8 through
+v0.13.13 is folded in here (none of those was released separately).*
+
+### Live custom sample rate on the PSPSND page
+
+* **Changing the rate no longer needs a WAV import.** The *Rate* dropdown and its edit only
+  fed *Replace WAV…* / *Append WAV…* before: typing a rate and pressing *Apply and save…*
+  (which only marks rows) or *Save and export…* changed nothing, and the list kept showing the
+  sample's old rate/size — `updateEditors()` also reset the dropdown to *Same as original* on
+  every refresh. Now, with *Custom* selected, editing the number re-encodes the selected
+  sample at the new rate **immediately** and stages it:
+  * the row shows the new rate / bytes / duration (loop points scaled) right away and carries
+    `*` as a staged edit; the row's "applied" mark is cleared so it is pending again;
+  * *Apply and save…* marks it green as before, *Save and export…* rebuilds the index once and
+    writes the BIN (the same rate as the original is a no-op);
+  * picking *Same as original* again (or entering the original rate) cancels the pending rate
+    change and restores the row;
+  * out-of-range or non-numeric input is ignored while typing and reverted to the effective
+    value on focus-out; invalid input on *Apply* pops an error;
+  * `--rateprobe <PSPSND>` in the GUI exe runs a headless scenario (custom -> 32000 -> Apply
+    -> back to original) and logs the row/editor state.
+* `src/pspsnd.cpp`: new `Pspsnd::stage_rate(seg, index, new_rate, &si, &err)` — re-encodes from
+  the staged audio when one exists (otherwise the original sample), scales loop flags
+  proportionally, records rate-only edits in `rate_only` so returning to the original rate
+  undoes the staging, and rejects rates outside 4000-96000. `stage_wav` / `stage_silence` /
+  `append_sample` / `unstage` / `commit` / `replace_wav_*` keep `over_rate` / `rate_only`
+  coherent, and `set_sample_loop` prefers staged bytes.
+* CLI: `repl --seg N --idx N --rate R` without `--wav`/`--silence` only changes the rate of
+  the existing audio (4000-96000 Hz), rebuilding the index when the length changes.
+* Tests: `tests/test_core.cpp` adds a live-rate block (stage -> loop scaling -> undo -> invalid
+  rates -> rate composed with a WAV import). Verified on the retail `PSPSND.BIN`
+  (2124 sections / 2923 samples, `check` problems 0) and the BGM container (67/67 checks).
+
+### SND names: PPVA record base + engine-exact multi-program matching
+
+* **PPVA `+0x10` is a record base, not zero padding.** The PPVA directory header is
+  `{magic, size, 0, 0, base @+0x10, last @+0x14}`: physical records live at
+  `PPVA+0x20 + 16*(k-base)`, record numbers run `base..last`, and `Sample.index` stays the
+  absolute record number. In the retail file **4 sections** use `base = 1` (20, 24, 41, 42;
+  `payload == 0x18 + (last-base+1)*16` holds for all four). The old loader always started at
+  record 0 and read `last+1` records, so those four sections had every sample shifted by one
+number and one phantom record was read past the real ones. Seven cues that earlier builds
+reported as `empty-record` were pointing at the skipped real record:
+  `SE_TOMA_ATK_FOOTSTEP` (s20 r4), `SE_ACEL_ATK_STEP` (s24 r6), `SE_ACEL_ATK_KICK` (s24 r3),
+  `SE_ITSU_PART_ROLL_SPEAR` (s41 r4), `SE_KAZA_ATK_FLIP` (s42 r1),
+  `SE_KAZA_ATK_SHOT_IMPACT` (s42 r4), `SE_KAZA_ATK_POD_BURST` (s42 r8).
+  `load()`, `load_raw()` and `rebuild()` now honour `rec_base` (a `Section` field):
+  `rebuild()` keeps `base` and `last` in the header and writes the `last-base+1` records in
+  place, so a `base=1` section round-trips byte-identically and still accepts staged samples.
+* **The engine matches every PPTN tone whose `note_lo <= note <= note_hi`, not just the first.**
+  `SND_Sub_14696C` (EBOOT label `0x0014696C`) walks the whole program table, calls
+  `SND_Sub_148350` for every matching entry and ORs the returned channel bits. 13 cues hit two
+  records (variant pairs: `SE_SYS_CMN_OK2` -> s0 r3+r4, `SE_TOMA_PART_IMGBRK_A/B1/B2`,
+  `SE_TOMA_PART_DUMMY1..5`, `SE_KAZA_ATK_POD_APP` -> s42 r7+r8,
+  `SE_ADV_51_BREAK1`/`SE_ADV_52_BREAK2`/`SE_ADV_75_BELL`). `snd_index_build()` used to stop
+  at the first matching program (leaving 7 records unnamed) and `sndnames` printed one row per
+  cue; both now report every match and a record can carry both names (`A / B`, e.g.
+  `SE_KAZA_ATK_POD_APP / SE_KAZA_ATK_POD_BURST` on s42 r8). The note test is a range compare
+  (`note_lo..note_hi`), not `note_lo == note`: 4 tones use a real range
+  (s42 r8 43..44, s43 r9 44..45, s48 r0 0..127, s50 r0 0..127), the rest have `lo == hi`.
+* **Result on the retail file** (`PSPSND.BIN` + embedded DAT10/DAT12):
+  `cues 3013  resolved 2984  empty 0  unresolved 29` (was 2977 / 7 / 29); **2779 of 2923**
+  samples carry a name (was 2772), 22 are shared (was 21), **144 remain unnamed** (was 151).
+  Those 144 are all unreferenced by any non-placeholder cue: 135 copies of the shared 4608 B /
+  0.5 s / ~1 kHz placeholder beep (r0 of voice sections 52–183 except 55, plus s22 r9, s48 r0,
+  s50 r0, s233 r0), 4 copies of the 64 B click (s20 r1, s25 r4, s27 r0, s184 r0), 3 copies of
+  named samples (s26 r0 = `SE_KANZ_ATK_YUISEN_SWING`, s26 r1 = `..._HIT`,
+  s29 r1 = `SE_MISA_PART_HOLD`) and 2 unique unreferenced samples (s5 r3, s47 r0). No further
+  name exists in DAT10/DAT12, the text resources or the EBOOT — see `docs/DAT12.md` §9.7.
+* Tests: `tests/test_core.cpp` checks the new counts (2984 / 0 / 29, 2779 named, 144
+  unnamed), all-match aliases (`SE_SYS_CMN_OK2` on s0 r3/r4, `SE_TOMA_PART_IMGBRK_A` on
+  s21 r1, `SE_ADV_51_BREAK1`), the `base=1` section names (s20 r4, s24 r3, s41 r4, s42 r8) and a
+  `base=1` stage/commit/reload round-trip on section 24; `sndnames --csv` regenerated
+  (`docs/dat12/DAT12_to_PSPSND.csv`). Docs: `docs/DAT12.md` §3.2–§3.5/§6/§8/§9.7 and
+  `docs/PSPSND.md` §2–§3 updated; READMEs updated.
+
+### PSPSND: rewrite the entry-header descriptors; per-sample rate dropdown
+
+* **Audio base comes from the entry header (root cause of the "same-group noise" bug).**
+  Each PSPSND section starts with a 0x20-byte entry header holding two descriptors:
+  `+0x04` (desc1: PPHD..record table) and `+0x08` (desc2: the sample area), both encoded as
+  `(off >> 5) << 16 | (len >> 5)` in 0x20-byte units. The game's loader
+  (`Shade_SeRegist` 0x08926660) copies desc1/desc2 onto a 64-byte aligned heap and
+  `SND_Sub_1487B4` (0x089487B4) resolves a sample as `*(page+4) + PPVA.off`, i.e. the
+  runtime audio base is `desc2_off` — not `content_len − maxend`, which the editor used.
+* **Rebuild now writes the descriptors back.** `rebuild()` lays the sample area right after the
+  record table on a 32-byte boundary (`desc2_off = align32(records_end)`,
+  `desc2_len = align32(maxend)`, `content_len = align64(desc2_off + desc2_len)`), patches
+  `+0x04`/`+0x08` and zero-pads the section tail. `load()` prefers `desc2_off` (falling back to
+  the old formula only when the descriptor is unusable and flagging it in `check()`), and
+`check()` validates the three original-file rules. Older builds left desc2 stale, so
+  replacing a sample shifted/moved the audio without telling the game: samples below the cut
+  point in the same section were read past the copied heap buffer (audible as noise / wrong
+  sample). Statistics and the loader evidence are in `docs/PSPSND.md` §3, §6 and the new §13.
+* **Per-sample rate choice.** A *Rate* dropdown on the PSPSND page switches between *Same as
+  original* (default, the field shows the sample's stored rate and is disabled) and *Custom*
+  (4000–96000 Hz; replace/append resample to that rate and write it into the record as well).
+  `append` in *Same as original* mode keeps the WAV's own rate, as before. `--keep-rate` stays
+  available on the CLI.
+* `PSPSND_mod.BIN` built before this fix misses only the desc2 length (`section 19: desc2 length
+  213376 is smaller than audio end 229664`); patching `+0x08`'s low 16 bits from 0x1A0C to 0x1C09
+  makes `check` pass (saved as `PSPSND_mod_fixed.BIN`, 149,809,152 bytes).
+* Tests: new `custom sample rate + rebuilt entry descriptors (desc2)` block in
+  `tests/test_core.cpp`; `tests.exe` passes on the real PSPSND.BIN and on the fixed mod.
+
+### List viewport: keep the user's place instead of jumping to the top
+
+* **In-place edits keep the scroll position and the selected row.** `fillList()` rebuilds the
+  whole list, which makes a ListView reset to row 0 and drop its selection. It now takes an
+  optional `(keepTop, keepSel)` pair: after rebuilding it restores the top row via `LVM_SCROLL`
+  (converted to pixels with the same `rowHeight()` the list is drawn with) and re-selects the row,
+  which also refills the note / loop editors. Saving a note or loop, replacing, appending,
+  applying, saving, reverting and marking a row all pass the old top row and selected row.
+* **Tabs remember their own viewport.** `switchTab()` stores the outgoing page's top row and
+  selected row in `g_top_tab[3]` / `g_sel_tab[3]` and restores them when that page is entered
+  again, so PSPSND → PSPBGM → PSPSND no longer loses your place.
+* **Opening new content still starts at the top.** `doOpen()`, `openOtherDir()` and the startup
+  loads reset the tab's stored viewport to row 0 / no selection.
+* Verified live against the real window (`build/tmp/_scrollprobe.py` drives the GUI through
+  `LVM_GETTOPINDEX` / `LVM_GETNEXTITEM`): scroll to row 1500 and save a note → top stays 1489 and
+  the row stays selected; PSPSND → PSPBGM → PSPSND → top is 1489 again.
+* Docs: feature bullet in all three READMEs; no format or CLI changes.
+
+### Export result prompts and UI clean-up
+
+* **Every export now reports its result.** A successful WAV / AT3 / BIN export or save shows a
+  dialog with the written path (and is logged); the four paths are SE WAV, BGM AT3, BGM WAV,
+  Other-formats WAV and *Save and export*. Failures already showed the reason and keep doing so.
+  Five new strings (one title + four messages) were added to all three languages.
+* **No more duplicate "Export WAV…" button on the PSPSND page.** The SE page used to show both
+  *Export WAV…* (1004) and a second *Export WAV…* (1012); only the first one exports the selected
+  SE sample. 1012 is now shown only on the PSPBGM and Other-formats pages, and the manual
+  show/hide calls in `switchTab` / `doOpen` / `wWinMain` that fought with `applyKindLabels`
+  were removed.
+* **Other-formats page is compact.** It no longer reserves an empty State/Action column pair
+  (7 columns instead of 9), its transport card shrinks from 4 rows to 3 rows (the loop-point
+  rows are not used there), and the list gains the freed height. The name column is wider
+  (640 px) and the hint line moves up accordingly.
+* **Note row reordered.** *Note* → *Save note* → *Loop start* / *Loop end* → *Save loop* →
+  *Rate* (right-aligned). Previously *Rate* and *Save note* sat between the loop editors and
+  the far right edge, so *Save note* was separated from the note box. The PSPSND name column
+  went from 260 to 300 px so full `A / B` alias lists fit.
+* **Samples without loop points can be given a loop.** The info line already said "fill in
+  start/end below to create one", but `updateEditors()` only enabled the loop editors when the
+  sample already had loop points. The editors are now enabled for any selected SE sample, so
+  `doSaveLoop()` can create the loop the hint promises. A dead `EnableWindow(..., FALSE : FALSE)`
+  line was removed as well.
+* **Revert only for rows that have something to revert.** The last-column click handler ran
+  `revertRow()` on every page whenever the last column was clicked; it now checks
+  `row_modified()` and the container pages first (Other-formats rows have no Action column and
+  no edits to discard). The right-click "Discard edits" entry is likewise only added on the
+  container pages.
+* Duplicate `SetWindowTextW` calls in `applyLang()` were dropped (labels are set by
+  `applyKindLabels()`), and a redundant `ShowWindow` for the rate box in `layout()` was removed.
+* `docs/img/gui_{snd,bgm,other}_{zh,en,ja}.png` were regenerated from the new UI.
+
+### Export WAV: correct source, default file name, optional AT3, CJK paths
+
+* **The WAV export on the SND page no longer writes a BGM track.** The *Export WAV…* button on the
+  PSPSND page used to fall through to the BGM branch whenever the active file was not `KIND_OTHER`,
+  so exporting `SE_BTL_INDEX_GLASS` decoded `g_bg.track(19)` and wrote a 43 s music track instead of
+  the selected 2-channel sample. `doExportWav()` now dispatches on `KIND_SND` and exports the
+  selected sample through the same path as the regular export button.
+* **Default file name = note, falling back to the name.** WAV (and BGM AT3) exports now suggest the
+  row's **note** (备注) when one is set, otherwise its **name**: the first cue alias for PSPSND
+  samples (`snd_sample_names`) or the track title for PSPBGM (`bgm_name_at`). Characters that
+  Windows rejects are replaced with `_`, and only the first alias is used so a 22-alias footstep
+  row does not become a filename. The Other page keeps using the entry name.
+* **AT3 on BGM WAV export is now a question, not a side effect.** *Export WAV…* on the PSPBGM page
+  asks *"Also export the AT3 file?"* (default: No) and keeps the extracted ATRAC3+ RIFF only when
+  you say yes. When you decline, the scratch file is deleted; when you accept, the AT3 is written
+  next to the WAV with the same base name.
+* **The leftover `*.wav.src.at3` is gone.** The temporary AT3 used to be removed with
+  `std::remove()`, which cannot delete a UTF-8 path on a GBK Windows install, so every decode in a
+  CJK folder left the `.src.at3` (or `.loop.tmp.wav`) behind. Cleanup now uses `DeleteFileW`, and if
+  the destination or source path is non-ASCII the whole tool chain runs inside an ASCII scratch
+  directory and the finished files are moved into place with `MoveFileExW`. The bundled `at3dec`
+  (FFmpeg) could never open a CJK input path directly because its argv arrives as GBK, so CJK
+  output directories used to fail outright.
+* Docs: README / README.zh-CN / README.ja export sections updated; `bgm_test` grew to **67 checks**
+  (CJK directory, keep/temp AT3, looped decode) and passes.
+
 ## v0.13.7
 
 ### SE names: the PPTN program table has one more entry than we read

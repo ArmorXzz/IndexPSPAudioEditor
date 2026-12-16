@@ -5,6 +5,7 @@
 #include <string>
 #include <vector>
 #include <map>
+#include <set>
 #include <utility>
 
 namespace ipsaudio {
@@ -44,8 +45,24 @@ struct Section {
     size_t start = 0, end = 0;
     size_t pphd = 0, pptn = 0, ppva = 0;
     uint32_t va_size = 0, last = 0;
+    // PPVA header: +0x10 is the *first* valid PPVA record number (the base), +0x14 the
+    // last one.  Almost every section has base 0, but four (20, 24, 41, 42) start at
+    // record 1: the engine indexes records as (index - base) * 16 and the PPTN tone
+    // `record` field holds the absolute record number.  Sample.index is absolute too.
+    uint32_t rec_base = 0;
     uint32_t content_len = 0;  // section payload length from the container table (*64 bytes)
     size_t audio_base = 0;
+    // Entry-header descriptors (both in 0x20-byte units):
+    //   +0x04: desc1_off (always 0x20) | desc1_len (desc2_off - 0x20)
+    //   +0x08: desc2_off | desc2_len
+    // The engine (Shade_SeRegist in EBOOT) copies [start+desc1_off, +desc1_len) and
+    // [start+desc2_off, +desc2_len) into 64-byte-aligned heap pages and addresses a
+    // sample as desc2_copy + PPVA.offset.  So the *real* audio base is start+desc2_off,
+    // not (content_len - maxend) - those differ on 1534 of the 2124 original sections.
+    // desc2_ok = the header fields are usable for that rule.
+    uint32_t desc2_off = 0, desc2_len = 0;
+    bool desc2_present = false;  // entry header looks like it carries a descriptor pair
+    bool desc2_ok = false;
     // PPTN program table: {record, note_lo, note_hi} per program (0x60-byte
     // entries at PPTN+0x20).  DAT10 sound-effect cues select a program by note,
     // and the program's first field is the PPVA record to play.
@@ -164,13 +181,21 @@ public:
     // keep_rate = encode the WAV at its own rate and record that rate, instead of
     // resampling it down to the sample's original rate (used to raise the stored
     // sampling rate of a sample).
+    // custom_rate != 0 = resample the WAV to exactly that rate and store it there
+    // (0 means "match the original sample" unless keep_rate is set).
     bool stage_wav(int seg, int index, const std::string& wav, StageInfo* info,
-                   std::string* err, bool keep_rate = false);
+                   std::string* err, bool keep_rate = false, uint32_t custom_rate = 0);
     bool stage_silence(int seg, int index, StageInfo* info, std::string* err);
+    // Rate-only edit of one existing sample: decode its current audio (the staged audio
+    // when one is pending, otherwise the original) and resample it to new_rate, keeping
+    // the loop markers proportional to the new frame count, then stage the result.
+    // A sample whose only pending edit is a rate change goes back to untouched when
+    // new_rate equals its stored rate.  Returns false on a bad rate / missing sample.
+    bool stage_rate(int seg, int index, uint32_t new_rate, StageInfo* info, std::string* err);
     void unstage(int seg, int index);
     bool staged(int seg, int index) const;
     size_t pending() const { return over.size(); }
-    void clear_pending() { over.clear(); }
+    void clear_pending() { over.clear(); over_rate.clear(); rate_only.clear(); }
     // rebuild() + write to `out` + reload from it (so sizes/rates refresh in the UI).
     bool commit(const std::string& out, size_t* bytes, std::string* err);
 
@@ -179,8 +204,13 @@ public:
     // (always 16-byte aligned). Rebuild writes a canonical layout and refreshes
     // the container index so everything after a longer sample stays valid.
     std::map<std::pair<int, int>, std::vector<uint8_t>> over;
-    // Sample rate override written into the PPVA entry on rebuild (keep-rate imports).
+    // Sample rate override written into the PPVA entry on rebuild (imports made at a
+    // rate different from the original sample: keep-rate / custom rate).
     std::map<std::pair<int, int>, uint32_t> over_rate;
+    // Samples whose staged audio came from stage_rate() alone (rate change of the
+    // original audio).  Used to undo the change cleanly when the rate goes back to the
+    // original one, and to resample from the original instead of a previous result.
+    std::set<std::pair<int, int>> rate_only;
     bool rebuild(std::vector<uint8_t>* out, std::string* err) const;
     bool replace_wav_relayout(int seg, int index, const std::string& wav,
                               size_t* written, std::string* err);

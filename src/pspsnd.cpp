@@ -210,7 +210,12 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
             continue;
         }
         sec.va_size = rd32(&data[sec.ppva + 4]);
+        sec.rec_base = rd32(&data[sec.ppva + 0x10]);
         sec.last = rd32(&data[sec.ppva + 0x14]);
+        if (sec.rec_base > sec.last) {
+            logf("sec %u: bad PPVA base=%u > last=%u, assume 0", i, sec.rec_base, sec.last);
+            sec.rec_base = 0;
+        }
         // PPTN program table: header {magic, size, 0x60, -1, 0, count, -1, -1},
         // then 0x60-byte entries at +0x20 with
         // {u32 record, u32 volume, .., u32 note_lo @+0x10, u32 note_hi @+0x14}.
@@ -233,17 +238,20 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
                 sec.programs.push_back(pr);
             }
         }
-        // Content length comes from the table entry; audio occupies the tail of the section:
-        //   audio_base = section_start + (content_len - max(off+size))
-        // Verified on all 2124 sections (base is always 16-byte aligned).
+        // Content length comes from the table entry.  The real audio base comes from the
+        // section entry header: the engine (Shade_SeRegist) copies desc2
+        // [start+desc2_off, +desc2_len) into a page and plays samples at
+        // desc2_copy + PPVA.offset, so audio_base = section_start + desc2_off.  In the
+        // original files desc2_off == align32(records_end); the old tail rule
+        // (content_len - maxend) is only a fallback for a header we cannot trust.
         uint32_t clen = (rd32(&data[0x14 + 4 * i]) & mask) * 64u;
         if (clen == 0 || s + clen > data.size()) clen = (uint32_t)(e - s);
         sec.content_len = clen;
         uint32_t last = sec.last;
-        if (last > 64) last = 64;
+        if (last > sec.rec_base + 64) last = sec.rec_base + 64;
         uint32_t maxend = 0;
-        for (uint32_t k = 0; k <= last; ++k) {
-            size_t rec = sec.ppva + 0x20 + 16ull * k;
+        for (uint32_t k = sec.rec_base; k <= last; ++k) {
+            size_t rec = sec.ppva + 0x20 + 16ull * (k - sec.rec_base);
             if (rec + 16 > data.size()) break;
             uint32_t o = rd32(&data[rec]), sz = rd32(&data[rec + 8]);
             if (o == 0xFFFFFFFFu || sz == 0 || sz == 0xFFFFFFFFu) continue;
@@ -254,10 +262,22 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
             logf("sec %u: no valid records (last=%u), skip", i, sec.last);
             continue;
         }
-        sec.audio_base = s + (size_t)(clen - maxend);
-        uint32_t n = last + 1;
-        for (uint32_t k = 0; k < n; ++k) {
-            size_t rec = sec.ppva + 0x20 + 16ull * k;
+        {
+            const uint32_t d2 = (s + 0x10 <= data.size()) ? rd32(&data[s + 8]) : 0;
+            sec.desc2_off = (d2 >> 16) * 0x20u;
+            sec.desc2_len = (d2 & 0xFFFFu) * 0x20u;
+            sec.desc2_present = sec.desc2_off >= 0x20 && sec.desc2_off < clen && sec.desc2_len >= 0x20;
+            sec.desc2_ok = sec.desc2_present && (uint64_t)sec.desc2_off + sec.desc2_len <= clen &&
+                           maxend <= sec.desc2_len;
+            if (!sec.desc2_ok && sec.desc2_present)
+                logf("sec %u: desc2 header unusable (off=%u len=%u clen=%u maxend=%u) -> tail rule",
+                     i, sec.desc2_off, sec.desc2_len, clen, maxend);
+        }
+        sec.audio_base = sec.desc2_ok ? s + (size_t)sec.desc2_off : s + (size_t)(clen - maxend);
+        uint32_t n = last - sec.rec_base + 1;
+        for (uint32_t j = 0; j < n; ++j) {
+            const uint32_t k = sec.rec_base + j;
+            size_t rec = sec.ppva + 0x20 + 16ull * j;
             if (rec + 16 > data.size()) break;
             uint32_t o = rd32(&data[rec]), r = rd32(&data[rec + 4]), sz = rd32(&data[rec + 8]);
             if (o == 0xFFFFFFFFu || sz == 0 || sz == 0xFFFFFFFFu) continue;
@@ -276,9 +296,9 @@ bool Pspsnd::load(const std::string& p, std::string* err) {
         sections.push_back(std::move(sec));
         if (sections.size() <= 5 || (i % 500) == 0) {
             const Section& z = sections.back();
-            logf("sec %u: start=%zu end=%zu pphd=%zu pptn=%zu ppva=%zu clen=%u last=%u "
+            logf("sec %u: start=%zu end=%zu pphd=%zu pptn=%zu ppva=%zu clen=%u base=%u last=%u "
                  "maxend=%u audio_base=%zu samples=%zu",
-                 i, z.start, z.end, z.pphd, z.pptn, z.ppva, z.content_len, z.last, maxend,
+                 i, z.start, z.end, z.pphd, z.pptn, z.ppva, z.content_len, z.rec_base, z.last, maxend,
                  z.audio_base, z.samples.size());
         }
     }
@@ -348,14 +368,16 @@ bool Pspsnd::load_raw_section() {
     sec.pptn = q;
     sec.ppva = v;
     sec.va_size = rd32(&data[v + 4]);
+    sec.rec_base = rd32(&data[v + 0x10]);
     sec.last = rd32(&data[v + 0x14]);
+    if (sec.rec_base > sec.last) sec.rec_base = 0;
     uint32_t clen = (uint32_t)(sec.end - sec.start);
     sec.content_len = clen;
     uint32_t last = sec.last;
-    if (last > 64) last = 64;
+    if (last > sec.rec_base + 64) last = sec.rec_base + 64;
     uint32_t maxend = 0;
-    for (uint32_t k = 0; k <= last; ++k) {
-        size_t rec = sec.ppva + 0x20 + 16ull * k;
+    for (uint32_t k = sec.rec_base; k <= last; ++k) {
+        size_t rec = sec.ppva + 0x20 + 16ull * (k - sec.rec_base);
         if (rec + 16 > data.size()) break;
         uint32_t o = rd32(&data[rec]), sz = rd32(&data[rec + 8]);
         if (o == 0xFFFFFFFFu || sz == 0 || sz == 0xFFFFFFFFu) continue;
@@ -364,8 +386,8 @@ bool Pspsnd::load_raw_section() {
     }
     if (maxend == 0) return false;
     sec.audio_base = sec.start + (size_t)(clen - maxend);
-    for (uint32_t k = 0; k <= last; ++k) {
-        size_t rec = sec.ppva + 0x20 + 16ull * k;
+    for (uint32_t k = sec.rec_base; k <= last; ++k) {
+        size_t rec = sec.ppva + 0x20 + 16ull * (k - sec.rec_base);
         if (rec + 16 > data.size()) break;
         uint32_t o = rd32(&data[rec]), r = rd32(&data[rec + 4]), sz = rd32(&data[rec + 8]);
         if (o == 0xFFFFFFFFu || sz == 0 || sz == 0xFFFFFFFFu) continue;
@@ -484,7 +506,13 @@ bool Pspsnd::set_sample_loop(int seg, int index, int64_t startFrame, int64_t end
         if (err) *err = "sample not found";
         return false;
     }
-    std::vector<uint8_t> raw = frames(*found);
+    std::vector<uint8_t> raw;
+    {
+        // Edit the audio that is actually pending (a staged WAV or a rate-only resample),
+        // not the original bytes, so a WAV replacement / rate change is not undone here.
+        const auto it = over.find({seg, index});
+        raw = (it != over.end()) ? it->second : frames(*found);
+    }
     if (raw.size() < 32) {
         if (err) *err = "sample is too short for loop markers";
         return false;
@@ -982,7 +1010,26 @@ Report Pspsnd::check() const {
                 std::snprintf(buf, sizeof buf, "section %d: content length not 64-aligned", sec.index);
                 r.problems.push_back(buf);
             }
-            if (maxend && ((sec.content_len - maxend) % 16) != 0) {
+            if (sec.desc2_present && !sec.desc2_ok && maxend) {
+                // The engine truncates the copied sample area at desc2_len, so a record
+                // reaching past it reads outside the heap page (audible as noise).
+                char buf[128];
+                std::snprintf(buf, sizeof buf,
+                              "section %d: desc2 length %u is smaller than audio end %u",
+                              sec.index, sec.desc2_len, maxend);
+                r.problems.push_back(buf);
+            } else if (sec.desc2_ok) {
+                if ((sec.desc2_len % 0x20) != 0 || (sec.desc2_off % 0x20) != 0) {
+                    char buf[96];
+                    std::snprintf(buf, sizeof buf, "section %d: desc2 not 32-aligned", sec.index);
+                    r.problems.push_back(buf);
+                }
+                if (sec.desc2_off + sec.desc2_len > sec.content_len) {
+                    char buf[96];
+                    std::snprintf(buf, sizeof buf, "section %d: desc2 crosses section end", sec.index);
+                    r.problems.push_back(buf);
+                }
+            } else if (maxend && ((sec.content_len - maxend) % 16) != 0) {
                 char buf[96];
                 std::snprintf(buf, sizeof buf, "section %d: audio base not 16-aligned", sec.index);
                 r.problems.push_back(buf);
@@ -1026,21 +1073,16 @@ static inline void put32(std::vector<uint8_t>& v, size_t off, uint32_t x) {
     v[off + 3] = (uint8_t)((x >> 24) & 0xFF);
 }
 
-// Relayout: rebuild the whole file with a canonical section layout and a refreshed
+// Relayout: rebuild the whole file with the canonical section layout and a refreshed
 // container index, so a longer sample never shifts the following audio.
 //
-// The audio base is derived on load as (content_len - max(off+size)), so a rebuild
-// must satisfy that equation *exactly*: no tail padding after the audio, otherwise
-// a re-parse would shift every sample by the pad amount.  Every off/size is a
-// multiple of 16, hence maxend is too; padding the gap between the record table and
-// the audio (0..63 bytes) lets us make content_len a multiple of 64 while keeping
-// content_len - maxend == audio_off and audio_off % 16 == 0.
-static inline size_t pick_audio_off(size_t records_end, uint32_t maxend) {
-    size_t r = (size_t)((64u - (maxend % 64u)) % 64u);
-    size_t off = records_end;
-    while ((off % 64) != r) ++off;
-    return off;
-}
+// The engine addresses audio through the entry-header descriptors (see Section), so a
+// rebuilt section has to write both descriptors and place the audio where desc2 says:
+//   records -> gap -> audio -> tail pad
+//   desc2_off = align32(records_end);  desc2_len = align32(maxend)
+//   desc1_off = 0x20; desc1_len = desc2_off - 0x20
+//   content   = align64(desc2_off + desc2_len)
+// This matches every original section (2123 of 2123 well-formed ones).
 
 bool Pspsnd::replace_wav_auto(int seg, int index, const std::string& wav, size_t* written,
                               bool* rebuilt, std::string* err) {
@@ -1059,8 +1101,12 @@ bool Pspsnd::replace_wav_auto(int seg, int index, const std::string& wav, size_t
     fr.resize((fr.size() + 15) / 16 * 16, 0);
     if (fr.size() == sp->size) {
         over.erase({seg, index});
+        over_rate.erase({seg, index});
+        rate_only.erase({seg, index});
         return replace_wav(seg, index, wav, written, err);
     }
+    rate_only.erase({seg, index});
+    over_rate.erase({seg, index});
     over[{seg, index}] = fr;
     if (written) *written = fr.size();
     if (rebuilt) *rebuilt = true;
@@ -1081,6 +1127,8 @@ bool Pspsnd::replace_wav_relayout(int seg, int index, const std::string& wav, si
     auto fr = encode(pcm);
     if (fr.size() < 16) fr.resize(16, 0);
     fr.resize((fr.size() + 15) / 16 * 16, 0);
+    rate_only.erase({seg, index});
+    over_rate.erase({seg, index});
     over[{seg, index}] = fr;
     if (written) *written = fr.size();
     return true;
@@ -1091,26 +1139,34 @@ bool Pspsnd::replace_wav_relayout(int seg, int index, const std::string& wav, si
 // sample's rate -> per-frame optimised PS-ADPCM.  The result is only kept in `over`;
 // the container is untouched until commit() rebuilds the index once for all edits.
 bool Pspsnd::stage_wav(int seg, int index, const std::string& wav, StageInfo* info,
-                       std::string* err, bool keep_rate) {
+                       std::string* err, bool keep_rate, uint32_t custom_rate) {
     const Sample* sp = find(seg, index);
     if (!sp) {
         if (err) *err = "sample not found";
+        return false;
+    }
+    if (custom_rate != 0 && (custom_rate < 4000 || custom_rate > 96000)) {
+        if (err) *err = "unsupported sample rate (4000..96000 Hz)";
         return false;
     }
     std::vector<int16_t> pcm;
     uint32_t rate = 0;
     WavInfo wi;
     if (!read_wav(wav, &pcm, &rate, err, &wi)) return false;
+    const uint32_t dst_rate = custom_rate ? custom_rate : ((keep_rate && rate) ? rate : sp->rate);
     StageInfo si;
     si.src_rate = rate;
-    si.dst_rate = (keep_rate && rate) ? rate : sp->rate;
+    si.dst_rate = dst_rate;
     si.src_channels = wi.channels;
     si.src_bits = wi.bits;
     si.src_format = wi.format;
     si.src_frames = pcm.size();
     si.old_bytes = sp->size;
-    if (!(keep_rate && rate) && rate != sp->rate) pcm = resample(pcm, rate, sp->rate);
-    if (keep_rate && rate) over_rate[{seg, index}] = rate;
+    if (rate != dst_rate) pcm = resample(pcm, rate, dst_rate);
+    if (dst_rate != sp->rate)
+        over_rate[{seg, index}] = dst_rate;
+    else
+        over_rate.erase({seg, index});
     si.dst_frames = pcm.size();
     std::vector<uint8_t> fr = encode_best(pcm);
     if (fr.size() < 16) fr.resize(16, 0);
@@ -1130,6 +1186,7 @@ bool Pspsnd::stage_wav(int seg, int index, const std::string& wav, StageInfo* in
         logf("stage: kept loop %lld..%lld -> %lld..%lld frames", (long long)sp->loop_start_frame,
              (long long)sp->loop_end_frame, (long long)ns, (long long)ne);
     }
+    rate_only.erase({seg, index});
     over[{seg, index}] = std::move(fr);
     if (info) *info = si;
     logf("stage: seg %d #%d %u Hz %u ch %u bit -> %u Hz, %zu -> %zu frames, %zu bytes (was %u)",
@@ -1153,12 +1210,127 @@ bool Pspsnd::stage_silence(int seg, int index, StageInfo* info, std::string* err
     fr.resize((fr.size() + 15) / 16 * 16, 0);
     si.dst_frames = 28;
     si.raw_bytes = fr.size();
+    rate_only.erase({seg, index});
     over[{seg, index}] = std::move(fr);
     if (info) *info = si;
     return true;
 }
 
-void Pspsnd::unstage(int seg, int index) { over.erase({seg, index}); }
+// Changes only the sampling rate of one existing sample: resample its current audio to
+// `new_rate`, re-encode it, re-apply the loop markers (scaled into the new frame count)
+// and stage it.  This is the "custom rate" edit applied to the selected sample without
+// replacing its audio, i.e. what the Rate field on the SND page is for.
+//
+// The base audio is the pending audio when anything is staged for that sample (a WAV
+// replacement, a previous rate change or an edited loop), otherwise the original stored
+// bytes.  Setting the rate back to the stored one removes a rate-only edit completely,
+// leaving the sample untouched (pending() drops back to 0); a rate that already matches
+// the pending audio is a no-op.
+bool Pspsnd::stage_rate(int seg, int index, uint32_t new_rate, StageInfo* info,
+                        std::string* err) {
+    if (err) err->clear();
+    const Sample* sp = find(seg, index);
+    if (!sp) {
+        if (err) *err = "sample not found";
+        return false;
+    }
+    if (new_rate < 4000 || new_rate > 96000) {
+        if (err) *err = "unsupported sample rate (4000..96000 Hz)";
+        return false;
+    }
+    const std::pair<int, int> key{seg, index};
+    const bool had_rate_only = rate_only.count(key) > 0;
+    const bool had_audio = over.find(key) != over.end();
+    if (had_rate_only && new_rate == sp->rate) {
+        // Back to the stored rate: the rate-only edit is no edit at all.
+        unstage(seg, index);
+        logf("stage_rate: seg %d #%d back to original %u Hz (unstaged)", seg, index,
+             (unsigned)new_rate);
+        if (info) {
+            StageInfo si;
+            si.src_rate = sp->rate;
+            si.dst_rate = new_rate;
+            si.old_bytes = sp->size;
+            *info = si;
+        }
+        return true;
+    }
+    std::vector<uint8_t> src;
+    uint32_t src_rate = sp->rate ? sp->rate : 22050;
+    if (had_audio) {
+        // Build on the pending audio (staged WAV / previous rate change / edited loop) so
+        // an edit is never undone by a later one; an unstaged sample is read from disk.
+        src = over[key];
+        const auto orr = over_rate.find(key);
+        if (orr != over_rate.end() && orr->second) src_rate = orr->second;
+    } else {
+        src = frames(*sp);
+    }
+    if (src.size() < 16) {
+        if (err) *err = "sample data missing";
+        return false;
+    }
+    StageInfo si;
+    si.src_rate = src_rate;
+    si.dst_rate = new_rate;
+    si.old_bytes = sp->size;
+    if (new_rate == src_rate) {
+        // Already playing at that rate: nothing to resample.
+        if (info) *info = si;
+        return true;
+    }
+    std::vector<int16_t> pcm = decode(src.data(), src.size());
+    if (pcm.empty()) {
+        if (err) *err = "sample cannot be decoded";
+        return false;
+    }
+    si.src_frames = pcm.size();
+    pcm = resample(pcm, src_rate, new_rate);
+    si.dst_frames = pcm.size();
+    std::vector<uint8_t> fr = encode_best(pcm);
+    if (fr.size() < 16) fr.resize(16, 0);
+    fr.resize((fr.size() + 15) / 16 * 16, 0);
+    si.raw_bytes = fr.size();
+    // Loop markers travel with the pending audio (staged WAV, edited loop or stored loop),
+    // so scan the source bytes rather than trusting the Sample's stored fields.
+    Sample lsrc = *sp;
+    scan_loop(src.data(), src.size(), &lsrc);
+    if (lsrc.has_loop && fr.size() >= 32) {
+        // Re-apply the pending audio's loop markers (a staged WAV carries its own, an
+        // untouched sample carries its stored ones), scaled into the new frame count.
+        const int64_t oldn = (int64_t)(src.size() / 16);
+        const int64_t newn = (int64_t)(fr.size() / 16);
+        int64_t ns = oldn > 1 ? (int64_t)(((int64_t)lsrc.loop_start_frame * newn + oldn / 2) / oldn) : 0;
+        int64_t ne = oldn > 1 ? (int64_t)(((int64_t)lsrc.loop_end_frame * newn + oldn / 2) / oldn) : newn - 1;
+        if (ns < 0) ns = 0;
+        if (ne >= newn) ne = newn - 1;
+        if (ne < ns) ne = ns;
+        write_loop_flags(fr, ns, ne);
+        logf("stage_rate: kept loop %lld..%lld -> %lld..%lld frames",
+             (long long)lsrc.loop_start_frame, (long long)lsrc.loop_end_frame, (long long)ns,
+             (long long)ne);
+    }
+    over[key] = std::move(fr);
+    if (new_rate != sp->rate)
+        over_rate[key] = new_rate;
+    else
+        over_rate.erase(key);
+    if (had_audio)
+        rate_only.erase(key);
+    else
+        rate_only.insert(key);
+    if (info) *info = si;
+    logf("stage_rate: seg %d #%d %u Hz -> %u Hz, %zu -> %zu frames, %zu bytes (was %u)", seg,
+         index, si.src_rate, si.dst_rate, si.src_frames, si.dst_frames, si.raw_bytes,
+         (unsigned)si.old_bytes);
+    return true;
+}
+
+void Pspsnd::unstage(int seg, int index) {
+    over.erase({seg, index});
+    over_rate.erase({seg, index});
+    rate_only.erase({seg, index});
+}
 
 bool Pspsnd::staged(int seg, int index) const {
     return over.find({seg, index}) != over.end();
@@ -1178,6 +1350,7 @@ bool Pspsnd::commit(const std::string& out, size_t* bytes, std::string* err) {
     }
     over.clear();
     over_rate.clear();
+    rate_only.clear();
     return true;
 }
 
@@ -1280,63 +1453,80 @@ bool Pspsnd::rebuild(std::vector<uint8_t>* out, std::string* err) const {
         }
         std::vector<uint8_t> buf(data.begin() + (ptrdiff_t)sec.start,
                                  data.begin() + (ptrdiff_t)hdr_end);
+        const uint32_t base = sec.rec_base;
         const uint32_t last = sec.last;
+        const size_t nrec = (size_t)(last - base + 1);
         // The record count lives in the PPVA header; append_sample() grows it, so it has
-        // to be written back here or a reload would drop the new records.
+        // to be written back here or a reload would drop the new records.  The base
+        // field (+0x10) is already copied from the original header above.
         if (sec.ppva + 0x14 + 4 <= data.size() && sec.ppva >= sec.start)
             put32(buf, (size_t)(sec.ppva - sec.start) + 0x14, sec.last);
-        const size_t recs = (size_t)(last + 1) * 16;
+        const size_t recs = nrec * 16;
         buf.resize((hdr_end - sec.start) + recs, 0);
-        for (uint32_t k = 0; k <= last; ++k) {
-            size_t r = (hdr_end - sec.start) + 16ull * k;
+        for (uint32_t j = 0; j < nrec; ++j) {
+            size_t r = (hdr_end - sec.start) + 16ull * j;
             put32(buf, r + 0, 0xFFFFFFFFu);
             put32(buf, r + 4, 0xFFFFFFFFu);
             put32(buf, r + 8, 0xFFFFFFFFu);
             put32(buf, r + 12, 0xFFFFFFFFu);
         }
-        std::vector<std::vector<uint8_t>> blobs((size_t)last + 1);
+        std::vector<std::vector<uint8_t>> blobs(nrec);
         uint32_t maxend = 0;
-        for (uint32_t k = 0; k <= last; ++k) {
+        for (uint32_t j = 0; j < nrec; ++j) {
+            const uint32_t k = base + j;
             const Sample* sp = nullptr;
             for (const auto& x : sec.samples)
                 if (x.index == (int)k) { sp = &x; break; }
             if (!sp) continue;
             auto it = over.find({sec.index, (int)k});
             if (it != over.end()) {
-                blobs[k] = it->second;
+                blobs[j] = it->second;
             } else {
                 if (sp->abs_off + sp->size > data.size()) continue;
-                blobs[k].assign(data.begin() + (ptrdiff_t)sp->abs_off,
+                blobs[j].assign(data.begin() + (ptrdiff_t)sp->abs_off,
                                 data.begin() + (ptrdiff_t)(sp->abs_off + sp->size));
             }
-            maxend += (uint32_t)blobs[k].size();
+            maxend += (uint32_t)blobs[j].size();
         }
-        // Pad the gap (not the tail) so that content == audio_off + maxend is 64-aligned.
-        size_t audio_off = pick_audio_off(buf.size(), maxend);
-        buf.resize(audio_off, 0);
+        // Canonical original layout: records -> gap -> audio -> tail pad, described by the
+        // entry header (see Section): desc2_off = align32(records_end),
+        // desc2_len = align32(maxend), content = align64(desc2_off + desc2_len).
+        // The engine copies desc2 by these fields, so a rebuilt section must write them.
+        const size_t records_end = buf.size();
+        const size_t desc2_off = (records_end + 31) & ~(size_t)31;
+        const uint32_t desc2_len = (maxend + 31) & ~31u;
+        if ((desc2_off / 0x20) > 0xFFFFu || (desc2_len / 0x20) > 0xFFFFu) {
+            if (err) *err = "section too large for the entry header descriptors";
+            return false;
+        }
+        const size_t content = (desc2_off + desc2_len + 63) & ~(size_t)63;
+        put32(buf, 4, (1u << 16) | (uint32_t)((desc2_off - 0x20) / 0x20));
+        put32(buf, 8, ((uint32_t)(desc2_off / 0x20) << 16) | (uint32_t)(desc2_len / 0x20));
+        buf.resize(desc2_off, 0);
         uint32_t cursor = 0;
-        for (uint32_t k = 0; k <= last; ++k) {
-            if (blobs[k].empty()) continue;
+        for (uint32_t j = 0; j < nrec; ++j) {
+            const uint32_t k = base + j;
+            if (blobs[j].empty()) continue;
             const Sample* sp = nullptr;
             for (const auto& x : sec.samples)
                 if (x.index == (int)k) { sp = &x; break; }
             if (!sp) continue;
-            size_t r = (hdr_end - sec.start) + 16ull * k;
+            size_t r = (hdr_end - sec.start) + 16ull * j;
             put32(buf, r + 0, cursor);
             {
         const auto ov = over_rate.find({sec.index, (int)k});
         put32(buf, r + 4, ov == over_rate.end() ? sp->rate : ov->second);
     }
-            put32(buf, r + 8, (uint32_t)blobs[k].size());
+            put32(buf, r + 8, (uint32_t)blobs[j].size());
             put32(buf, r + 12, 0xFFFFFFFFu);
-            buf.insert(buf.end(), blobs[k].begin(), blobs[k].end());
-            cursor += (uint32_t)blobs[k].size();
+            buf.insert(buf.end(), blobs[j].begin(), blobs[j].end());
+            cursor += (uint32_t)blobs[j].size();
         }
-        size_t content = buf.size();  // must equal audio_off + maxend
-        if ((content - audio_off) != (size_t)maxend || (content % 64) != 0) {
+        if (buf.size() != desc2_off + maxend || desc2_off + desc2_len > content) {
             if (err) *err = "internal: audio layout mismatch";
             return false;
         }
+        buf.resize(content, 0);
         size_t padded = (content + 2047) & ~(size_t)2047;
         buf.resize(padded, 0);
         body.insert(body.end(), buf.begin(), buf.end());
