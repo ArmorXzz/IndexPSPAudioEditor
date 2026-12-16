@@ -376,12 +376,39 @@ bool Psbgm::parse(std::string* err) {
         parse_track(&t);
         tracks_.push_back(t);
     }
+    base_count_ = tracks_.size();
     return true;
 }
 
 void Psbgm::parse_track(BgmTrack* t) const {
+    if (!t || t->off > data_.size()) return;
     const std::uint8_t* base = data_.data() + t->off;
     const std::size_t avail = std::min<std::size_t>(t->cap, data_.size() - t->off);
+    parse_image(base, avail, t);
+}
+
+void Psbgm::parse_image(const std::uint8_t* base, std::size_t avail, BgmTrack* t) const {
+    // Reset the dynamic fields so a re-parse (refresh_track) starts clean.
+    t->riff_ok = false;
+    t->riff_size = 0;
+    t->size = 0;
+    t->format_tag = 0;
+    t->channels = 0;
+    t->bits = 0;
+    t->block_align = 0;
+    t->rate = 0;
+    t->avg_bytes = 0;
+    t->extensible = false;
+    t->atrac3plus = false;
+    t->has_fact = false;
+    t->total_samples = 0;
+    t->bias = 0;
+    t->has_smpl = false;
+    t->smpl_off = 0;
+    t->loop_start = 0;
+    t->loop_end = 0;
+    t->data_off = 0;
+    t->data_size = 0;
     if (avail < 12 || !fourcc(base, "RIFF") || !fourcc(base + 8, "WAVE")) return;
     t->riff_ok = true;
     t->riff_size = rd32(base + 4);
@@ -417,7 +444,8 @@ void Psbgm::parse_track(BgmTrack* t) const {
         } else if (fourcc(h, "smpl")) {
             if (sz >= 60 && sz <= room) {
                 t->has_smpl = true;
-                t->smpl_off = static_cast<std::uint32_t>(t->off + payload);
+                // Image-relative, so the same code works for stored and staged images.
+                t->smpl_off = static_cast<std::uint32_t>(payload);
                 const std::uint32_t loops = rd32(base + payload + 28);
                 if (loops >= 1) {
                     t->loop_start = rd32(base + payload + 36 + 8);
@@ -430,6 +458,25 @@ void Psbgm::parse_track(BgmTrack* t) const {
         }
         if (fourcc(h, "data")) break;  // data is last in practice
         p = payload + sz + (sz & 1);
+    }
+}
+
+void Psbgm::refresh_track(int index) {
+    if (index < 0 || static_cast<std::size_t>(index) >= tracks_.size()) return;
+    BgmTrack& t = tracks_[static_cast<std::size_t>(index)];
+    auto it = over_.find(index);
+    if (it != over_.end()) {
+        parse_image(it->second.data(), it->second.size(), &t);
+    } else if (static_cast<std::size_t>(index) < base_count_) {
+        parse_track(&t);
+    } else {
+        // An appended track without pending image no longer exists; leave it empty
+        // (unstage() drops such tracks entirely).
+        BgmTrack empty;
+        empty.index = t.index;
+        empty.off = 0;
+        empty.cap = 0;
+        t = empty;
     }
 }
 
@@ -460,11 +507,54 @@ bool Psbgm::extract(int index, const std::string& out_path, std::string* err) co
     return true;
 }
 
+namespace {
+// Inserts a single forward-loop `smpl` chunk right before the `data` chunk so that
+// tracks which played once (no smpl chunk) can carry A-B loop points too.  The loop
+// values are raw decoder-stream positions (bias included).
+bool insert_smpl_chunk(std::vector<std::uint8_t>& img, std::uint32_t rate,
+                       std::uint32_t raw_start, std::uint32_t raw_end, std::string* err) {
+    const std::uint32_t riff_size = rd32(img.data() + 4);
+    if (riff_size + 8 > img.size()) {
+        if (err) *err = "RIFF size does not fit in the image";
+        return false;
+    }
+    std::size_t p = 12;
+    std::size_t data_pos = 0;
+    bool found = false;
+    while (p + 8 <= img.size()) {
+        const std::uint32_t sz = rd32(img.data() + p + 4);
+        if (fourcc(img.data() + p, "data")) {
+            data_pos = p;
+            found = true;
+            break;
+        }
+        p = p + 8 + sz + (sz & 1);
+    }
+    if (!found) {
+        if (err) *err = "data chunk not found";
+        return false;
+    }
+    // 8-byte chunk header + 60-byte payload (one loop entry at +36).
+    std::vector<std::uint8_t> chunk(68, 0);
+    std::memcpy(chunk.data(), "smpl", 4);
+    put32(chunk, 4, 60);
+    put32(chunk, 8 + 8, rate ? static_cast<std::uint32_t>(1000000000ull / rate) : 22676u);
+    put32(chunk, 8 + 12, 60);  // midi unity note
+    put32(chunk, 8 + 28, 1);   // one sample loop
+    put32(chunk, 8 + 36 + 4, 0);  // forward loop
+    put32(chunk, 8 + 36 + 8, raw_start);
+    put32(chunk, 8 + 36 + 12, raw_end);
+    img.insert(img.begin() + (ptrdiff_t)data_pos, chunk.begin(), chunk.end());
+    put32(img, 4, riff_size + 68);
+    return true;
+}
+}  // namespace
+
 bool Psbgm::set_loop(int index, std::uint32_t music_start, std::uint32_t music_end,
                      std::string* err) {
     const BgmTrack* t = track(index);
-    if (!t || !t->has_smpl) {
-        if (err) *err = "track " + std::to_string(index) + " has no smpl chunk (plays once)";
+    if (!t) {
+        if (err) *err = "track index out of range";
         return false;
     }
     // Work on a private copy so a rejected edit leaves nothing staged.
@@ -473,27 +563,33 @@ bool Psbgm::set_loop(int index, std::uint32_t music_start, std::uint32_t music_e
         if (err) *err = "track has no image";
         return false;
     }
-    const std::size_t rel = static_cast<std::size_t>(t->smpl_off) - t->off;
-    if (rel + 60 > img.size()) {
-        if (err) *err = "smpl chunk out of range";
-        return false;
-    }
     std::uint32_t bias = t->bias;
-    std::uint32_t fact0 = t->total_samples;
-    // Re-read from the (possibly staged) image, so repeated edits compose.
-    if (rel >= 8 && fourcc(img.data() + rel - 8, "smpl")) {
-        bias = bias;  // unchanged
-    }
-    const std::uint64_t limit = fact0;
+    const std::uint64_t limit = t->total_samples;
     if (music_start > music_end || music_end >= limit) {
         if (err) {
             *err = "loop points out of range: need 0 <= start <= end < " + std::to_string(limit);
         }
         return false;
     }
+    if (!t->has_smpl) {
+        // A track that played once (no smpl chunk) gets a one-loop smpl chunk in
+        // front of data, so A-B loop points can be set on it too.
+        if (!insert_smpl_chunk(img, t->rate, music_start + bias, music_end + bias, err))
+            return false;
+        over_[index] = std::move(img);
+        refresh_track(index);
+        logf("bgm: add smpl + stage loop track %d [%u, %u] music", index, music_start, music_end);
+        return true;
+    }
+    const std::size_t rel = static_cast<std::size_t>(t->smpl_off);
+    if (rel + 60 > img.size()) {
+        if (err) *err = "smpl chunk out of range";
+        return false;
+    }
     put32(img, rel + 36 + 8, static_cast<std::uint32_t>(music_start + bias));
     put32(img, rel + 36 + 12, static_cast<std::uint32_t>(music_end + bias));
     over_[index] = std::move(img);
+    refresh_track(index);
     logf("bgm: stage loop track %d [%u, %u] music (%u, %u raw)", index, music_start, music_end,
          music_start + bias, music_end + bias);
     return true;
@@ -561,17 +657,34 @@ bool Psbgm::replace_bytes(int index, std::vector<std::uint8_t> image, std::strin
     // Trim to the declared RIFF image and 16-byte align the slot capacity.
     image.resize(riff_size + 8);
     over_[index] = std::move(image);
+    refresh_track(index);
     return true;
 }
 
 bool Psbgm::staged(int index) const { return over_.find(index) != over_.end(); }
 
-void Psbgm::clear_pending() { over_.clear(); }
+void Psbgm::clear_pending() {
+    over_.clear();
+    if (tracks_.size() > base_count_) tracks_.resize(base_count_);
+    for (std::size_t i = 0; i < tracks_.size(); ++i) refresh_track(static_cast<int>(i));
+}
 
-void Psbgm::unstage(int index) { over_.erase(index); }
+void Psbgm::unstage(int index) {
+    if (index < 0) return;
+    over_.erase(index);
+    if (static_cast<std::size_t>(index) < base_count_) {
+        refresh_track(index);
+    } else if (static_cast<std::size_t>(index) < tracks_.size()) {
+        // Appended tracks live at the tail; dropping one drops the tracks after it.
+        for (std::size_t i = static_cast<std::size_t>(index); i < tracks_.size(); ++i)
+            over_.erase(static_cast<int>(i));
+        tracks_.resize(static_cast<std::size_t>(index));
+    }
+}
 
 bool Psbgm::append_track(const std::string& wav, std::uint32_t rate, std::int64_t loop_start,
-                          std::int64_t loop_end, const std::string& at3tool, std::string* err) {
+                          std::int64_t loop_end, const std::string& at3tool, std::string* err,
+                          ProgressFn progress, void* ctx) {
     if (tracks_.empty()) {
         if (err) *err = "nothing loaded";
         return false;
@@ -586,12 +699,13 @@ bool Psbgm::append_track(const std::string& wav, std::uint32_t rate, std::int64_
     const std::string tmp_wav = choose_temp_dir("") + "\\indexpspaudio_append.tmp.wav";
     const std::string tmp_at3 = dir + "ipsaudio_append.tmp.at3";
     std::uint32_t frames = 0;
-    if (!wav_to_at3_input(wav, rate, tmp_wav, &frames, err)) {
+    if (!wav_to_at3_input(wav, rate, tmp_wav, &frames, err, progress, ctx)) {
         std::remove(tmp_wav.c_str());
         return false;
     }
     std::uint32_t total = 0;
-    const bool enc = encode_at3(at3tool, tmp_wav, tmp_at3, loop_start, loop_end, &total, err);
+    const bool enc = encode_at3(at3tool, tmp_wav, tmp_at3, loop_start, loop_end, &total, err,
+                                progress, ctx);
     std::remove(tmp_wav.c_str());
     if (!enc) {
         std::remove(tmp_at3.c_str());
@@ -610,12 +724,11 @@ bool Psbgm::append_track(const std::string& wav, std::uint32_t rate, std::int64_
     }
     BgmTrack t;
     t.index = (int)tracks_.size();
-    t.size = image.size();
-    t.rate = rate;
-    t.total_samples = total;
-    t.riff_ok = true;
+    t.off = 0;
+    t.cap = 0;
     tracks_.push_back(t);
     over_[t.index] = std::move(image);
+    refresh_track(t.index);
     logf("append: track %d rate=%u frames=%u bytes=%zu", t.index, rate, total, over_[t.index].size());
     return true;
 }
@@ -1185,10 +1298,12 @@ Psbgm::Decoder Psbgm::find_encoder(const std::string& exe_dir, const std::string
 
 bool Psbgm::wav_to_at3_input(const std::string& in_wav, std::uint32_t rate,
                              const std::string& out_wav, std::uint32_t* frames,
-                             std::string* err) {
+                             std::string* err, ProgressFn progress, void* ctx) {
+    if (progress) progress(2, PROG_READ, ctx);
     std::vector<std::int16_t> pcm;
     std::uint32_t src_rate = 0;
     if (!read_wav_stereo16(in_wav, &pcm, &src_rate, err)) return false;
+    if (progress) progress(12, PROG_READ, ctx);
     const std::size_t n = pcm.size() / 2;
     if (n == 0) {
         if (err) *err = "the WAV file contains no samples";
@@ -1196,14 +1311,15 @@ bool Psbgm::wav_to_at3_input(const std::string& in_wav, std::uint32_t rate,
     }
     std::vector<std::int16_t> out;
     if (src_rate != rate) {
+        if (progress) progress(12, PROG_RESAMPLE, ctx);
         // Resample the two channels separately, then interleave again.
         std::vector<std::int16_t> l(n), r(n);
         for (std::size_t i = 0; i < n; ++i) {
             l[i] = pcm[i * 2 + 0];
             r[i] = pcm[i * 2 + 1];
         }
-        const std::vector<std::int16_t> lr = Pspsnd::resample(l, src_rate, rate);
-        const std::vector<std::int16_t> rr = Pspsnd::resample(r, src_rate, rate);
+        const std::vector<std::int16_t> lr = Pspsnd::resample(l, src_rate, rate, progress, ctx);
+        const std::vector<std::int16_t> rr = Pspsnd::resample(r, src_rate, rate, progress, ctx);
         const std::size_t m = lr.size() < rr.size() ? lr.size() : rr.size();
         out.reserve(m * 2);
         for (std::size_t i = 0; i < m; ++i) {
@@ -1214,6 +1330,7 @@ bool Psbgm::wav_to_at3_input(const std::string& in_wav, std::uint32_t rate,
         out = pcm;
     }
     const std::vector<std::uint8_t> bytes = wav_stereo_bytes(out, rate);
+    if (progress) progress(22, PROG_WRITE, ctx);
     if (!write_file_bytes(out_wav, bytes)) {
         if (err) *err = "cannot write " + out_wav;
         return false;
@@ -1227,7 +1344,7 @@ bool Psbgm::wav_to_at3_input(const std::string& in_wav, std::uint32_t rate,
 bool Psbgm::encode_at3(const std::string& at3tool, const std::string& wav,
                        const std::string& out_at3, std::int64_t loop_start,
                        std::int64_t loop_end, std::uint32_t* total_samples,
-                       std::string* err) {
+                       std::string* err, ProgressFn progress, void* ctx) {
 #ifdef _WIN32
     std::vector<std::string> args = {"-e"};
     if (loop_start >= 0 && loop_end > loop_start) {
@@ -1238,11 +1355,13 @@ bool Psbgm::encode_at3(const std::string& at3tool, const std::string& wav,
     args.push_back(wav);
     args.push_back(out_at3);
     std::string e;
+    if (progress) progress(25, PROG_ENCODE, ctx);
     if (!run_tool(at3tool, args, &e)) {
         if (err) *err = "at3tool failed: " + e;
         return false;
     }
     std::vector<std::uint8_t> img;
+    if (progress) progress(95, PROG_WRITE, ctx);
     if (!read_file_bytes(out_at3, &img) || img.size() < 12) {
         if (err) *err = "at3tool produced no output";
         return false;
@@ -1251,10 +1370,11 @@ bool Psbgm::encode_at3(const std::string& at3tool, const std::string& wav,
     logf("encode: at3tool loop=[%lld,%lld] -> %zu bytes, fact[0]=%u", (long long)loop_start,
          (long long)loop_end, img.size(), total_samples ? *total_samples : 0);
     DeleteFileW(utf8_to_wide(wav).c_str());
+    if (progress) progress(100, PROG_DONE, ctx);
     return true;
 #else
     (void)at3tool; (void)wav; (void)out_at3; (void)loop_start; (void)loop_end;
-    (void)total_samples;
+    (void)total_samples; (void)progress; (void)ctx;
     if (err) *err = "encoding requires Windows";
     return false;
 #endif
@@ -1262,7 +1382,8 @@ bool Psbgm::encode_at3(const std::string& at3tool, const std::string& wav,
 
 bool Psbgm::replace_from_wav(int index, const std::string& wav, const std::string& at3tool,
                              std::int64_t loop_start, std::int64_t loop_end,
-                             std::string* err) {
+                             std::string* err, std::uint32_t scale_from_total,
+                             ProgressFn progress, void* ctx) {
     const BgmTrack* t = track(index);
     if (!t) {
         if (err) *err = "no such track";
@@ -1279,7 +1400,16 @@ bool Psbgm::replace_from_wav(int index, const std::string& wav, const std::strin
     const std::string tmp_wav = join_path(tdir, "indexpspaudio_encode.tmp.wav");
     const std::string tmp_at3 = join_path(tdir, "indexpspaudio_encode.tmp.at3");
     std::uint32_t frames = 0;
-    if (!wav_to_at3_input(wav, t->rate ? t->rate : 44100, tmp_wav, &frames, err)) return false;
+    if (!wav_to_at3_input(wav, t->rate ? t->rate : 44100, tmp_wav, &frames, err, progress, ctx))
+        return false;
+    if (scale_from_total > 0 && loop_start >= 0) {
+        // scale_from_total = the old track's total sample count: the caller passed loop
+        // points in the old music coordinates, so rescale them to the new length.
+        loop_start = (std::int64_t)(((std::uint64_t)loop_start * frames +
+                                     scale_from_total / 2) / scale_from_total);
+        loop_end = (std::int64_t)(((std::uint64_t)loop_end * frames +
+                                   scale_from_total / 2) / scale_from_total);
+    }
     if (loop_start >= 0 && loop_end > loop_start) {
         if (loop_end >= (std::int64_t)frames) loop_end = (std::int64_t)frames - 1;
         if (loop_start >= loop_end) {
@@ -1291,7 +1421,8 @@ bool Psbgm::replace_from_wav(int index, const std::string& wav, const std::strin
         loop_start = loop_end = -1;
     }
     std::uint32_t total = 0;
-    if (!encode_at3(enc.path, tmp_wav, tmp_at3, loop_start, loop_end, &total, err)) return false;
+    if (!encode_at3(enc.path, tmp_wav, tmp_at3, loop_start, loop_end, &total, err, progress, ctx))
+        return false;
     const bool ok = replace(index, tmp_at3, err);
     DeleteFileW(utf8_to_wide(tmp_at3).c_str());
     if (!ok) return false;

@@ -140,7 +140,10 @@ int main(int argc, char** argv) {
               "synthetic: set_loop same values");
         check(b.rebuild() == blob, "synthetic: same-value loop keeps file identical");
         check(b.set_loop(0, 500, 99999, &err), "synthetic: set_loop new values");
-        check(b.set_loop(1, 0, 10, &err) == false, "synthetic: set_loop rejects smpl-less track");
+        check(b.set_loop(1, 100, 4000, &err), "synthetic: set_loop adds smpl to smpl-less track");
+        check(b.tracks()[1].has_smpl, "synthetic: smpl chunk added by set_loop");
+        check(b.tracks()[1].music_loop_start() == 100 && b.tracks()[1].music_loop_end() == 4000,
+              "synthetic: added loop values visible");
         check(b.set_loop(0, 900, 800, &err) == false, "synthetic: set_loop rejects start > end");
         check(b.set_loop(0, 0, 200000, &err) == false, "synthetic: set_loop rejects end >= total");
         const std::vector<std::uint8_t> after = b.rebuild();
@@ -148,6 +151,9 @@ int main(int argc, char** argv) {
         check(b2.load_memory(after, &err), "synthetic: reload rebuilt");
         check(b2.tracks()[0].music_loop_start() == 500, "synthetic: loop start persisted");
         check(b2.tracks()[0].music_loop_end() == 99999, "synthetic: loop end persisted");
+        check(b2.tracks()[1].has_smpl && b2.tracks()[1].music_loop_start() == 100 &&
+                  b2.tracks()[1].music_loop_end() == 4000,
+              "synthetic: added smpl survives rebuild");
         // Replacing track 1 with track 0's image must keep the container valid.
         check(b2.replace_bytes(1, t0, &err), "synthetic: replace track");
         check(b2.pending() == 1, "synthetic: pending count");
@@ -221,7 +227,8 @@ int main(int argc, char** argv) {
         check(edited.size() == b.bytes().size(), "real: loop edit keeps size");
         // Only the loop start/end fields may move; bytes that happen to be equal
         // in both values simply do not show up as differences.
-        const std::size_t loop_field = static_cast<std::size_t>(b.tracks()[15].smpl_off) + 36 + 8;
+        const std::size_t loop_field =
+            b.tracks()[15].off + static_cast<std::size_t>(b.tracks()[15].smpl_off) + 36 + 8;
         check(diff >= 2 && diff <= 8, "real: loop edit touches the two loop fields");
         check(first >= loop_field && first < loop_field + 8, "real: loop edit only inside smpl");
         // Extract / replace round-trip on a small track.

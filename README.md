@@ -11,6 +11,8 @@ Single `.exe`, no runtime dependencies.
 
 ![PSPSND](docs/img/gui_snd_en.png)
 ![PSPBGM](docs/img/gui_bgm_en.png)
+![A-B loop editor](docs/img/ab_editor_en.png)
+![Loading window](docs/img/loading_en.png)
 
 ## Features
 
@@ -26,9 +28,17 @@ Single `.exe`, no runtime dependencies.
   decoded by an ATRAC3+ decoder compiled **into the editor** (~1.2 MB, FFmpeg 7.1 `atrac3p` only,
   embedded as a Win32 resource and extracted on first use) — nothing has to be installed
 - **Player transport bar**: flat light UI, large rounded play/pause button, stop button, elapsed/total
-  clock and one full-width seek bar. Drag the bar to seek what is playing, or turn on **loop-point
-  mode** and click A / click B directly on the bar — the marks appear in the loop editors and in the
-  list, and **you can preview the A/B region before saving anything**
+  clock and one full-width seek bar; drag the bar to seek what is playing, or use the keyboard (below)
+- **A-B loop editor window** (*A/B 循环点…*): every sample and BGM track gets a dedicated loop-editing
+  window — full waveform, draggable A/B handles, click-to-locate, numeric fields in samples, seconds
+  or `m:ss.mmm`, **preview of just the A-B region before saving anything**, *Set A / Set B at the
+  playhead*, *Reset* and *Clear loop*. It works on samples that had no loop at all (PSPSND flags are
+  rewritten from scratch; BGM gets a `smpl` chunk inserted), and replacing a looping sample carries
+  the old range over, scaled into the new length. This replaces the old inline loop fields and the
+  "loop-point mode" on the seek bar, whose A/B edits were staged but never reached the audio
+- **Responsive loading window**: *Replace WAV…*, *Append WAV…*, decoding a BGM waveform and *Save and
+  export…* run on a worker thread and show an animated loading card (spinner, progress bar, current
+  stage and percentage) instead of freezing the window
 - **Fine tuning with the keyboard**: focus the seek bar and use ←/→ for ±1 frame, Shift for ±10,
   Ctrl for ±100
 - **Play from the list**: **Space** pauses / resumes whatever is playing, **Enter** plays the selected
@@ -44,9 +54,9 @@ Single `.exe`, no runtime dependencies.
 - **Export result prompts and UI fixes**: every successful WAV / AT3 / BIN export or save shows a
   dialog with the written path (failures explain why). The PSPSND page no longer shows a duplicate
   *Export WAV…* button, the Other-formats page is compact (no empty State/Action columns), the name
-  column is wider, and the note row runs note → save note → loop start/end → save loop → rate.
-  SE samples without loop points can now be given a new loop directly in the editors, and the
-  per-row *Revert* only acts on rows that actually have edits.
+  column is wider, and the note row runs note → save note → A/B loop editor → rate. Samples without
+  loop points can be given or cleared a loop in the A-B editor, and the per-row *Revert* only acts
+  on rows that actually have edits.
 - **The list keeps its scroll position**: saving a note/loop, replacing, appending, applying,
   saving, reverting or marking a row no longer jumps the list back to the top — the viewport and
   the selected row stay where they were. Each of the PSPSND / PSPBGM / Other-formats pages
@@ -88,10 +98,11 @@ The same window opens `PSPBGM.BIN` — recognised by content too — and the `PS
 
 - 40 tracks, each a complete RIFF/WAVE ATRAC3plus file; per-track rate, duration, sample count,
   loop start, loop end and loop length are listed
-- **Loop points can be edited** (`循环起点` / `循环终点`, in *music* coordinates, i.e. the numbers
-  `at3tool -loop S E` takes). The editor writes them into the RIFF `smpl` chunk through
+- **Loop points can be edited** in the **A-B loop editor window** (in *music* coordinates, i.e. the
+  numbers `at3tool -loop S E` takes). The editor writes them into the RIFF `smpl` chunk through
   `loop = music + fact[1]`, so the game's `sceAtracSetLoopNum(-1)` keeps working and loops the new
-  region — no EBOOT change needed
+  region — no EBOOT change needed. Tracks that had no `smpl` chunk (play-once) get one inserted on
+  the first apply
 - **Preview** decodes the track with the built-in decoder and plays the WAV, trimmed to `fact[0]`
   samples so RIFF block padding never reaches the speaker. *Export AT3* writes the raw member,
   *Export WAV* writes a decoded WAV (and asks whether to keep the AT3 alongside)
@@ -118,10 +129,11 @@ The loop of a PS-ADPCM sample is not stored in the record table: it lives in the
 | `0x00` | outside the loop / padding |
 | `0x07` | **one-shot terminator** (exactly one, on the last frame) |
 
-`2923` samples total, `10` of them loop; the other `2913` carry a single `0x07`. The editor shows the
-loop in musical time, lets you edit it (samples, seconds or `m:ss.mmm`), writes the markers back into
-the flag bytes, and keeps the loop when you replace the audio of a looping sample (the old range is
-scaled into the new frame count). Clear both fields to turn a sample back into one-shot.
+`2923` samples total, `10` of them loop; the other `2913` carry a single `0x07`. The A-B loop editor
+window shows the loop in musical time, accepts samples, seconds or `m:ss.mmm` (or drag the A/B handles
+on the waveform) and writes the markers back into the flag bytes; replacing the audio of a looping
+sample keeps the loop (the old range is scaled into the new frame count). *Clear loop* turns a sample
+back into one-shot.
 
 ### Notes and marks (sidecar files)
 
@@ -154,14 +166,14 @@ from *Toaru Majutsu no Index PSP*.
 ## Appending new entries
 
 Select a row, choose the target in the **Rate** dropdown (*Same as original* keeps the
-WAV's own rate for appends, *Custom* uses the number you enter), optionally set A/B loop
-points, then press **Append WAV…**:
+WAV's own rate for appends, *Custom* uses the number you enter), then press **Append WAV…**:
 
 * PSPSND — a new sample is encoded as PS-ADPCM and appended to the segment of the
   selected row;
 * PSPBGM — the WAV is resampled to the requested rate and encoded with `at3tool`
   (ATRAC3+), then appended as a new track.
 
+Appended entries start as one-shot: select the new row and use **A/B 循环点…** to give it a loop.
 The new entry only lives in memory until you press **Save & export…**, which
 rebuilds the container index once and writes the BIN.
 ## Cue names (DAT12)
@@ -306,6 +318,9 @@ indexpspaudio note-get   PSPSND.BIN 5 1
 
 Headless checks used by the tests: `--uiprobe <file|folder>` writes `uiprobe.txt` next to the
 executable with the active tab, row count, branch tabs and the visibility of every button;
+`--abtest <file> <seg> <idx> <A> <B>` opens the A-B window with the two values pre-filled and lets
+its timer press *OK*, writing the staged loop to `abtest.txt` (`--abshot <bmp>` saves the window
+first; `--loadshot <bmp>` saves the loading overlay; `--shot <bmp> [file]` saves the main window);
 `--wavcheck <file.wav>` prints rate / channels / frames / peak.
 
 GUI: run `indexpspaudio-gui.exe`. *Replace* stages, *Apply* marks (green), *Save and export* rebuilds
@@ -327,7 +342,7 @@ the index and writes the file once, *Revert* (per row) or *Discard edits* (all) 
 | real `PSPBGM.BIN` | 22,953,984 bytes, **40 tracks**, `bgmcheck` clean |
 | PSPBGM re-pack | unedited rebuild is **byte-identical** to the original |
 | PSPBGM loop edit | diffs only the 2 loop fields; neighbours and size untouched |
-| core + BGM tests | `test_core` all green, `bgm_test` **55 checks / 0 failed** |
+| core + BGM tests | `test_core` all green, `bgm_test` **70 checks / 0 failed** on the real `PSPBGM.BIN` (33 off-file) |
 
 ## Format notes
 

@@ -1,3 +1,45 @@
+## v0.15.0 - 2026-12-17
+
+### A-B loop editor window
+
+* **Loop editing moved into its own window.** Select any PSPSND sample or PSPBGM track and press
+  **A/B 循环点…** (the button in the note row). The window shows the full waveform with the A–B
+  region highlighted, draggable A/B handles, click-to-locate, numeric fields in samples, seconds or
+  `m:ss.mmm`, a *Preview A-B* button that loops just the selected range, *Set A / Set B at the
+  playhead*, *Reset* and (for PSPSND samples) *Clear loop*.
+* **It works on samples that never had a loop.** Applying A/B to a one-shot PSPSND sample writes
+  fresh `0x06`/`0x03` markers (this is the fix for the old “no loop → the editors do nothing”
+  case); applying A/B to a PSPBGM track without a `smpl` chunk inserts one on the fly.
+* **The old inline loop fields and the seek-bar “loop-point mode” are gone.** Those edits were only
+  ever held in transient editor state: *Apply* / *Save* never wrote them into the sample, and
+  replacing the audio left the new sample with the old (or no) loop. The A-B window applies directly
+  to the staged loop (`set_sample_loop` / `set_loop`), so the row, the list columns and the exported
+  file all agree.
+* Replacing the audio of a looping sample still carries the old loop over, scaled to the new length:
+  PSPSND samples via the existing flag scaling, PSPBGM tracks via the old `smpl` coordinates
+  rescaled by the old sample count and re-encoded with `at3tool -loop S E`.
+
+### Loading window instead of a frozen UI
+
+* **Long operations now run on a worker thread with an animated loading card** — *Replace WAV…*,
+  *Append WAV…*, decoding a BGM track for the waveform, and *Save and export…*.
+* The card shows the item name, a spinner, a brand-gradient progress bar with a moving highlight,
+  the current stage (*reading*, *resampling*, *PS-ADPCM encoding*, *ATRAC3+ encoding*, *writing*)
+  and a percentage. The main window is disabled while it runs, but stays painted and responsive.
+* Progress plumbing was added to the core: `pspsnd` (`stage_wav`, `stage_rate`, `commit`,
+  `append_sample`, `encode_best`, `resample`) and `bgm` (`replace_from_wav`, `append_track`,
+  `encode_at3`, `wav_to_at3_input`) take an optional `ProgressFn` callback.
+* `bgm::set_loop` now inserts a `smpl` chunk when the track has none, and `bgm::refresh_track`
+  keeps the in-memory track metadata in sync after a staged replace/append/loop edit.
+
+### Docs & tooling
+
+* README (en / zh-CN / ja): A-B window, loading window, append behaviour; fresh screenshots
+  (`docs/img/gui_*`) plus `ab_editor_{zh,en,ja}.png` and `loading_{zh,en,ja}.png`.
+* Headless checks: `--abtest <file> <seg> <idx> <A> <B>` (drives the A-B window end-to-end),
+  `--abshot`, `--loadshot`; `bgm_test` is now **70 checks** on the real `PSPBGM.BIN` (33 off-file).
+* Appended entries start as one-shot; give them a loop afterwards in the A-B window.
+
 ## v0.14.0 - 2026-12-16
 
 *Everything since v0.13.7 in one release: the work previously listed as v0.13.8 through

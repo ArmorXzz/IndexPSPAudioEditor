@@ -27,8 +27,10 @@
 #include <shellapi.h>
 
 #include <algorithm>
+#include <cmath>
 #include <cstdlib>
 #include <cstring>
+#include <functional>
 #include <string>
 #include <vector>
 
@@ -103,6 +105,7 @@ void doStop();
 void doAppend(HWND hwnd);
 int selRow();
 int rowHeight();
+bool saveShot(HWND hwnd, const wchar_t* path);
 std::string exeDir();   // directory of the executable (for tool lookup)
 ipsaudio::Psbgm::Decoder g_decoder;   // ATRAC3+ backend (ffmpeg or at3tool)
 
@@ -237,7 +240,7 @@ void paint_button(const DRAWITEMSTRUCT* d) {
     wchar_t text[128] = L"";
     GetWindowTextW(d->hwndItem, text, 128);
     const bool tabBtn = (d->CtlID == 1040 || d->CtlID == 1041 || d->CtlID == 1042);
-    const bool primary = (d->CtlID == 1002);
+    const bool primary = (d->CtlID == 1002 || d->CtlID == 3009);
     const bool pressed = (d->itemState & ODS_SELECTED) != 0;
     const bool disabled = (d->itemState & ODS_DISABLED) != 0;
     const bool focus = (d->itemState & ODS_FOCUS) != 0;
@@ -258,7 +261,7 @@ void paint_button(const DRAWITEMSTRUCT* d) {
         border = kLine;
     }
     fill_color(d->hDC, r, kBg);  // clear the corners of the rounded box
-    round_box(d->hDC, r, (d->CtlID == 1002) ? 10 : 6, bg, border);
+    round_box(d->hDC, r, (d->CtlID == 1002 || d->CtlID == 3009) ? 10 : 6, bg, border);
     RECT tr = r;
     draw_text(d->hDC, tr, text, fg, DT_CENTER | DT_VCENTER | DT_SINGLELINE);
     if (focus) {
@@ -993,6 +996,11 @@ void updateEditors(bool forceRow) {
                      (unsigned)t->music_loop_start(), fmt_time(body, t->rate).c_str(),
                      fmt_secs(body, t->rate).c_str(), (unsigned)body);
             info = buf;
+        } else if (t) {
+            // A track without an smpl chunk plays once, but the A-B window can add
+            // one: keep the editor reachable and say so in the info line.
+            loopEditable = true;
+            info = T(ipsaudio::S_AB_NO_LOOP);
         }
     } else if (g_kind == KIND_SND) {
         const Sample* sp = has ? g_ps.find(g_rows[row].first, g_rows[row].second) : nullptr;
@@ -1338,24 +1346,6 @@ void revertRow(int row) {
     logf("gui: revert row %d", row);
 }
 
-// Reads the two loop editors.  Returns true when both parse and B >= A.
-bool read_loop_edits(std::uint32_t rate, std::size_t* a, std::size_t* b) {
-    wchar_t sa[64] = L"", sb[64] = L"";
-    if (g_loopStartEdit) GetWindowTextW(g_loopStartEdit, sa, 64);
-    if (g_loopEndEdit) GetWindowTextW(g_loopEndEdit, sb, 64);
-    if (!sa[0] || !sb[0]) return false;
-    std::uint32_t va = 0, vb = 0;
-    if (!parse_span(sa, rate, &va) || !parse_span(sb, rate, &vb)) return false;
-    if (vb < va) {
-        const std::uint32_t t = va;
-        va = vb;
-        vb = t;
-    }
-    *a = va;
-    *b = vb;
-    return true;
-}
-
 RECT card_rect(HWND hwnd);
 
 // Height of the branch-tab row: 0 when no branch button is shown.  The
@@ -1424,7 +1414,7 @@ void layout(HWND hwnd) {
     const int chkY = innerTop + 10 + 30 + 8;
     MoveWindow(g_loopModeChk, seekX, chkY, 320, rowHeight(), TRUE);
     if (g_loopChk && IsWindowVisible(g_loopChk))
-        MoveWindow(g_loopChk, seekX + 326, chkY, 280, rowHeight(), TRUE);
+        MoveWindow(g_loopChk, seekX, chkY, 280, rowHeight(), TRUE);
     // The loop info line ("intro 0.234 s / 10320 samples - loop length ...") is
     // long, so it owns a full-width row under the two check boxes.
     if (g_loopInfo && IsWindowVisible(g_loopInfo)) {
@@ -1445,16 +1435,10 @@ void layout(HWND hwnd) {
     MoveWindow(GetDlgItem(hwnd, 1021), x, row3, 102, editH, TRUE);
     x += 102 + 14;
     if (g_kind != KIND_NONE) {
-        MoveWindow(g_loopStartLabel, x, row3 + 4, 76, rowHeight(), TRUE);
-        x += 78;
-        MoveWindow(g_loopStartEdit, x, row3, 92, editH, TRUE);
-        x += 92 + gap;
-        MoveWindow(g_loopEndLabel, x, row3 + 4, 76, rowHeight(), TRUE);
-        x += 78;
-        MoveWindow(g_loopEndEdit, x, row3, 92, editH, TRUE);
-        x += 92 + gap;
-        MoveWindow(GetDlgItem(hwnd, 1025), x, row3, 96, editH, TRUE);
-        x += 96 + 14;
+        // The A/B loop points live in their own modal window now (openLoopDialog);
+        // the inline start/end editors stay hidden and this button opens the editor.
+        MoveWindow(GetDlgItem(hwnd, 1025), x, row3, 136, editH, TRUE);
+        x += 136 + 14;
     }
     const int rateEditW = 74;
     const int rateEditX = card.right - rateEditW;
@@ -1861,19 +1845,6 @@ void syncTransport(std::size_t total, std::uint32_t rate, bool loop, std::size_t
     updatePlayButton();
 }
 
-// Pushes the A/B marks picked on the seek bar into the loop editors.
-void pushLoopEdgesToEdits() {
-    const std::uint32_t rate = g_seekRate ? g_seekRate : 44100;
-    if (g_hasA) {
-        const std::wstring a = fmt_time((std::uint32_t)g_loopA, rate);
-        SetWindowTextW(g_loopStartEdit, a.c_str());
-    }
-    if (g_hasB) {
-        const std::wstring b = fmt_time((std::uint32_t)g_loopB, rate);
-        SetWindowTextW(g_loopEndEdit, b.c_str());
-    }
-}
-
 // Preview-only conversion for clips above 48 kHz: the PSP banks are all <= 44.1
 // kHz, so nothing meant for the game is touched, but an external 96 kHz file
 // plays without starving the waveOut device.
@@ -1933,18 +1904,11 @@ void doPlay(HWND hwnd) {
             MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_BGMFAIL), MB_ICONERROR);
             return;
         }
-        if (g_loopPlay) {
-            std::size_t ea = 0, eb = 0;
-            if (read_loop_edits(t->rate, &ea, &eb) && eb < clip.frames) {
-                // Preview the points currently typed in, even before saving them.
-                clip.loop = true;
-                clip.loop_begin = ea;
-                clip.loop_end = eb + 1;
-            } else if (t->has_smpl) {
-                clip.loop = true;
-                clip.loop_begin = t->music_loop_start();
-                clip.loop_end = (size_t)t->music_loop_end() + 1;
-            }
+        if (g_loopPlay && t->has_smpl) {
+            // The loop points of the track itself; the A-B window edits them.
+            clip.loop = true;
+            clip.loop_begin = t->music_loop_start();
+            clip.loop_end = (size_t)t->music_loop_end() + 1;
             if (clip.loop_end > clip.frames) clip.loop_end = clip.frames;
             if (clip.loop_begin >= clip.loop_end) clip.loop = false;
         }
@@ -2001,19 +1965,17 @@ void doPlay(HWND hwnd) {
     }
     auto pcm = Pspsnd::decode(frames.data(), frames.size());
     clip.pcm = pcm;
-    clip.rate = s->rate;
+    clip.rate = snd_eff_rate(*s);
     clip.channels = 1;
     clip.frames = pcm.size();
     if (g_loopPlay) {
-        std::size_t ea = 0, eb = 0;
-        if (read_loop_edits(s->rate, &ea, &eb) && eb < clip.frames) {
+        // Effective loop: a pending WAV replacement / rate change carries its own
+        // markers (snd_eff_loop), so preview loops what commit() would write.
+        const EffLoop lp = snd_eff_loop(*s);
+        if (lp.has) {
             clip.loop = true;
-            clip.loop_begin = ea;
-            clip.loop_end = eb + 1;
-        } else if (s->has_loop) {
-            clip.loop = true;
-            clip.loop_begin = s->loop_start_sample();
-            clip.loop_end = (size_t)s->loop_end_sample() + 1;
+            clip.loop_begin = (size_t)lp.sf * 28u;
+            clip.loop_end = (size_t)lp.ef * 28u + 28u;
         }
         if (clip.loop_end > clip.frames) clip.loop_end = clip.frames;
         if (clip.loop_begin >= clip.loop_end) clip.loop = false;
@@ -2024,8 +1986,8 @@ void doPlay(HWND hwnd) {
         return;
     }
     syncTransport(clip.frames, clip.rate, clip.loop, clip.loop_begin, clip.loop_end);
-    swprintf(st, 300, T(ipsaudio::S_ST_PLAYING), s->seg, s->index, s->rate,
-             s->rate ? (double)pcm.size() / s->rate : 0.0);
+    swprintf(st, 300, T(ipsaudio::S_ST_PLAYING), s->seg, s->index, snd_eff_rate(*s),
+             snd_eff_rate(*s) ? (double)pcm.size() / snd_eff_rate(*s) : 0.0);
     setStatus(st);
 }
 
@@ -2271,6 +2233,1034 @@ std::wstring default_export_stem(int kind, int row) {
         }
     }
     return sanitize_export_stem(name);
+}
+
+// ===========================================================================
+// v0.15.0: loading overlay and the modal A-B loop editor
+// ===========================================================================
+// Replacing or appending a WAV re-encodes PS-ADPCM (and ATRAC3+ for PSPBGM) for
+// seconds on long clips; running that on the UI thread froze the window.  Those
+// operations now run on a worker thread while runWithLoading() shows a small
+// animated overlay.  The A-B loop points moved from the inline editors on the
+// main page into their own modal window (openLoopDialog): the loop can be
+// dragged on the waveform, typed in, previewed, cleared or reset - and it always
+// edits the *effective* audio (staged WAV / custom rate), so replacing a sample
+// no longer leaves its loop points uneditable or unsaved.
+
+#define WM_LOAD_PROGRESS (WM_APP + 30)
+
+enum { PROG_WAVE = 100 };   // extra stage: decoding the waveform for the A-B window
+
+COLORREF mix_color(COLORREF a, COLORREF b, int t, int tmax) {
+    if (tmax <= 0) return a;
+    if (t < 0) t = 0;
+    if (t > tmax) t = tmax;
+    const int r = GetRValue(a) + (GetRValue(b) - GetRValue(a)) * t / tmax;
+    const int g = GetGValue(a) + (GetGValue(b) - GetGValue(a)) * t / tmax;
+    const int bl = GetBValue(a) + (GetBValue(b) - GetBValue(a)) * t / tmax;
+    return RGB(r, g, bl);
+}
+
+struct LoadCtx {
+    HWND wnd = nullptr;
+    HANDLE thread = nullptr;
+    volatile LONG pct = 0;
+    volatile LONG stage = 0;
+    volatile LONG done = 0;
+    std::wstring item;
+    bool at3 = false;
+    std::function<void()> work;
+};
+
+LoadCtx* g_loadCtx = nullptr;
+std::wstring g_loadShotPath;   // --loadshot: capture the overlay mid-way
+
+void load_progress(int percent, int stage, void* ctx) {
+    LoadCtx* c = (LoadCtx*)ctx;
+    if (!c) return;
+    if (percent < 0) percent = 0;
+    if (percent > 100) percent = 100;
+    InterlockedExchange(&c->pct, (LONG)percent);
+    InterlockedExchange(&c->stage, (LONG)stage);
+    if (c->wnd) PostMessageW(c->wnd, WM_LOAD_PROGRESS, 0, 0);
+}
+
+const wchar_t* load_stage_text(const LoadCtx* c) {
+    if (!c) return L"";
+    const int s = (int)c->stage;
+    if (s == PROG_WAVE) return T(ipsaudio::S_LOAD_WAV);
+    switch (s) {
+        case ipsaudio::PROG_READ: return T(ipsaudio::S_LOAD_READ);
+        case ipsaudio::PROG_RESAMPLE: return T(ipsaudio::S_LOAD_RESAMPLE);
+        case ipsaudio::PROG_ENCODE:
+            return c->at3 ? T(ipsaudio::S_LOAD_ENCODE_AT3) : T(ipsaudio::S_LOAD_ENCODE);
+        case ipsaudio::PROG_WRITE: return T(ipsaudio::S_LOAD_WRITE);
+        default: return T(ipsaudio::S_LOAD_OTHER);
+    }
+}
+
+void paint_loading(HDC dc, int W, int H) {
+    LoadCtx* c = g_loadCtx;
+    const int pct = c ? (int)c->pct : 0;
+    RECT all{0, 0, W, H};
+    fill_color(dc, all, kBg);
+    round_box(dc, RECT{0, 0, W, H}, 12, kCard, kLine);
+
+    // spinner: a grey ring with a sweeping accent arc
+    const int cx = 42, cy = 42, r = 13;
+    {
+        HPEN track = CreatePen(PS_SOLID, 4, kTrackBg);
+        HGDIOBJ op = SelectObject(dc, track);
+        HGDIOBJ ob = SelectObject(dc, GetStockObject(NULL_BRUSH));
+        Ellipse(dc, cx - r, cy - r, cx + r, cy + r);
+        SelectObject(dc, op);
+        SelectObject(dc, ob);
+        DeleteObject(track);
+        const double base = (double)(GetTickCount() % 1100) / 1100.0 * 6.283185307179586;
+        POINT pts[17];
+        HPEN pen = CreatePen(PS_SOLID, 4, kAccent);
+        HGDIOBJ op2 = SelectObject(dc, pen);
+        for (int i = 0; i < 17; ++i) {
+            const double a = base + (double)i / 16.0 * 1.9;
+            pts[i].x = cx + (int)(r * std::cos(a));
+            pts[i].y = cy + (int)(r * std::sin(a));
+        }
+        Polyline(dc, pts, 17);
+        SelectObject(dc, op2);
+        DeleteObject(pen);
+    }
+
+    RECT tr{cx + r + 16, 20, W - 20, 44};
+    draw_text(dc, tr, T(ipsaudio::S_LOAD_TITLE), kText, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    if (c && !c->item.empty()) {
+        RECT ir{cx + r + 16, 42, W - 20, 62};
+        draw_text(dc, ir, c->item.c_str(), kMuted,
+                  DT_LEFT | DT_VCENTER | DT_SINGLELINE | DT_END_ELLIPSIS);
+    }
+
+    // progress bar with a gradient fill and a moving highlight
+    const int bx = 24, bw = W - 48, bh = 10, by = H - 54;
+    round_box(dc, RECT{bx, by, bx + bw, by + bh}, 5, kTrackBg, kTrackBg);
+    const int fill = (int)((long long)(bw - 2) * pct / 100);
+    if (fill > 1) {
+        const int tick = (int)(GetTickCount() % 1800);
+        const int sheenX = bx + (int)((long long)(bw + 140) * tick / 1800) - 140;
+        HRGN rgn = CreateRoundRectRgn(bx, by, bx + bw + 1, by + bh + 1, 10, 10);
+        const int saved = SaveDC(dc);
+        SelectClipRgn(dc, rgn);
+        for (int x = 0; x < fill; ++x) {
+            const int sx = bx + x;
+            int t = fill > 1 ? x * 255 / (fill - 1) : 255;
+            COLORREF col = mix_color(kAccent, RGB(0x74, 0xA2, 0xFF), t, 255);
+            int d = -1;
+            if (sx >= sheenX && sx < sheenX + 70) d = sx - sheenX;
+            else if (sx >= sheenX + 70 && sx < sheenX + 140) d = sheenX + 140 - sx;
+            if (d >= 0) col = mix_color(col, RGB(255, 255, 255), d * 95 / 70, 255);
+            RECT colr{bx + x, by + 1, bx + x + 1, by + bh - 1};
+            fill_color(dc, colr, col);
+        }
+        RestoreDC(dc, saved);
+        DeleteObject(rgn);
+    }
+
+    RECT sr{bx, by + 16, bx + bw - 60, by + 38};
+    draw_text(dc, sr, load_stage_text(c), kMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+    wchar_t pctText[16];
+    swprintf(pctText, 16, L"%d%%", pct);
+    RECT prr{bx + bw - 70, by + 16, bx + bw, by + 38};
+    draw_text(dc, prr, pctText, kText, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+}
+
+LRESULT CALLBACK load_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PRINT: {
+            HDC dc = (HDC)wp;
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            paint_loading(dc, rc.right, rc.bottom);
+            return 0;
+        }
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            HDC mem = CreateCompatibleDC(dc);
+            HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            HGDIOBJ old = SelectObject(mem, bmp);
+            paint_loading(mem, rc.right, rc.bottom);
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_TIMER:
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_LOAD_PROGRESS:
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        case WM_NCHITTEST:
+            return HTCAPTION;
+        case WM_LBUTTONDOWN:
+            ReleaseCapture();
+            SendMessageW(hwnd, WM_NCLBUTTONDOWN, HTCAPTION, 0);
+            return 0;
+        default:
+            return DefWindowProcW(hwnd, msg, wp, lp);
+    }
+}
+
+DWORD WINAPI load_thread_proc(LPVOID p) {
+    LoadCtx* c = (LoadCtx*)p;
+    if (c && c->work) c->work();
+    if (c) InterlockedExchange(&c->done, 1);
+    return 0;
+}
+
+// Runs `fn` on a worker thread and keeps the UI alive with a small animated
+// overlay until it finishes.  The progress callback makes the overlay track the
+// real work (WAV decode -> resample -> PS-ADPCM/ATRAC3+ encode -> write).
+void runWithLoading(HWND parent, const std::wstring& item, bool at3,
+                    const std::function<void(ipsaudio::ProgressFn, void*)>& fn) {
+    LoadCtx ctx;
+    ctx.item = item;
+    ctx.at3 = at3;
+    ctx.work = [&fn, &ctx]() { fn(load_progress, &ctx); };
+    {
+        static bool registered = false;
+        if (!registered) {
+            WNDCLASSEXW wc{};
+            wc.cbSize = sizeof(wc);
+            wc.lpfnWndProc = load_proc;
+            wc.hInstance = GetModuleHandleW(nullptr);
+            wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+            wc.lpszClassName = L"IpsLoadingClass";
+            RegisterClassExW(&wc);
+            registered = true;
+        }
+    }
+    const int W = 480, H = 132;
+    RECT pr{0, 0, 0, 0};
+    if (parent) GetWindowRect(parent, &pr);
+    const int px = pr.left + ((pr.right - pr.left) - W) / 2;
+    const int py = pr.top + ((pr.bottom - pr.top) - H) / 2;
+    g_loadCtx = &ctx;
+    ctx.wnd = CreateWindowExW(WS_EX_TOOLWINDOW | WS_EX_TOPMOST, L"IpsLoadingClass", L"",
+                              WS_POPUP, px, py, W, H, parent, nullptr,
+                              GetModuleHandleW(nullptr), nullptr);
+    if (ctx.wnd) {
+        SetTimer(ctx.wnd, 1, 30, nullptr);
+        ShowWindow(ctx.wnd, SW_SHOWNOACTIVATE);
+        UpdateWindow(ctx.wnd);
+    }
+    if (parent) EnableWindow(parent, FALSE);
+    ctx.thread = CreateThread(nullptr, 0, load_thread_proc, &ctx, 0, nullptr);
+    if (!ctx.thread) {
+        ctx.work();   // no thread: degrade to synchronous work
+        ctx.done = 1;
+    }
+    MSG msg;
+    bool quit = false;
+    for (;;) {
+        while (PeekMessageW(&msg, nullptr, 0, 0, PM_REMOVE)) {
+            if (msg.message == WM_QUIT) {
+                PostQuitMessage((int)msg.wParam);
+                quit = true;
+                break;
+            }
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+        if (quit) break;
+        if (InterlockedCompareExchange(&ctx.done, 0, 0) != 0) break;
+        if (ctx.thread) MsgWaitForMultipleObjects(1, &ctx.thread, FALSE, 20, QS_ALLINPUT);
+        else Sleep(20);
+    }
+    if (ctx.thread) {
+        WaitForSingleObject(ctx.thread, 5000);
+        CloseHandle(ctx.thread);
+    }
+    if (ctx.wnd) {
+        KillTimer(ctx.wnd, 1);
+        DestroyWindow(ctx.wnd);
+    }
+    g_loadCtx = nullptr;
+    if (parent) {
+        EnableWindow(parent, TRUE);
+        SetForegroundWindow(parent);
+    }
+}
+
+// ===========================================================================
+// A-B loop editor window (modal)
+// ===========================================================================
+const int kAbIdA = 3001, kAbIdB = 3002, kAbIdPreview = 3003, kAbIdStop = 3004,
+          kAbIdSetA = 3005, kAbIdSetB = 3006, kAbIdReset = 3007, kAbIdClear = 3008,
+          kAbIdOk = 3009, kAbIdCancel = 3010;
+const int kAbIdInfo = 3020, kAbIdHint = 3021, kAbIdMsg = 3022;
+
+struct AbState {
+    HWND wnd = nullptr;
+    HWND parent = nullptr;
+    int kind = KIND_NONE;
+    int seg = 0, idx = 0;
+    int row = -1;
+    std::uint32_t rate = 0;
+    std::int64_t total = 0;   // frames (SND) or samples (BGM)
+    bool has_loop = false;
+    std::int64_t base_a = 0, base_b = 0;
+    std::int64_t a = 0, b = 0;
+    std::int64_t playhead = 0;
+    int drag = 0;   // 0 = none, 1 = A, 2 = B
+    bool syncing = false;
+    bool wave_ok = false;
+    std::uint32_t wave_rate = 0;
+    std::vector<int16_t> wave;   // mono PCM of the effective audio
+    std::wstring item;
+    HWND hwInfo = nullptr, hwWave = nullptr, hwLblA = nullptr, hwLblB = nullptr;
+    HWND hwEditA = nullptr, hwEditB = nullptr;
+    HWND hwBtnPreview = nullptr, hwBtnStop = nullptr, hwBtnSetA = nullptr, hwBtnSetB = nullptr;
+    HWND hwBtnReset = nullptr, hwBtnClear = nullptr, hwBtnOk = nullptr, hwBtnCancel = nullptr;
+    HWND hwHint = nullptr, hwMsg = nullptr;
+    bool previewing = false;
+    bool applied = false;
+    bool msgErr = false;
+};
+
+AbState* g_ab = nullptr;
+bool g_abMsgErr = false;
+std::wstring g_abAutoA, g_abAutoB;   // --abtest: auto-fill + OK
+std::wstring g_abAutoShot;   // --abtest ... --abshot: capture the window before OK
+const wchar_t* kAbWaveClass = L"IpsLoopWaveClass";
+const wchar_t* kAbDlgClass = L"IpsLoopClass";
+HBRUSH g_abBgBrush = nullptr;
+HBRUSH g_abCardBrush = nullptr;
+
+LRESULT CALLBACK ab_wave_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp);
+LRESULT CALLBACK ab_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp);
+
+void ab_register_classes() {
+    static bool registered = false;
+    if (registered) return;
+    registered = true;
+    HINSTANCE hi = GetModuleHandleW(nullptr);
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = ab_wave_proc;
+    wc.hInstance = hi;
+    wc.hCursor = LoadCursorW(nullptr, IDC_HAND);
+    wc.lpszClassName = kAbWaveClass;
+    RegisterClassExW(&wc);
+    WNDCLASSEXW wc2{};
+    wc2.cbSize = sizeof(wc2);
+    wc2.lpfnWndProc = ab_dlg_proc;
+    wc2.hInstance = hi;
+    wc2.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc2.lpszClassName = kAbDlgClass;
+    RegisterClassExW(&wc2);
+    g_abBgBrush = CreateSolidBrush(kBg);
+    g_abCardBrush = CreateSolidBrush(kCard);
+}
+
+int64_t ab_x_to_unit(const AbState* st, int x, int w) {
+    if (!st || w <= 1 || st->total <= 0) return 0;
+    if (x < 0) x = 0;
+    if (x > w - 1) x = w - 1;
+    int64_t u = (int64_t)((long long)x * st->total / w);
+    if (u < 0) u = 0;
+    if (u > st->total - 1) u = st->total - 1;
+    return u;
+}
+
+int ab_unit_to_x(const AbState* st, int64_t u, int w) {
+    if (!st || w <= 1 || st->total <= 0) return 0;
+    if (u < 0) u = 0;
+    if (u > st->total - 1) u = st->total - 1;
+    const int64_t span = st->total > 1 ? st->total - 1 : 1;
+    return (int)((long long)u * (w - 1) / span);
+}
+
+void ab_sync_edits(AbState* st) {
+    if (!st || !st->hwEditA || !st->hwEditB) return;
+    const std::uint32_t rate = st->rate ? st->rate : 44100;
+    std::wstring ta, tb;
+    if (st->kind == KIND_SND) {
+        ta = fmt_time((std::uint32_t)std::max<int64_t>(0, st->a) * 28u, rate);
+        tb = fmt_time((std::uint32_t)std::max<int64_t>(0, st->b) * 28u + 27u, rate);
+    } else {
+        ta = fmt_time((std::uint32_t)std::max<int64_t>(0, st->a), rate);
+        tb = fmt_time((std::uint32_t)std::max<int64_t>(0, st->b), rate);
+    }
+    st->syncing = true;
+    SetWindowTextW(st->hwEditA, ta.c_str());
+    SetWindowTextW(st->hwEditB, tb.c_str());
+    st->syncing = false;
+}
+
+void ab_set_msg(const std::wstring& text, bool err) {
+    if (!g_ab || !g_ab->hwMsg) return;
+    g_ab->msgErr = err;
+    g_abMsgErr = err;
+    SetWindowTextW(g_ab->hwMsg, text.c_str());
+    InvalidateRect(g_ab->hwMsg, nullptr, TRUE);
+}
+
+void ab_wave_range(const AbState* st, size_t* begin, size_t* end) {
+    if (!st) { *begin = *end = 0; return; }
+    const size_t n = st->wave.size();
+    if (n == 0) { *begin = *end = 0; return; }
+    size_t a = 0, b = 0;
+    if (st->kind == KIND_SND) {
+        a = (size_t)std::max<int64_t>(0, st->a) * 28u;
+        b = (size_t)std::max<int64_t>(0, st->b) * 28u + 28u;
+    } else {
+        const int64_t tot = std::max<int64_t>(1, st->total);
+        a = (size_t)((long long)std::max<int64_t>(0, st->a) * (long long)n / tot);
+        b = (size_t)(((long long)std::max<int64_t>(0, st->b) + 1) * (long long)n / tot);
+    }
+    if (a > n) a = n;
+    if (b > n) b = n;
+    if (b <= a) b = std::min(n, a + 1);
+    *begin = a;
+    *end = b;
+}
+
+void ab_wave_paint(HDC dc, int w, int h) {
+    AbState* st = g_ab;
+    RECT all{0, 0, w, h};
+    fill_color(dc, all, RGB(0x11, 0x14, 0x1A));
+    if (!st || w < 4 || h < 4) return;
+    const int top = 8, bot = h - 8;
+    const int mid = (top + bot) / 2;
+    const int amp = (bot - top) / 2;
+    const int xa = ab_unit_to_x(st, st->a, w);
+    const int xb = ab_unit_to_x(st, st->b, w);
+    // centre line
+    {
+        RECT cl{0, mid, w, mid + 1};
+        fill_color(dc, cl, RGB(0x24, 0x2A, 0x36));
+    }
+    // A..B region shading
+    if (xb >= xa) {
+        RECT rg{xa, 0, xb + 1, h};
+        fill_color(dc, rg, RGB(0x1B, 0x26, 0x40));
+    }
+    // waveform
+    const int n = (int)st->wave.size();
+    if (n > 0) {
+        HBRUSH bNormal = CreateSolidBrush(RGB(0x4E, 0x7C, 0xE8));
+        HBRUSH bRegion = CreateSolidBrush(RGB(0xA6, 0xC6, 0xFF));
+        for (int x = 0; x < w; ++x) {
+            size_t i0 = (size_t)((long long)x * n / w);
+            size_t i1 = (size_t)((long long)(x + 1) * n / w);
+            if (i1 <= i0) i1 = i0 + 1;
+            if (i1 > (size_t)n) i1 = n;
+            int mn = 0, mx = 0;
+            const size_t step = (i1 - i0) > 64 ? (i1 - i0) / 64 : 1;
+            for (size_t i = i0; i < i1; i += step) {
+                const int v = st->wave[i];
+                if (v < mn) mn = v;
+                if (v > mx) mx = v;
+            }
+            int y0 = mid - (int)((long long)mx * amp / 32768);
+            int y1 = mid - (int)((long long)mn * amp / 32768);
+            if (y1 < y0) { const int t = y0; y0 = y1; y1 = t; }
+            if (y1 <= y0) y1 = y0 + 1;
+            if (y0 < top) y0 = top;
+            if (y1 > bot) y1 = bot;
+            RECT cr{x, y0, x + 1, y1};
+            FillRect(dc, &cr, (x >= xa && x <= xb) ? bRegion : bNormal);
+        }
+        DeleteObject(bNormal);
+        DeleteObject(bRegion);
+    }
+    // A / B markers and handles
+    auto marker = [&](int x, COLORREF col, const wchar_t* label) {
+        RECT ln{x, 0, x + 2, h};
+        fill_color(dc, ln, col);
+        HBRUSH br = CreateSolidBrush(col);
+        HPEN pen = CreatePen(PS_SOLID, 1, col);
+        HGDIOBJ ob = SelectObject(dc, br);
+        HGDIOBJ op = SelectObject(dc, pen);
+        Ellipse(dc, x - 6, 6, x + 7, 19);
+        SelectObject(dc, ob);
+        SelectObject(dc, op);
+        DeleteObject(br);
+        DeleteObject(pen);
+        RECT lr{x - 5, 6, x + 7, 19};
+        draw_text(dc, lr, label, RGB(0x0E, 0x11, 0x16),
+                  DT_CENTER | DT_VCENTER | DT_SINGLELINE);
+    };
+    marker(xa, RGB(0xFF, 0xD0, 0x6B), L"A");
+    marker(xb, RGB(0x7C, 0xE8, 0xA8), L"B");
+    // playhead
+    if (st->playhead > 0 || st->previewing) {
+        const int xp = ab_unit_to_x(st, st->playhead, w);
+        RECT ph{xp, 0, xp + 1, h};
+        fill_color(dc, ph, RGB(0xFF, 0xFF, 0xFF));
+    }
+    // border
+    frame_color(dc, RECT{0, 0, w, h}, RGB(0x2A, 0x31, 0x3E));
+}
+
+LRESULT CALLBACK ab_wave_proc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
+    AbState* st = g_ab;
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(hwnd, &ps);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            HDC mem = CreateCompatibleDC(dc);
+            HBITMAP bmp = CreateCompatibleBitmap(dc, rc.right, rc.bottom);
+            HGDIOBJ old = SelectObject(mem, bmp);
+            ab_wave_paint(mem, rc.right, rc.bottom);
+            BitBlt(dc, 0, 0, rc.right, rc.bottom, mem, 0, 0, SRCCOPY);
+            SelectObject(mem, old);
+            DeleteObject(bmp);
+            DeleteDC(mem);
+            EndPaint(hwnd, &ps);
+            return 0;
+        }
+        case WM_LBUTTONDOWN: {
+            if (!st) return 0;
+            const int x = GET_X_LPARAM(lp);
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            const int w = rc.right;
+            const int xa = ab_unit_to_x(st, st->a, w);
+            const int xb = ab_unit_to_x(st, st->b, w);
+            const int da = std::abs(x - xa), db = std::abs(x - xb);
+            if (da <= 7 || db <= 7) {
+                st->drag = (da <= db) ? 1 : 2;
+                SetCapture(hwnd);
+            } else {
+                st->playhead = ab_x_to_unit(st, x, w);
+                if (st->previewing && ipsaudio::ao_playing()) {
+                    size_t wa = 0, wb = 0;
+                    ab_wave_range(st, &wa, &wb);
+                    const size_t n = st->wave.size();
+                    size_t pos = 0;
+                    if (n > 0) {
+                        const int64_t tot = std::max<int64_t>(1, st->total);
+                        pos = (size_t)((long long)st->playhead * (long long)n / tot);
+                    }
+                    if (pos >= wa && pos < wb) ipsaudio::ao_seek((uint32_t)pos);
+                }
+            }
+            InvalidateRect(hwnd, nullptr, FALSE);
+            return 0;
+        }
+        case WM_MOUSEMOVE: {
+            if (!st) break;
+            RECT rc;
+            GetClientRect(hwnd, &rc);
+            if (st->drag) {
+                const int x = GET_X_LPARAM(lp);
+                const int64_t u = ab_x_to_unit(st, x, rc.right);
+                if (st->drag == 1) {
+                    st->a = u;
+                    if (st->b < st->a) st->b = st->a;
+                } else {
+                    st->b = u;
+                    if (st->a > st->b) st->a = st->b;
+                }
+                ab_sync_edits(st);
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+            return 0;
+        }
+        case WM_LBUTTONUP:
+            if (st && st->drag) {
+                st->drag = 0;
+                ReleaseCapture();
+            }
+            return 0;
+        case WM_CAPTURECHANGED:
+            if (st) st->drag = 0;
+            return 0;
+        case WM_SETCURSOR: {
+            if (st && LOWORD(lp) == HTCLIENT) {
+                POINT pt;
+                GetCursorPos(&pt);
+                ScreenToClient(hwnd, &pt);
+                RECT rc;
+                GetClientRect(hwnd, &rc);
+                const int xa = ab_unit_to_x(st, st->a, rc.right);
+                const int xb = ab_unit_to_x(st, st->b, rc.right);
+                SetCursor(LoadCursorW(nullptr, (std::abs(pt.x - xa) <= 7 || std::abs(pt.x - xb) <= 7)
+                                                    ? IDC_SIZEWE
+                                                    : IDC_HAND));
+                return TRUE;
+            }
+            break;
+        }
+        default:
+            break;
+    }
+    return DefWindowProcW(hwnd, msg, wp, lp);
+}
+
+int64_t ab_pos_unit(const AbState* st) {
+    if (!st) return 0;
+    if (st->previewing && ipsaudio::ao_playing()) {
+        const std::uint32_t pos = ipsaudio::ao_position();
+        const int64_t n = (int64_t)st->wave.size();
+        if (n > 0) {
+            if (st->kind == KIND_SND && st->wave_rate == st->rate) return (int64_t)pos / 28;
+            const int64_t tot = std::max<int64_t>(1, st->total);
+            int64_t u = (int64_t)pos * tot / n;
+            if (u < 0) u = 0;
+            if (u > tot - 1) u = tot - 1;
+            return u;
+        }
+    }
+    return st->playhead;
+}
+
+void ab_stop_preview(AbState* st) {
+    if (!st) return;
+    st->previewing = false;
+    ipsaudio::ao_stop();
+}
+
+void ab_start_preview(AbState* st) {
+    if (!st) return;
+    ab_stop_preview(st);
+    if (!st->wave_ok || st->wave.empty()) {
+        ab_set_msg(T(ipsaudio::S_AB_NOWAVE), true);
+        return;
+    }
+    ipsaudio::AudioClip clip;
+    clip.pcm = st->wave;
+    clip.rate = st->wave_rate ? st->wave_rate : (st->rate ? st->rate : 44100);
+    clip.channels = 1;
+    clip.frames = st->wave.size();
+    size_t wa = 0, wb = 0;
+    ab_wave_range(st, &wa, &wb);
+    if (wa < wb && wb <= clip.frames) {
+        clip.loop = true;
+        clip.loop_begin = wa;
+        clip.loop_end = wb;
+    }
+    std::string err;
+    if (!ipsaudio::ao_play(clip, &err)) {
+        ab_set_msg(widen(err), true);
+        return;
+    }
+    st->previewing = true;
+    st->playhead = st->a;
+    ab_set_msg(L"", false);
+    if (st->wnd) SetTimer(st->wnd, 1, 60, nullptr);
+}
+
+void ab_apply_from_fields(HWND d) {
+    AbState* st = g_ab;
+    if (!st) return;
+    wchar_t ta[64] = L"", tb[64] = L"";
+    GetWindowTextW(st->hwEditA, ta, 64);
+    GetWindowTextW(st->hwEditB, tb, 64);
+    std::uint32_t sa = 0, sb = 0;
+    if (!parse_span(ta, st->rate, &sa) || !parse_span(tb, st->rate, &sb)) {
+        ab_set_msg(T(ipsaudio::S_ST_LOOP_BAD), true);
+        return;
+    }
+    int64_t ua = 0, ub = 0;
+    if (st->kind == KIND_SND) {
+        ua = (int64_t)sa / 28;
+        ub = (int64_t)sb / 28;
+    } else {
+        ua = (int64_t)sa;
+        ub = (int64_t)sb;
+    }
+    if (ua > ub) {
+        ab_set_msg(T(ipsaudio::S_AB_BAD_ORDER), true);
+        return;
+    }
+    if (st->total <= 0 || ua < 0 || ub >= st->total) {
+        wchar_t m[160];
+        swprintf(m, 160, T(ipsaudio::S_AB_BAD_RANGE), (unsigned)st->total);
+        ab_set_msg(m, true);
+        return;
+    }
+    std::string err;
+    bool ok = false;
+    const std::uint32_t rate = st->rate ? st->rate : 44100;
+    if (st->kind == KIND_SND) {
+        ok = g_ps.set_sample_loop(st->seg, st->idx, ua, ub, &err);
+        if (ok) {
+            st->a = ua;
+            st->b = ub;
+            wchar_t msg[256];
+            swprintf(msg, 256, T(ipsaudio::S_AB_APPLIED),
+                     fmt_time((std::uint32_t)ua * 28u, rate).c_str(),
+                     fmt_time((std::uint32_t)ub * 28u + 27u, rate).c_str());
+            setStatus(msg);
+        }
+    } else {
+        ok = g_bg.set_loop(st->idx, (std::uint32_t)ua, (std::uint32_t)ub, &err);
+        if (ok) {
+            st->a = ua;
+            st->b = ub;
+            wchar_t msg[256];
+            swprintf(msg, 256, T(ipsaudio::S_AB_APPLIED), fmt_time((std::uint32_t)ua, rate).c_str(),
+                     fmt_time((std::uint32_t)ub, rate).c_str());
+            setStatus(msg);
+        }
+    }
+    if (!ok) {
+        ab_set_msg(widen(err), true);
+        return;
+    }
+    g_sel_tab[g_tab] = st->row;
+    fillList(g_top_tab[g_tab], st->row);
+    st->applied = true;
+    DestroyWindow(d);
+}
+
+void ab_clear_loop(HWND d) {
+    AbState* st = g_ab;
+    if (!st || st->kind != KIND_SND) return;
+    ab_stop_preview(st);
+    std::string err;
+    if (!g_ps.set_sample_loop(st->seg, st->idx, -1, -1, &err)) {
+        ab_set_msg(widen(err), true);
+        return;
+    }
+    g_sel_tab[g_tab] = st->row;
+    fillList(g_top_tab[g_tab], st->row);
+    setStatus(T(ipsaudio::S_ST_LOOP_CLEARED));
+    st->applied = true;
+    DestroyWindow(d);
+}
+
+LRESULT CALLBACK ab_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp) {
+    AbState* st = g_ab;
+    switch (msg) {
+        case WM_ERASEBKGND:
+            return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(d, &ps);
+            RECT rc;
+            GetClientRect(d, &rc);
+            fill_color(dc, rc, kBg);
+            EndPaint(d, &ps);
+            return 0;
+        }
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = (HDC)wp;
+            const int id = (int)GetDlgCtrlID((HWND)lp);
+            SetBkMode(dc, TRANSPARENT);
+            if (id == kAbIdMsg && g_abMsgErr) SetTextColor(dc, kRed);
+            else if (id == kAbIdHint || id == kAbIdMsg) SetTextColor(dc, kMuted);
+            else SetTextColor(dc, kText);
+            return (LRESULT)(g_abBgBrush ? g_abBgBrush : GetStockObject(NULL_BRUSH));
+        }
+        case WM_CTLCOLOREDIT: {
+            HDC dc = (HDC)wp;
+            SetBkColor(dc, kCard);
+            SetTextColor(dc, kText);
+            return (LRESULT)(g_abCardBrush ? g_abCardBrush : GetStockObject(WHITE_BRUSH));
+        }
+        case WM_DRAWITEM:
+            paint_button((const DRAWITEMSTRUCT*)lp);
+            return TRUE;
+        case WM_COMMAND: {
+            if (!st) break;
+            const int id = LOWORD(wp);
+            const int code = HIWORD(wp);
+            if (id == IDCANCEL || id == IDOK) {
+                DestroyWindow(d);
+                return 0;
+            }
+            if (id == kAbIdA || id == kAbIdB) {
+                if (code == EN_CHANGE && !st->syncing) {
+                    wchar_t ta[64] = L"", tb[64] = L"";
+                    GetWindowTextW(st->hwEditA, ta, 64);
+                    GetWindowTextW(st->hwEditB, tb, 64);
+                    std::uint32_t sa = 0, sb = 0;
+                    if (parse_span(ta, st->rate, &sa) && parse_span(tb, st->rate, &sb)) {
+                        int64_t ua = st->kind == KIND_SND ? (int64_t)sa / 28 : (int64_t)sa;
+                        int64_t ub = st->kind == KIND_SND ? (int64_t)sb / 28 : (int64_t)sb;
+                        if (ua >= 0 && ub >= 0 && ua < st->total && ub < st->total && ua <= ub) {
+                            st->a = ua;
+                            st->b = ub;
+                            if (st->hwWave) InvalidateRect(st->hwWave, nullptr, FALSE);
+                        }
+                    }
+                }
+                return 0;
+            }
+            switch (id) {
+                case kAbIdPreview:
+                    ab_start_preview(st);
+                    return 0;
+                case kAbIdStop:
+                    ab_stop_preview(st);
+                    return 0;
+                case kAbIdSetA: {
+                    const int64_t v = std::max<int64_t>(0, std::min<int64_t>(st->total - 1, ab_pos_unit(st)));
+                    st->a = v;
+                    if (st->b < st->a) st->b = st->a;
+                    ab_sync_edits(st);
+                    if (st->hwWave) InvalidateRect(st->hwWave, nullptr, FALSE);
+                    return 0;
+                }
+                case kAbIdSetB: {
+                    const int64_t v = std::max<int64_t>(0, std::min<int64_t>(st->total - 1, ab_pos_unit(st)));
+                    st->b = v;
+                    if (st->a > st->b) st->a = st->b;
+                    ab_sync_edits(st);
+                    if (st->hwWave) InvalidateRect(st->hwWave, nullptr, FALSE);
+                    return 0;
+                }
+                case kAbIdReset:
+                    st->a = st->base_a;
+                    st->b = st->base_b;
+                    ab_sync_edits(st);
+                    if (st->hwWave) InvalidateRect(st->hwWave, nullptr, FALSE);
+                    ab_set_msg(L"", false);
+                    return 0;
+                case kAbIdClear:
+                    ab_clear_loop(d);
+                    return 0;
+                case kAbIdOk:
+                    ab_apply_from_fields(d);
+                    return 0;
+                case kAbIdCancel:
+                    DestroyWindow(d);
+                    return 0;
+                default:
+                    break;
+            }
+            break;
+        }
+        case WM_TIMER: {
+            if (!st) return 0;
+            if (wp == 1) {
+                if (st->previewing) {
+                    if (!ipsaudio::ao_playing()) {
+                        st->previewing = false;
+                        KillTimer(d, 1);
+                    } else {
+                        st->playhead = ab_pos_unit(st);
+                    }
+                    if (st->hwWave) InvalidateRect(st->hwWave, nullptr, FALSE);
+                }
+                return 0;
+            }
+            if (wp == 9) {
+                KillTimer(d, 9);
+                if (!g_abAutoShot.empty()) {
+                    Sleep(40);
+                    saveShot(d, g_abAutoShot.c_str());
+                    g_abAutoShot.clear();
+                }
+                SetWindowTextW(st->hwEditA, g_abAutoA.c_str());
+                SetWindowTextW(st->hwEditB, g_abAutoB.c_str());
+                SendMessageW(d, WM_COMMAND, MAKEWPARAM(kAbIdOk, BN_CLICKED), (LPARAM)st->hwBtnOk);
+                return 0;
+            }
+            break;
+        }
+        case WM_CLOSE:
+            DestroyWindow(d);
+            return 0;
+        case WM_DESTROY:
+            if (st) {
+                if (st->previewing) {
+                    st->previewing = false;
+                    ipsaudio::ao_stop();
+                }
+                if (st->wnd) KillTimer(st->wnd, 1);
+            }
+            return 0;
+        default:
+            break;
+    }
+    return DefWindowProcW(d, msg, wp, lp);
+}
+
+// Opens the modal A-B loop editor for the selected row and applies the result
+// straight to the core (staged in memory; "Apply and save" writes it to disk).
+bool openLoopDialog(HWND parent, int r) {
+    if (r < 0 || r >= (int)g_rows.size()) return false;
+    if (g_kind != KIND_SND && g_kind != KIND_BGM) return false;
+    AbState st;
+    st.parent = parent;
+    st.kind = g_kind;
+    st.row = r;
+    st.item = default_export_stem(g_kind, r);
+    if (st.item.empty()) {
+        if (g_kind == KIND_SND)
+            st.item = widen(ipsaudio::snd_sample_label(g_rows[r].first, g_rows[r].second, 3));
+        else
+            st.item = L"BGM";
+    }
+    if (g_kind == KIND_SND) {
+        st.seg = g_rows[r].first;
+        st.idx = g_rows[r].second;
+        const Sample* sp = g_ps.find(st.seg, st.idx);
+        if (!sp) return false;
+        st.rate = snd_eff_rate(*sp);
+        st.total = (std::int64_t)(snd_eff_bytes(*sp) / 16);
+        const EffLoop lp = snd_eff_loop(*sp);
+        if (lp.has) {
+            st.has_loop = true;
+            st.base_a = lp.sf;
+            st.base_b = lp.ef;
+        } else {
+            st.has_loop = false;
+            st.base_a = 0;
+            st.base_b = st.total > 0 ? st.total - 1 : 0;
+        }
+        std::vector<uint8_t> frames;
+        if (g_ps.staged(st.seg, st.idx))
+            frames = g_ps.over[{st.seg, st.idx}];
+        else
+            frames = g_ps.frames(*sp);
+        st.wave = Pspsnd::decode(frames.data(), frames.size());
+        st.wave_rate = st.rate;
+        st.wave_ok = !st.wave.empty();
+    } else {
+        st.idx = g_rows[r].first;
+        const ipsaudio::BgmTrack* t = g_bg.track(st.idx);
+        if (!t) return false;
+        st.rate = t->rate;
+        st.total = (std::int64_t)t->total_samples;
+        if (t->has_smpl) {
+            st.has_loop = true;
+            st.base_a = (std::int64_t)t->music_loop_start();
+            st.base_b = (std::int64_t)t->music_loop_end();
+        } else {
+            st.has_loop = false;
+            st.base_a = 0;
+            st.base_b = st.total > 0 ? st.total - 1 : 0;
+        }
+        const ipsaudio::Psbgm::Decoder dec = ensureDecoder(parent, false);
+        if (dec.ok()) {
+            std::string err;
+            const std::wstring wav = scratch_path(L"ipsaudio_wave.wav");
+            bool ok = false;
+            runWithLoading(parent, st.item, false, [&](ipsaudio::ProgressFn prog, void* ctx) {
+                if (prog) prog(5, PROG_WAVE, ctx);
+                ok = g_bg.decode_wav(st.idx, dec, narrow(wav), &err);
+                if (prog) prog(100, PROG_WAVE, ctx);
+            });
+            ipsaudio::AudioClip clip;
+            if (ok && load_wav16(wav, &clip, &err) && clip.channels > 0 && !clip.pcm.empty()) {
+                const size_t fr = clip.pcm.size() / clip.channels;
+                st.wave.resize(fr);
+                for (size_t i = 0; i < fr; ++i) {
+                    int s = 0;
+                    for (size_t c = 0; c < clip.channels; ++c) s += clip.pcm[i * clip.channels + c];
+                    st.wave[i] = (int16_t)(s / (int)clip.channels);
+                }
+                st.wave_rate = clip.rate;
+                st.wave_ok = !st.wave.empty();
+            }
+            DeleteFileW(wav.c_str());
+        }
+    }
+    if (st.base_b < st.base_a) st.base_b = st.base_a;
+    st.a = st.base_a;
+    st.b = st.base_b;
+
+    ab_register_classes();
+    g_ab = &st;
+    const int W = 880, CH = 530;
+    const DWORD dlgStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+    RECT wr{0, 0, W, CH};
+    AdjustWindowRectEx(&wr, dlgStyle, FALSE, WS_EX_DLGMODALFRAME);
+    const int outerW = wr.right - wr.left, outerH = wr.bottom - wr.top;
+    RECT pr{0, 0, 0, 0};
+    GetWindowRect(parent, &pr);
+    const int px = pr.left + ((pr.right - pr.left) - outerW) / 2;
+    const int py = pr.top + ((pr.bottom - pr.top) - outerH) / 2;
+    HWND d = CreateWindowExW(WS_EX_DLGMODALFRAME, kAbDlgClass, T(ipsaudio::S_AB_TITLE), dlgStyle,
+                             px, py, outerW, outerH, parent, nullptr, GetModuleHandleW(nullptr),
+                             nullptr);
+    if (!d) {
+        g_ab = nullptr;
+        return false;
+    }
+    st.wnd = d;
+    const HINSTANCE hi = GetModuleHandleW(nullptr);
+    auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, int y, int w,
+                  int h) -> HWND {
+        return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, d,
+                               (HMENU)(INT_PTR)id, hi, nullptr);
+    };
+    const DWORD btnStyle = WS_TABSTOP | BS_OWNERDRAW;
+    const DWORD editStyle = WS_TABSTOP | ES_AUTOHSCROLL;
+    st.hwInfo = mk(L"STATIC", L"", SS_LEFT | SS_CENTERIMAGE, kAbIdInfo, 18, 10, W - 36, 24);
+    st.hwWave = mk(kAbWaveClass, L"", 0, 0, 18, 40, W - 36, 250);
+    st.hwLblA = mk(L"STATIC", T(ipsaudio::S_AB_A), SS_LEFT, 0, 18, 300, 160, 20);
+    st.hwEditA = mk(L"EDIT", L"", editStyle, kAbIdA, 18, 322, 170, 26);
+    st.hwLblB = mk(L"STATIC", T(ipsaudio::S_AB_B), SS_LEFT, 0, 210, 300, 160, 20);
+    st.hwEditB = mk(L"EDIT", L"", editStyle, kAbIdB, 210, 322, 170, 26);
+    st.hwBtnPreview = mk(L"BUTTON", T(ipsaudio::S_AB_PREVIEW), btnStyle, kAbIdPreview, 18, 362, 150, 32);
+    st.hwBtnStop = mk(L"BUTTON", T(ipsaudio::S_AB_STOP), btnStyle, kAbIdStop, 176, 362, 84, 32);
+    st.hwBtnSetA = mk(L"BUTTON", T(ipsaudio::S_AB_SET_A), btnStyle, kAbIdSetA, 270, 362, 150, 32);
+    st.hwBtnSetB = mk(L"BUTTON", T(ipsaudio::S_AB_SET_B), btnStyle, kAbIdSetB, 428, 362, 150, 32);
+    st.hwBtnReset = mk(L"BUTTON", T(ipsaudio::S_AB_RESET), btnStyle, kAbIdReset, 586, 362, 96, 32);
+    st.hwBtnClear = mk(L"BUTTON", T(ipsaudio::S_AB_CLEAR), btnStyle, kAbIdClear, 690, 362, 172, 32);
+    st.hwHint = mk(L"STATIC", T(ipsaudio::S_AB_HINT), SS_LEFT, kAbIdHint, 18, 404, W - 36, 44);
+    st.hwMsg = mk(L"STATIC", L"", SS_LEFT, kAbIdMsg, 18, 456, W - 36, 22);
+    st.hwBtnOk = mk(L"BUTTON", T(ipsaudio::S_AB_OK), btnStyle, kAbIdOk, W - 252, 484, 110, 36);
+    st.hwBtnCancel = mk(L"BUTTON", T(ipsaudio::S_AB_CANCEL), btnStyle, kAbIdCancel, W - 132, 484, 110, 36);
+    ipsaudio::ui_font_apply(d);
+    {
+        const std::uint32_t tot_samples = st.kind == KIND_SND
+                                              ? (std::uint32_t)(st.total * 28)
+                                              : (std::uint32_t)st.total;
+        wchar_t info[400];
+        swprintf(info, 400, T(ipsaudio::S_AB_INFO), st.item.c_str(), (unsigned)st.rate,
+                 (unsigned)tot_samples,
+                 fmt_secs(tot_samples, st.rate ? st.rate : 44100).c_str());
+        SetWindowTextW(st.hwInfo, info);
+    }
+    if (st.kind != KIND_SND) ShowWindow(st.hwBtnClear, SW_HIDE);
+    ab_sync_edits(&st);
+    if (!st.has_loop) {
+        wchar_t m[200];
+        if (st.kind == KIND_SND)
+            swprintf(m, 200, T(ipsaudio::S_AB_NO_LOOP_SND), (unsigned)(st.total * 28));
+        else
+            swprintf(m, 200, L"%ls", T(ipsaudio::S_AB_NO_LOOP));
+        ab_set_msg(m, false);
+    }
+    if (!st.wave_ok) ab_set_msg(T(ipsaudio::S_AB_NOWAVE), false);
+    EnableWindow(parent, FALSE);
+    if (!g_abAutoShot.empty())
+        SetTimer(d, 9, 320, nullptr);
+    else if (!g_abAutoA.empty())
+        SetTimer(d, 9, 120, nullptr);
+
+    MSG msg;
+    while (IsWindow(d)) {
+        if (!GetMessageW(&msg, nullptr, 0, 0)) break;
+        if (!IsDialogMessageW(d, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (IsWindow(d)) DestroyWindow(d);
+    g_ab = nullptr;
+    if (parent) {
+        EnableWindow(parent, TRUE);
+        SetActiveWindow(parent);
+        SetForegroundWindow(parent);
+    }
+    return st.applied;
 }
 
 // PSPSND: export the selected sample to a 16-bit PCM WAV.  Shared by the
@@ -2523,20 +3513,25 @@ void doReplace(HWND hwnd) {
         const ipsaudio::BgmTrack* before = g_bg.track(idx);
         const size_t old_size = before ? before->size : 0;
         const std::wstring picked(file);
+        const std::wstring item = default_export_stem(KIND_BGM, r);
         if (ends_with_ci(picked, L".wav")) {
             // A plain WAV has to be resampled to the track rate and encoded with
-            // at3tool, because ATRAC3+ has no free encoder.
+            // at3tool, because ATRAC3+ has no free encoder.  Encoding takes seconds
+            // on long tracks, so it runs under the loading overlay.
             const ipsaudio::Psbgm::Decoder enc = ensureEncoder(hwnd, true);
             if (!enc.ok()) return;
-            const std::uint32_t rate = before && before->rate ? before->rate : 44100;
-            std::int64_t ls = -1, le = -1;
-            std::uint32_t tmp = 0;
-            wchar_t buf[64] = L"";
-            GetWindowTextW(g_loopStartEdit, buf, 64);
-            if (parse_span(buf, rate, &tmp)) ls = (std::int64_t)tmp;
-            GetWindowTextW(g_loopEndEdit, buf, 64);
-            if (parse_span(buf, rate, &tmp)) le = (std::int64_t)tmp;
-            if (!g_bg.replace_from_wav(idx, narrow(picked), enc.path, ls, le, &err)) {
+            // The old loop points are carried over and scaled onto the new audio.
+            const std::int64_t ls =
+                (before && before->has_smpl) ? (std::int64_t)before->music_loop_start() : -1;
+            const std::int64_t le =
+                (before && before->has_smpl) ? (std::int64_t)before->music_loop_end() : -1;
+            const std::uint32_t old_total = before ? before->total_samples : 0u;
+            bool ok = false;
+            runWithLoading(hwnd, item, true, [&](ipsaudio::ProgressFn prog, void* ctx) {
+                ok = g_bg.replace_from_wav(idx, narrow(picked), enc.path, ls, le, &err, old_total,
+                                           prog, ctx);
+            });
+            if (!ok) {
                 MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
                 return;
             }
@@ -2548,7 +3543,11 @@ void doReplace(HWND hwnd) {
             setStatus(st2);
             return;
         }
-        if (!g_bg.replace(idx, narrow(file), &err)) {
+        bool ok = false;
+        runWithLoading(hwnd, item, true, [&](ipsaudio::ProgressFn, void*) {
+            ok = g_bg.replace(idx, narrow(file), &err);
+        });
+        if (!ok) {
             MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
             return;
         }
@@ -2574,17 +3573,22 @@ void doReplace(HWND hwnd) {
         MessageBoxW(hwnd, rerr.c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
         return;
     }
+    const int seg = g_rows[r].first;
+    const int idx = g_rows[r].second;
+    const std::wstring item = default_export_stem(KIND_SND, r);
     ipsaudio::StageInfo si;
-    if (!g_ps.stage_wav(g_rows[r].first, g_rows[r].second, narrow(file), &si, &err, false,
-                        custom_rate)) {
+    bool ok = false;
+    runWithLoading(hwnd, item, false, [&](ipsaudio::ProgressFn prog, void* ctx) {
+        ok = g_ps.stage_wav(seg, idx, narrow(file), &si, &err, false, custom_rate, prog, ctx);
+    });
+    if (!ok) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
         return;
     }
     fillList(ListView_GetTopIndex(g_list), r);
     wchar_t st[700];
-    swprintf(st, 700, T(ipsaudio::S_ST_STAGED_ONE), g_rows[r].first, g_rows[r].second, si.src_rate,
-             si.src_channels, si.src_bits, si.dst_rate, si.src_frames, si.dst_frames, si.raw_bytes,
-             si.old_bytes);
+    swprintf(st, 700, T(ipsaudio::S_ST_STAGED_ONE), seg, idx, si.src_rate, si.src_channels,
+             si.src_bits, si.dst_rate, si.src_frames, si.dst_frames, si.raw_bytes, si.old_bytes);
     setStatus(st);
 }
 
@@ -2632,15 +3636,12 @@ void doAppend(HWND hwnd) {
     if (g_kind == KIND_BGM) {
         const ipsaudio::Psbgm::Decoder enc = ensureEncoder(hwnd, true);
         if (!enc.ok()) return;
-        std::int64_t ls = -1, le = -1;
-        if (rate) {
-            std::size_t a = 0, b = 0;
-            if (read_loop_edits(rate, &a, &b)) {
-                ls = (std::int64_t)a;
-                le = (std::int64_t)b;
-            }
-        }
-        if (!g_bg.append_track(narrow(file), rate, ls, le, enc.path, &err)) {
+        const std::wstring item = default_export_stem(KIND_BGM, r);
+        bool ok = false;
+        runWithLoading(hwnd, item, true, [&](ipsaudio::ProgressFn prog, void* ctx) {
+            ok = g_bg.append_track(narrow(file), rate, -1, -1, enc.path, &err, prog, ctx);
+        });
+        if (!ok) {
             MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_APPENDFAIL), MB_ICONERROR);
             return;
         }
@@ -2656,15 +3657,12 @@ void doAppend(HWND hwnd) {
     }
 
     const int seg = g_rows[r].first;
-    std::int64_t ls = -1, le = -1;
-    if (rate) {
-        std::size_t a = 0, b = 0;
-        if (read_loop_edits(rate, &a, &b)) {
-            ls = (std::int64_t)a;
-            le = (std::int64_t)b;
-        }
-    }
-    if (!g_ps.append_sample(seg, narrow(file), rate, ls, le, &err)) {
+    const std::wstring item = default_export_stem(KIND_SND, r);
+    bool ok = false;
+    runWithLoading(hwnd, item, false, [&](ipsaudio::ProgressFn prog, void* ctx) {
+        ok = g_ps.append_sample(seg, narrow(file), rate, -1, -1, &err, prog, ctx);
+    });
+    if (!ok) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_APPENDFAIL), MB_ICONERROR);
         return;
     }
@@ -2692,85 +3690,6 @@ void doSaveNote(HWND hwnd) {
     fillList(ListView_GetTopIndex(g_list), selRow());
     setStatus(st);
 }
-
-void doSaveLoop(HWND hwnd) {
-    flushNote();
-    const int r = selRow();
-    if (r < 0 || r >= (int)g_rows.size() || g_kind == KIND_NONE) return;
-    wchar_t sbuf[32] = L"", ebuf[32] = L"";
-    GetWindowTextW(g_loopStartEdit, sbuf, 32);
-    GetWindowTextW(g_loopEndEdit, ebuf, 32);
-    std::string err;
-
-    if (g_kind == KIND_BGM) {
-        const int idx = g_rows[r].first;
-        const ipsaudio::BgmTrack* t = g_bg.track(idx);
-        if (!t || !t->has_smpl) {
-            MessageBoxW(hwnd, T(ipsaudio::S_TITLE_LOOPFAIL), T(ipsaudio::S_TITLE_BGMFAIL),
-                        MB_ICONERROR);
-            return;
-        }
-        std::uint32_t ps = 0, pe = 0;
-        if (!parse_span(sbuf, t->rate, &ps) || !parse_span(ebuf, t->rate, &pe)) {
-            MessageBoxW(hwnd, T(ipsaudio::S_LOOP_HINT), T(ipsaudio::S_TITLE_LOOPFAIL),
-                        MB_ICONERROR);
-            return;
-        }
-        if (ps > pe || pe >= t->total_samples) {
-            wchar_t msg[400];
-            swprintf(msg, 400, T(ipsaudio::S_ST_LOOP_BAD), (int)t->total_samples);
-            MessageBoxW(hwnd, msg, T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
-            return;
-        }
-        if (!g_bg.set_loop(idx, ps, pe, &err)) {
-            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
-            return;
-        }
-        fillList(ListView_GetTopIndex(g_list), r);
-        wchar_t st[300];
-        const std::wstring s1 = fmt_time(ps, t->rate);
-        const std::wstring s2 = fmt_time(pe, t->rate);
-        swprintf(st, 300, T(ipsaudio::S_ST_LOOP_TIME), s1.c_str(), s2.c_str());
-        setStatus(st);
-        return;
-    }
-
-    // PSPSND: loop points live in the PS-ADPCM frame flags (0x06 start / 0x03 end).
-    const Sample* s = g_ps.find(g_rows[r].first, g_rows[r].second);
-    if (!s) return;
-    if (sbuf[0] == 0 && ebuf[0] == 0) {
-        if (!g_ps.set_sample_loop(s->seg, s->index, -1, -1, &err)) {
-            MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
-            return;
-        }
-        fillList(ListView_GetTopIndex(g_list), r);
-        setStatus(T(ipsaudio::S_ST_LOOP_CLEARED));
-        return;
-    }
-    std::uint32_t ps = 0, pe = 0;
-    if (!parse_span(sbuf, s->rate, &ps) || !parse_span(ebuf, s->rate, &pe)) {
-        MessageBoxW(hwnd, T(ipsaudio::S_LOOP_HINT), T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
-        return;
-    }
-    const long long total = (long long)s->frames() * 28;
-    if (ps > pe || (long long)pe >= total) {
-        wchar_t msg[400];
-        swprintf(msg, 400, T(ipsaudio::S_ST_LOOP_BAD), (int)total);
-        MessageBoxW(hwnd, msg, T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
-        return;
-    }
-    if (!g_ps.set_sample_loop(s->seg, s->index, (int64_t)(ps / 28), (int64_t)(pe / 28), &err)) {
-        MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_LOOPFAIL), MB_ICONERROR);
-        return;
-    }
-    fillList(ListView_GetTopIndex(g_list), r);
-    wchar_t st[300];
-    const std::wstring s1 = fmt_time(ps, s->rate);
-    const std::wstring s2 = fmt_time(pe, s->rate);
-    swprintf(st, 300, T(ipsaudio::S_ST_LOOP_TIME), s1.c_str(), s2.c_str());
-    setStatus(st);
-}
-
 
 // "Apply" validates the staged edits and paints them green; nothing is written
 // and the container is left untouched - the index is rebuilt only by "Save".
@@ -2824,12 +3743,17 @@ void doSave(HWND hwnd) {
     PlaySoundW(nullptr, nullptr, 0);
     bool ok = false;
     size_t bytes = 0;
-    if (bgm) {
-        ok = g_bg.commit(narrow(file), &err);
-        bytes = g_bg.bytes().size();
-    } else {
-        ok = g_ps.commit(narrow(file), &bytes, &err);
-    }
+    const std::wstring outName(file);
+    runWithLoading(hwnd, outName, bgm, [&](ipsaudio::ProgressFn prog, void* ctx) {
+        if (bgm) {
+            if (prog) prog(10, ipsaudio::PROG_WRITE, ctx);
+            ok = g_bg.commit(narrow(file), &err);
+            if (prog) prog(100, ipsaudio::PROG_WRITE, ctx);
+            bytes = g_bg.bytes().size();
+        } else {
+            ok = g_ps.commit(narrow(file), &bytes, &err, prog, ctx);
+        }
+    });
     if (!ok) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_APPLYFAIL), MB_ICONERROR);
         fillList(ListView_GetTopIndex(g_list), selRow());
@@ -2911,7 +3835,7 @@ void applyKindLabels(HWND hwnd) {
     label(1013, ipsaudio::S_SAVE_EXPORT);
     label(1014, ipsaudio::S_APPEND);
     label(1021, ipsaudio::S_NOTE_SAVE);
-    label(1025, ipsaudio::S_LOOP_SAVE);
+    label(1025, ipsaudio::S_AB_EDIT);
 
     // Buttons: every page offers open/play/stop/export-WAV/log; the container
     // pages additionally get the container-native export, replace, append,
@@ -2939,13 +3863,17 @@ void applyKindLabels(HWND hwnd) {
         ShowWindow(g_loopChk, containers ? SW_SHOW : SW_HIDE);
     }
     if (g_loopModeChk) {
+        // The A-B marks are edited in their own window now; the old inline
+        // "loop-point mode" toggle has no meaning on the main page.
         SetWindowTextW(g_loopModeChk, T(ipsaudio::S_LOOP_MODE));
-        ShowWindow(g_loopModeChk, containers ? SW_SHOW : SW_HIDE);
+        ShowWindow(g_loopModeChk, SW_HIDE);
     }
     for (HWND w : {g_noteLabel, g_noteEdit, GetDlgItem(hwnd, 1021), g_loopInfo,
-                   GetDlgItem(hwnd, 1025), g_loopStartLabel, g_loopEndLabel,
-                   g_loopStartEdit, g_loopEndEdit}) {
+                   GetDlgItem(hwnd, 1025)}) {
         if (w) ShowWindow(w, containers ? SW_SHOW : SW_HIDE);
+    }
+    for (HWND w : {g_loopStartLabel, g_loopEndLabel, g_loopStartEdit, g_loopEndEdit}) {
+        if (w) ShowWindow(w, SW_HIDE);
     }
     for (HWND w : {g_rateLabel, g_rateEdit}) {
         if (w) ShowWindow(w, containers ? SW_SHOW : SW_HIDE);
@@ -3085,9 +4013,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             SendMessageW(g_rateModeCombo, CB_SETCURSEL, 0, 0);
             g_loopStartEdit = makeEdit(hwnd, 1023);
             g_loopEndEdit = makeEdit(hwnd, 1024);
-            makeButton(hwnd, 1025, T(ipsaudio::S_LOOP_SAVE));
+            makeButton(hwnd, 1025, T(ipsaudio::S_AB_EDIT));
             for (HWND w : {g_loopStartLabel, g_loopEndLabel, g_loopStartEdit, g_loopEndEdit,
-                           GetDlgItem(hwnd, 1025)}) {
+                           g_loopModeChk, GetDlgItem(hwnd, 1025)}) {
                 if (w) ShowWindow(w, SW_HIDE);
             }
             // Digits only in the loop fields.
@@ -3211,7 +4139,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case 1010: doApply(hwnd); break;
                 case 1011: doRevert(hwnd); break;
                 case 1021: doSaveNote(hwnd); break;
-                case 1025: doSaveLoop(hwnd); break;
+                case 1025: openLoopDialog(hwnd, selRow()); break;
                 case 1027:
                     g_loopPlay = SendMessageW(g_loopChk, BM_GETCHECK, 0, 0) == BST_CHECKED;
                     logf("gui: loop play = %d", (int)g_loopPlay);
@@ -3366,51 +4294,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             }
             break;
         case WM_APP + 10: {
-            const std::uint32_t rate = g_seekRate ? g_seekRate : 44100;
             if (wp == 1) {
                 const std::uint32_t frame = (std::uint32_t)lp;
                 ipsaudio::ao_seek(frame);
                 g_seekPos = frame;
                 updateTimeLabel();
-                if (g_seek) InvalidateRect(g_seek, nullptr, FALSE);
-            } else if (wp == 2) {
-                g_hasA = true;
-                g_hasB = false;
-                pushLoopEdgesToEdits();
-                wchar_t st[256];
-                swprintf(st, 256, T(ipsaudio::S_ST_LOOP_A), fmt_time((std::uint32_t)g_loopA, rate).c_str());
-                setStatus(st);
-                if (g_seek) InvalidateRect(g_seek, nullptr, FALSE);
-            } else if (wp == 4) {
-                // Arrow keys on the seek bar nudge the last loop edge by frames.
-                if (!g_hasA) return 0;
-                long long v = (long long)(g_hasB ? g_loopB : g_loopA) + (long long)lp;
-                const long long lim = (long long)g_seekTotal;
-                if (v < 0) v = 0;
-                if (lim > 0 && v >= lim) v = lim - 1;
-                if (g_hasB)
-                    g_loopB = (std::size_t)v;
-                else
-                    g_loopA = (std::size_t)v;
-                if (g_hasB && g_loopB < g_loopA) {
-                    const std::size_t t = g_loopA;
-                    g_loopA = g_loopB;
-                    g_loopB = t;
-                }
-                pushLoopEdgesToEdits();
-                wchar_t st[256];
-                swprintf(st, 256, T(ipsaudio::S_ST_LOOP_B),
-                         fmt_time((std::uint32_t)g_loopA, rate).c_str(),
-                         fmt_time((std::uint32_t)g_loopB, rate).c_str());
-                setStatus(st);
-                if (g_seek) InvalidateRect(g_seek, nullptr, FALSE);
-            } else if (wp == 3) {
-                g_hasB = true;
-                pushLoopEdgesToEdits();
-                wchar_t st[256];
-                swprintf(st, 256, T(ipsaudio::S_ST_LOOP_B), fmt_time((std::uint32_t)g_loopA, rate).c_str(),
-                         fmt_time((std::uint32_t)g_loopB, rate).c_str());
-                setStatus(st);
                 if (g_seek) InvalidateRect(g_seek, nullptr, FALSE);
             }
             return 0;
@@ -3573,12 +4461,13 @@ void dumpUi(const wchar_t* file) {
     for (int r = 0; r < 4 && r < (int)g_rows.size(); ++r) printRow(r);
     // Also show the first row that actually carries loop points, if any, because the
     // interesting values (0x06/0x03 markers) are not on the first page of the list.
-    const int loopCol = (g_kind == KIND_BGM) ? 4 : 6;
+    const int loopCol = (g_kind == KIND_BGM) ? 5 : 7;
     for (int r = 4; r < (int)g_rows.size(); ++r) {
         wchar_t buf[256] = L"";
         ListView_GetItemText(g_list, r, loopCol, buf, 256);
         if (buf[0] && wcscmp(buf, L"-") != 0) {
             printRow(r);
+            std::printf("looprow %d\n", r);
             selectRow(r);
             updateEditors(true);
             break;
@@ -3699,38 +4588,99 @@ void runRateProbe(HWND hwnd) {
 }
 
 bool saveShot(HWND hwnd, const wchar_t* path) {
-    RECT rc;
-    GetClientRect(hwnd, &rc);
-    int w = rc.right, h = rc.bottom;
-    if (w <= 0 || h <= 0) return false;
-    HDC dc = GetDC(hwnd);
-    HDC mem = CreateCompatibleDC(dc);
-    HBITMAP bmp = CreateCompatibleBitmap(dc, w, h);
-    HGDIOBJ old = SelectObject(mem, bmp);
-    bool ok = PrintWindow(hwnd, mem, 2) != FALSE;
-    if (!ok) ok = BitBlt(mem, 0, 0, w, h, dc, 0, 0, SRCCOPY) != FALSE;
-    SelectObject(mem, old);
-    BITMAPINFO bi{};
-    bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
-    bi.bmiHeader.biWidth = w;
-    bi.bmiHeader.biHeight = -h;
-    bi.bmiHeader.biPlanes = 1;
-    bi.bmiHeader.biBitCount = 24;
-    std::vector<uint8_t> px((size_t)w * h * 3);
-    GetDIBits(mem, bmp, 0, h, px.data(), &bi, DIB_RGB_COLORS);
-    DeleteObject(bmp);
-    DeleteDC(mem);
-    ReleaseDC(hwnd, dc);
+    RECT wrc, crc;
+    GetWindowRect(hwnd, &wrc);
+    GetClientRect(hwnd, &crc);
+    POINT org{0, 0};
+    ClientToScreen(hwnd, &org);
+    const int ox = org.x - wrc.left, oy = org.y - wrc.top;
+    const int ww = wrc.right - wrc.left, wh = wrc.bottom - wrc.top;
+    const int w = crc.right, h = crc.bottom;
+    if (ww <= 0 || wh <= 0 || w <= 0 || h <= 0) return false;
+    auto capture = [&](int bw, int bh, std::vector<uint8_t>& px) {
+        px.assign((size_t)bw * bh * 3, 0);
+        HDC dc = GetDC(hwnd);
+        HDC mem = CreateCompatibleDC(dc);
+        HBITMAP bmp = CreateCompatibleBitmap(dc, bw, bh);
+        if (!bmp) {
+            DeleteDC(mem);
+            ReleaseDC(hwnd, dc);
+            return false;
+        }
+        HGDIOBJ old = SelectObject(mem, bmp);
+        if (!PrintWindow(hwnd, mem, 2)) BitBlt(mem, 0, 0, bw, bh, dc, 0, 0, SRCCOPY);
+        BITMAPINFO bi{};
+        bi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bi.bmiHeader.biWidth = bw;
+        bi.bmiHeader.biHeight = -bh;
+        bi.bmiHeader.biPlanes = 1;
+        bi.bmiHeader.biBitCount = 24;
+        bi.bmiHeader.biCompression = BI_RGB;
+        void* bits = nullptr;
+        HDC md = CreateCompatibleDC(mem);
+        HBITMAP dib = CreateDIBSection(md, &bi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        bool ok = false;
+        if (dib && bits) {
+            HGDIOBJ o2 = SelectObject(md, dib);
+            BOOL bb = BitBlt(md, 0, 0, bw, bh, mem, 0, 0, SRCCOPY);
+            GdiFlush();
+            if (bb) {
+                const int pitch = (bw * 3 + 3) & ~3;
+                for (int y = 0; y < bh; ++y)
+                    std::memcpy(px.data() + (size_t)y * bw * 3,
+                                (const uint8_t*)bits + (size_t)y * pitch, (size_t)bw * 3);
+                ok = true;
+            }
+            SelectObject(md, o2);
+            DeleteObject(dib);
+        }
+        DeleteDC(md);
+        SelectObject(mem, old);
+        DeleteObject(bmp);
+        DeleteDC(mem);
+        ReleaseDC(hwnd, dc);
+        return ok;
+    };
+    auto has_pixels = [](const std::vector<uint8_t>& px) {
+        for (size_t k = 0; k < px.size(); k += 3)
+            if (px[k] || px[k + 1] || px[k + 2]) return true;
+        return false;
+    };
+    std::vector<uint8_t> out((size_t)w * h * 3, 0);
+    std::vector<uint8_t> full;
+    if (capture(ww, wh, full) && has_pixels(full)) {
+        // full-window capture: crop the client area at (ox, oy)
+        for (int y = 0; y < h; ++y) {
+            const int sy = oy + y;
+            if (sy < 0 || sy >= wh) continue;
+            const int sx = ox < 0 ? 0 : ox;
+            const int cw = (ox + w > ww) ? (ww - sx) : w;
+            if (cw <= 0 || sx + cw > ww) continue;
+            std::memcpy(out.data() + (size_t)y * w * 3, full.data() + ((size_t)sy * ww + sx) * 3,
+                        (size_t)cw * 3);
+        }
+    } else {
+        std::vector<uint8_t> cli;
+        if (capture(w, h, cli)) out.swap(cli);
+    }
+    logf("saveShot: ww=%d wh=%d w=%d h=%d ox=%d oy=%d fullnz=%d", ww, wh, w, h, ox, oy,
+         (int)has_pixels(full));
     BITMAPFILEHEADER fh{};
     fh.bfType = 0x4D42;
     fh.bfOffBits = sizeof(fh) + sizeof(BITMAPINFOHEADER);
-    fh.bfSize = fh.bfOffBits + (DWORD)px.size();
+    fh.bfSize = fh.bfOffBits + (DWORD)out.size();
+    BITMAPINFOHEADER ih{};
+    ih.biSize = sizeof(BITMAPINFOHEADER);
+    ih.biWidth = w;
+    ih.biHeight = -h;
+    ih.biPlanes = 1;
+    ih.biBitCount = 24;
     HANDLE f = CreateFileW(path, GENERIC_WRITE, 0, nullptr, CREATE_ALWAYS, 0, nullptr);
     if (f == INVALID_HANDLE_VALUE) return false;
     DWORD wr = 0;
     WriteFile(f, &fh, sizeof(fh), &wr, nullptr);
-    WriteFile(f, &bi.bmiHeader, sizeof(BITMAPINFOHEADER), &wr, nullptr);
-    WriteFile(f, px.data(), (DWORD)px.size(), &wr, nullptr);
+    WriteFile(f, &ih, sizeof(BITMAPINFOHEADER), &wr, nullptr);
+    WriteFile(f, out.data(), (DWORD)out.size(), &wr, nullptr);
     CloseHandle(f);
     return true;
 }
@@ -3770,6 +4720,9 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     std::wstring shotPath;
     std::wstring openPath;
     std::wstring rateProbeFile;
+    std::wstring abTestFile, abTestA, abTestB;
+    std::wstring loadShotPath;
+    int abTestSeg = -1, abTestIdx = -1;
     bool fontcheck = false;
     bool uiProbe = false;
 bool askLoopTest = false;
@@ -3793,6 +4746,19 @@ bool askLoopTest = false;
             rateProbeFile = args[i + 1];
             openPath = args[i + 1];
         }
+        if (args[i] == L"--abshot" && i + 1 < args.size()) g_abAutoShot = args[i + 1];
+        if (args[i] == L"--loadshot" && i + 1 < args.size()) loadShotPath = args[i + 1];
+    }
+    const bool abTest = (args.size() >= 7 && args[1] == L"--abtest");
+    if (abTest) {
+        // Headless check of the A-B loop window: open the file, select the row, open
+        // the window with the two values pre-filled and let its timer press OK.
+        abTestFile = args[2];
+        abTestSeg = _wtoi(args[3].c_str());
+        abTestIdx = _wtoi(args[4].c_str());
+        abTestA = args[5];
+        abTestB = args[6];
+        openPath = abTestFile;
     }
     if (!sndTestFile.empty() && sndTestSeg >= 0 && sndTestIdx >= 0) {
         // Headless check of the PSPSND preview path, including the 0x06/0x03 loop
@@ -4070,6 +5036,69 @@ bool askLoopTest = false;
             applyKindLabels(hwnd);
             fillList();
         }
+    }
+    if (!loadShotPath.empty()) {
+        g_loadShotPath = loadShotPath;
+        runWithLoading(hwnd, L"SE_SYS_CMN_CURSOR.wav", true,
+                       [&](ipsaudio::ProgressFn prog, void* ctx) {
+                           for (int i = 0; i <= 100; i += 4) {
+                               if (prog)
+                                   prog(i,
+                                        i < 16 ? (int)ipsaudio::PROG_RESAMPLE
+                                               : (i < 84 ? (int)ipsaudio::PROG_ENCODE
+                                                         : (int)ipsaudio::PROG_WRITE),
+                                        ctx);
+                               Sleep(12);
+                               if (i == 48 && !g_loadShotPath.empty() && g_loadCtx &&
+                                   g_loadCtx->wnd) {
+                                   saveShot(g_loadCtx->wnd, g_loadShotPath.c_str());
+                                   g_loadShotPath.clear();
+                               }
+                           }
+                           if (prog) prog(100, (int)ipsaudio::PROG_WRITE, ctx);
+                       });
+        logf("loadshot: done");
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (abTest) {
+        for (int i = 0; i < (int)g_rows.size(); ++i) {
+            if (g_rows[i].first == abTestSeg && g_rows[i].second == abTestIdx) {
+                selectRow(i);
+                break;
+            }
+        }
+        g_abAutoA = abTestA;
+        g_abAutoB = abTestB;
+        const int row = selRow();
+        const bool opened = openLoopDialog(hwnd, row);
+        std::string err;
+        int afterA = -1, afterB = -1, has = 0;
+        std::wstring disp;
+        if (g_kind == KIND_SND) {
+            const Sample* sp = g_ps.find(abTestSeg, abTestIdx);
+            if (sp) {
+                has = sp->has_loop ? 1 : 0;
+                afterA = (int)sp->loop_start_frame;
+                afterB = (int)sp->loop_end_frame;
+                disp = sp->has_loop ? fmt_time(sp->loop_start_sample(), snd_eff_rate(*sp)) : L"-";
+            }
+        } else if (g_kind == KIND_BGM) {
+            const ipsaudio::BgmTrack* t = g_bg.track(abTestSeg);
+            if (t) {
+                has = t->has_smpl ? 1 : 0;
+                afterA = t->has_smpl ? (int)t->music_loop_start() : -1;
+                afterB = t->has_smpl ? (int)t->music_loop_end() : -1;
+                disp = t->has_smpl ? fmt_time(t->music_loop_start(), t->rate) : L"-";
+            }
+        }
+        const std::string out = exeDir() + "\\abtest.txt";
+        _wfreopen(widen(out).c_str(), L"w", stdout);
+        std::printf("abtest file=%s seg=%d idx=%d row=%d opened=%d has_loop=%d loop=[%d,%d] A=%s\n",
+                    narrow(abTestFile).c_str(), abTestSeg, abTestIdx, row, opened ? 1 : 0, has,
+                    afterA, afterB, ipsaudio::wide_to_utf8(disp).c_str());
+        DestroyWindow(hwnd);
+        return 0;
     }
     if (askLoopTest) {
         // Self test for the "repeat the loop" prompt: open it, let the timer

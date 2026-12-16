@@ -589,13 +589,18 @@ std::vector<uint8_t> Pspsnd::encode(const std::vector<int16_t>& pcm, int filt, i
 // between frames, so each candidate is simulated from the same starting history and the
 // winner's decoded samples become the new history.  This is what makes the encoder
 // roughly 2x better than a fixed filter=4/shift=8 guess without changing the format.
-std::vector<uint8_t> Pspsnd::encode_best(const std::vector<int16_t>& pcm) {
+std::vector<uint8_t> Pspsnd::encode_best(const std::vector<int16_t>& pcm, ProgressFn progress,
+                                         void* ctx) {
     std::vector<int16_t> v = pcm;
     while (v.size() % 28) v.push_back(0);
     std::vector<uint8_t> out;
     out.reserve(v.size() / 28 * 16 + 16);
     int hist1 = 0, hist2 = 0;
-    for (size_t p = 0; p < v.size(); p += 28) {
+    const size_t total_frames = v.size() / 28;
+    size_t fi = 0;
+    for (size_t p = 0; p < v.size(); p += 28, ++fi) {
+        if (progress && (fi & 255) == 0)
+            progress(25 + (int)(70ull * fi / (total_frames ? total_frames : 1)), PROG_ENCODE, ctx);
         int best_filt = 4, best_shift = 8;
         double best_err = -1.0;
         int best_nib[28] = {0};
@@ -644,6 +649,7 @@ std::vector<uint8_t> Pspsnd::encode_best(const std::vector<int16_t>& pcm) {
         for (int k = 0; k < 28; k += 2)
             out.push_back((uint8_t)((best_nib[k] & 0x0F) | ((best_nib[k + 1] & 0x0F) << 4)));
     }
+    if (progress) progress(97, PROG_ENCODE, ctx);
     if (!out.empty()) {
         out.push_back(0x00);
         out.push_back(0x07);
@@ -829,7 +835,8 @@ bool Pspsnd::read_wav(const std::string& p, std::vector<int16_t>* pcm, uint32_t*
 
 // Windowed-sinc resampler (Blackman window, 12 taps per side).  When downsampling the
 // kernel is widened by src/dst, which low-passes the signal instead of aliasing it.
-std::vector<int16_t> Pspsnd::resample(const std::vector<int16_t>& pcm, uint32_t src, uint32_t dst) {
+std::vector<int16_t> Pspsnd::resample(const std::vector<int16_t>& pcm, uint32_t src, uint32_t dst,
+                                      ProgressFn progress, void* ctx) {
     if (src == dst || pcm.empty() || src == 0 || dst == 0) return pcm;
     const double kPi = 3.14159265358979323846;
     const int HALF = 12;
@@ -840,6 +847,8 @@ std::vector<int16_t> Pspsnd::resample(const std::vector<int16_t>& pcm, uint32_t 
     out.reserve(n);
     const long last = (long)pcm.size() - 1;
     for (size_t i = 0; i < n; ++i) {
+        if (progress && (i & 16383) == 0)
+            progress(12 + (int)(10ull * i / (n ? n : 1)), PROG_RESAMPLE, ctx);
         double x = (double)i / ratio;
         long i0 = (long)x;
         double acc = 0.0, wsum = 0.0;
@@ -1139,7 +1148,8 @@ bool Pspsnd::replace_wav_relayout(int seg, int index, const std::string& wav, si
 // sample's rate -> per-frame optimised PS-ADPCM.  The result is only kept in `over`;
 // the container is untouched until commit() rebuilds the index once for all edits.
 bool Pspsnd::stage_wav(int seg, int index, const std::string& wav, StageInfo* info,
-                       std::string* err, bool keep_rate, uint32_t custom_rate) {
+                       std::string* err, bool keep_rate, uint32_t custom_rate,
+                       ProgressFn progress, void* ctx) {
     const Sample* sp = find(seg, index);
     if (!sp) {
         if (err) *err = "sample not found";
@@ -1152,7 +1162,9 @@ bool Pspsnd::stage_wav(int seg, int index, const std::string& wav, StageInfo* in
     std::vector<int16_t> pcm;
     uint32_t rate = 0;
     WavInfo wi;
+    if (progress) progress(2, PROG_READ, ctx);
     if (!read_wav(wav, &pcm, &rate, err, &wi)) return false;
+    if (progress) progress(12, PROG_READ, ctx);
     const uint32_t dst_rate = custom_rate ? custom_rate : ((keep_rate && rate) ? rate : sp->rate);
     StageInfo si;
     si.src_rate = rate;
@@ -1162,13 +1174,15 @@ bool Pspsnd::stage_wav(int seg, int index, const std::string& wav, StageInfo* in
     si.src_format = wi.format;
     si.src_frames = pcm.size();
     si.old_bytes = sp->size;
-    if (rate != dst_rate) pcm = resample(pcm, rate, dst_rate);
+    if (progress) progress(12, PROG_RESAMPLE, ctx);
+    if (rate != dst_rate) pcm = resample(pcm, rate, dst_rate, progress, ctx);
     if (dst_rate != sp->rate)
         over_rate[{seg, index}] = dst_rate;
     else
         over_rate.erase({seg, index});
     si.dst_frames = pcm.size();
-    std::vector<uint8_t> fr = encode_best(pcm);
+    if (progress) progress(24, PROG_ENCODE, ctx);
+    std::vector<uint8_t> fr = encode_best(pcm, progress, ctx);
     if (fr.size() < 16) fr.resize(16, 0);
     fr.resize((fr.size() + 15) / 16 * 16, 0);
     si.raw_bytes = fr.size();
@@ -1188,6 +1202,7 @@ bool Pspsnd::stage_wav(int seg, int index, const std::string& wav, StageInfo* in
     }
     rate_only.erase({seg, index});
     over[{seg, index}] = std::move(fr);
+    if (progress) progress(98, PROG_WRITE, ctx);
     if (info) *info = si;
     logf("stage: seg %d #%d %u Hz %u ch %u bit -> %u Hz, %zu -> %zu frames, %zu bytes (was %u)",
          seg, index, si.src_rate, si.src_channels, si.src_bits, si.dst_rate, si.src_frames,
@@ -1227,7 +1242,7 @@ bool Pspsnd::stage_silence(int seg, int index, StageInfo* info, std::string* err
 // leaving the sample untouched (pending() drops back to 0); a rate that already matches
 // the pending audio is a no-op.
 bool Pspsnd::stage_rate(int seg, int index, uint32_t new_rate, StageInfo* info,
-                        std::string* err) {
+                        std::string* err, ProgressFn progress, void* ctx) {
     if (err) err->clear();
     const Sample* sp = find(seg, index);
     if (!sp) {
@@ -1279,15 +1294,18 @@ bool Pspsnd::stage_rate(int seg, int index, uint32_t new_rate, StageInfo* info,
         if (info) *info = si;
         return true;
     }
+    if (progress) progress(2, PROG_READ, ctx);
     std::vector<int16_t> pcm = decode(src.data(), src.size());
     if (pcm.empty()) {
         if (err) *err = "sample cannot be decoded";
         return false;
     }
     si.src_frames = pcm.size();
-    pcm = resample(pcm, src_rate, new_rate);
+    if (progress) progress(12, PROG_RESAMPLE, ctx);
+    pcm = resample(pcm, src_rate, new_rate, progress, ctx);
     si.dst_frames = pcm.size();
-    std::vector<uint8_t> fr = encode_best(pcm);
+    if (progress) progress(24, PROG_ENCODE, ctx);
+    std::vector<uint8_t> fr = encode_best(pcm, progress, ctx);
     if (fr.size() < 16) fr.resize(16, 0);
     fr.resize((fr.size() + 15) / 16 * 16, 0);
     si.raw_bytes = fr.size();
@@ -1319,6 +1337,7 @@ bool Pspsnd::stage_rate(int seg, int index, uint32_t new_rate, StageInfo* info,
         rate_only.erase(key);
     else
         rate_only.insert(key);
+    if (progress) progress(98, PROG_WRITE, ctx);
     if (info) *info = si;
     logf("stage_rate: seg %d #%d %u Hz -> %u Hz, %zu -> %zu frames, %zu bytes (was %u)", seg,
          index, si.src_rate, si.dst_rate, si.src_frames, si.dst_frames, si.raw_bytes,
@@ -1336,11 +1355,15 @@ bool Pspsnd::staged(int seg, int index) const {
     return over.find({seg, index}) != over.end();
 }
 
-bool Pspsnd::commit(const std::string& out, size_t* bytes, std::string* err) {
+bool Pspsnd::commit(const std::string& out, size_t* bytes, std::string* err,
+                    ProgressFn progress, void* ctx) {
     std::vector<uint8_t> nb;
+    if (progress) progress(8, PROG_WRITE, ctx);
     if (!rebuild(&nb, err)) return false;
+    if (progress) progress(45, PROG_WRITE, ctx);
     if (!dump(out, nb, err)) return false;
     if (bytes) *bytes = nb.size();
+    if (progress) progress(80, PROG_WRITE, ctx);
     logf("commit: %zu staged edit(s) -> '%s' (%zu bytes)", over.size(), out.c_str(), nb.size());
     // Re-read so the UI sees the new sizes and offsets; edits are now part of the file.
     std::string lerr;
@@ -1351,11 +1374,13 @@ bool Pspsnd::commit(const std::string& out, size_t* bytes, std::string* err) {
     over.clear();
     over_rate.clear();
     rate_only.clear();
+    if (progress) progress(100, PROG_DONE, ctx);
     return true;
 }
 
 bool Pspsnd::append_sample(int seg, const std::string& wav, uint32_t rate, int64_t loop_start,
-                           int64_t loop_end, std::string* err) {
+                           int64_t loop_end, std::string* err, ProgressFn progress,
+                           void* ctx) {
     if (raw) {
         if (err) *err = "a raw single-section file cannot hold extra samples";
         return false;
@@ -1369,14 +1394,18 @@ bool Pspsnd::append_sample(int seg, const std::string& wav, uint32_t rate, int64
     }
     std::vector<int16_t> pcm;
     uint32_t src_rate = 0;
+    if (progress) progress(2, PROG_READ, ctx);
     if (!read_wav(wav, &pcm, &src_rate, err, nullptr)) return false;
+    if (progress) progress(12, PROG_READ, ctx);
     if (rate == 0) rate = src_rate;
     if (rate < 4000 || rate > 96000) {
         if (err) *err = "unsupported sample rate";
         return false;
     }
-    if (src_rate != rate) pcm = resample(pcm, src_rate, rate);
-    std::vector<uint8_t> bytes = encode_best(pcm);
+    if (progress) progress(12, PROG_RESAMPLE, ctx);
+    if (src_rate != rate) pcm = resample(pcm, src_rate, rate, progress, ctx);
+    if (progress) progress(24, PROG_ENCODE, ctx);
+    std::vector<uint8_t> bytes = encode_best(pcm, progress, ctx);
     if (bytes.empty()) {
         if (err) *err = "cannot encode";
         return false;
@@ -1408,6 +1437,7 @@ bool Pspsnd::append_sample(int seg, const std::string& wav, uint32_t rate, int64
     sec->last = (uint32_t)new_index;
     sec->samples.push_back(sp);
     over[std::make_pair(seg, new_index)] = std::move(bytes);
+    if (progress) progress(98, PROG_WRITE, ctx);
     logf("append: seg %d #%d rate=%u pcm=%zu", seg, new_index, rate, pcm.size());
     return true;
 }

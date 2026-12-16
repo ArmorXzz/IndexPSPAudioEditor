@@ -209,7 +209,7 @@ python pspsnd2.py <PSPSND.BIN> repl  --seg 5 --idx 1 --wav new.wav -o out/_mod.B
 
 | 动作 | 内部行为 | 界面表现 |
 |---|---|---|
-| 替换 WAV / 替换 AT3 / 保存循环点 | `stage_*()` 只写 `over[{seg,index}]`（暂存），不碰 `data` | 序号前加 `*`、序号红色 |
+| 替换 WAV / 替换 AT3 / A/B 循环点 | 写 `over[{seg,index}]`（暂存），不碰 `data` | 序号前加 `*`、序号红色 |
 | 改采样率（Rate 选自定义，v0.14.0） | `stage_rate()` 重编码并写 `over` + `over_rate`（仅改率时记 `rate_only`，回原值撤销） | 行内 rate/bytes/时长立即变、序号红色；切回「与原音频一致」即撤销 |
 | 应用（Apply） | 只收集当前暂存集合进 `g_applied`，不写盘 | 序号变绿、状态栏「已应用 N 项（尚未保存）」 |
 | 保存并导出（Save） | `commit(path)` = `rebuild()` → 写盘 → 重新 `load()` → `over.clear()`，随后保存 notes/marks | 序号恢复正常、状态栏「已保存：…（N 字节）」 |
@@ -313,3 +313,21 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
     `rate=22050 size=528` 且 `pending=0`；非法输入忽略；
   - CLI `repl --seg 0 --idx 0 --rate 32000` → 写出 768 B、`check` 问题 0、回读 `#0 rate=32000 size=768`，
     其余样本 offset 顺移、逐字节不变。
+
+## 15. A-B 循环点窗口与加载窗口（v0.15.0）
+
+* **A-B 循环点编辑窗口**：选中行后点备注行的「A/B 循环点…」按钮弹出（`openLoopDialog()`）。
+  窗口显示整段波形与当前循环区（A..B 高亮），可拖 A/B 手柄、点击波形定位/播放、输入采样数/秒/`m:ss.mmm`，
+  「试听 A-B」循环播放选区。窗口内的所有编辑都只改窗口状态，「确定」时才调用暂存层：
+  - PSPSND：`set_sample_loop(seg, index, startFrame, endFrame)`（帧 = 采样 / 28）。它取**暂存中的音频**
+    （`over` 里的替换 / 改率结果，否则原样本），重写整段标志（`0x02` 循环体内、`0x06` 起点、`0x03` 终点），
+    写回 `over` 并更新 `Sample` 的 `has_loop/loop_*`。原本没有循环点的样本也能直接新建循环；
+    「清除循环」传 `start<0`，写回单个 `0x07`（单次播放）。若样本已被替换/改率，循环写在新音频上，
+    之后刷新 `updateEditors()` 也能看到（`snd_eff_loop()` 优先取暂存循环）。
+  - 旧版备注行的「循环起点/循环终点/保存循环」输入框与进度条上的「循环点模式」已删除：它们只改瞬时
+    编辑器状态，从未写进样本，这就是“旧版 AB 改动不生效”的根因。
+* **加载窗口**：`runWithLoading()` 在工作线程中执行替换/追加/保存以及 BGM 波形解码（`PROG_WAVE=100`），
+  主窗口禁用但继续重绘；`WM_LOAD_PROGRESS` 回调更新旋转弧、渐变进度条、阶段文字与百分比
+  （`PROG_READ/RESAMPLE/ENCODE/ENCODE_AT3/WRITE/OTHER`）。进度回调 `ProgressFn` 由
+  `stage_wav / stage_rate / commit / append_sample / encode_best / resample` 与
+  `bgm::replace_from_wav / append_track / encode_at3 / wav_to_at3_input` 提供。

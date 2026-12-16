@@ -57,7 +57,7 @@ struct BgmTrack {
     std::uint32_t bias = 0;
 
     bool has_smpl = false;
-    std::uint32_t smpl_off = 0;  // absolute offset of the smpl payload
+    std::uint32_t smpl_off = 0;  // offset of the smpl payload inside the RIFF image
     std::uint32_t loop_start = 0;  // raw, bias included
     std::uint32_t loop_end = 0;    // raw, bias included
 
@@ -94,6 +94,8 @@ public:
     bool extract(int index, const std::string& out_path, std::string* err = nullptr) const;
 
     // Loop points in music coordinates (the same units at3tool -loop takes).
+    // A track without an smpl chunk gets one inserted (a single forward loop) so
+    // loop points can be set on appended or originally one-shot tracks as well.
     bool set_loop(int index, std::uint32_t music_start, std::uint32_t music_end,
                   std::string* err = nullptr);
 
@@ -157,27 +159,32 @@ public:
     // format at3tool accepts.  Returns the frame count of the result.
     static bool wav_to_at3_input(const std::string& in_wav, std::uint32_t rate,
                                  const std::string& out_wav, std::uint32_t* frames,
-                                 std::string* err);
+                                 std::string* err,
+                                 ProgressFn progress = nullptr, void* ctx = nullptr);
 
     // Runs `at3tool -e [-loop S E]`.  loop_start / loop_end are PCM sample indexes
     // in the *input* WAV (inclusive on both ends), or negative for no loop.
     static bool encode_at3(const std::string& at3tool, const std::string& wav,
                            const std::string& out_at3, std::int64_t loop_start,
                            std::int64_t loop_end, std::uint32_t* total_samples,
-                           std::string* err);
+                           std::string* err,
+                           ProgressFn progress = nullptr, void* ctx = nullptr);
 
     // Replaces a track from an arbitrary WAV: converts to the track's own sample
     // rate as 16-bit stereo, encodes with at3tool (writing the loop markers when
     // start/end are valid) and stages the resulting AT3 image.
     bool replace_from_wav(int index, const std::string& wav, const std::string& at3tool,
                           std::int64_t loop_start, std::int64_t loop_end,
-                          std::string* err = nullptr);
+                          std::string* err = nullptr,
+                          std::uint32_t scale_from_total = 0,
+                          ProgressFn progress = nullptr, void* ctx = nullptr);
 
     // Appends a brand-new track: the WAV is resampled to `rate`, encoded with at3tool and
     // put at the end of the container.  The table and the container are rebuilt on commit().
     bool append_track(const std::string& wav, std::uint32_t rate, std::int64_t loop_start,
                       std::int64_t loop_end, const std::string& at3tool,
-                      std::string* err = nullptr);
+                      std::string* err = nullptr,
+                      ProgressFn progress = nullptr, void* ctx = nullptr);
 
     // Empty string when the container is consistent, otherwise one line per
     // problem.
@@ -190,10 +197,15 @@ public:
 private:
     bool parse(std::string* err);
     void parse_track(BgmTrack* t) const;
+    // Parses a standalone RIFF image (used for staged images and appended tracks).
+    void parse_image(const std::uint8_t* base, std::size_t avail, BgmTrack* t) const;
+    // Re-derives a track's metadata from its current image (staged or stored).
+    void refresh_track(int index);
 
     std::string path_;
     std::vector<std::uint8_t> data_;
     std::vector<BgmTrack> tracks_;
+    std::size_t base_count_ = 0;  // tracks present in data_ (before any appended ones)
     std::map<int, std::vector<std::uint8_t>> over_;
     bool raw_ = false;
 };

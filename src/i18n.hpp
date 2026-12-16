@@ -147,6 +147,36 @@ enum StrId {
     S_RATE_ORIG,            // rate dropdown: keep the sample's original rate
     S_RATE_CUSTOM,          // rate dropdown: custom sample rate
     S_RATE_BAD,             // error: custom sample rate out of range
+    // --- v0.15.0: A-B loop editor window (modal) and loading overlay ---
+    S_AB_EDIT,              // button that opens the A-B loop editor window
+    S_AB_TITLE,             // A-B loop editor window title
+    S_AB_A,                 // label: loop start (A)
+    S_AB_B,                 // label: loop end (B)
+    S_AB_HINT,              // usage hint inside the A-B window
+    S_AB_PREVIEW,           // button: preview the A-B loop
+    S_AB_STOP,              // button: stop preview
+    S_AB_SET_A,             // button: set A to the preview position
+    S_AB_SET_B,             // button: set B to the preview position
+    S_AB_RESET,             // button: reset A/B to the stored loop
+    S_AB_CLEAR,             // button: remove the loop (play once)
+    S_AB_NO_LOOP,           // info: this item has no loop yet (one-shot)
+    S_AB_NO_LOOP_SND,       // info: SND sample without loop (%u samples)
+    S_AB_BAD_ORDER,         // error: A must come before B
+    S_AB_BAD_RANGE,         // error: outside the audio (%u samples)
+    S_AB_APPLIED,           // status: loop staged (%ls - %ls)
+    S_AB_CLEARED,           // status: loop removed
+    S_AB_NOWAVE,            // note: waveform unavailable (no decoder)
+    S_AB_INFO,              // window subtitle: rate %u Hz, %u samples (%ls)
+    S_AB_OK,                // button: apply the loop points
+    S_AB_CANCEL,            // button: close without applying
+    S_LOAD_TITLE,           // loading overlay heading
+    S_LOAD_READ,            // loading stage: reading / decoding source audio
+    S_LOAD_RESAMPLE,        // loading stage: resampling
+    S_LOAD_ENCODE,          // loading stage: PS-ADPCM encoding
+    S_LOAD_ENCODE_AT3,      // loading stage: ATRAC3+ encoding (at3tool)
+    S_LOAD_WRITE,           // loading stage: writing the output
+    S_LOAD_OTHER,           // loading stage: generic
+    S_LOAD_WAV,             // loading stage: decoding audio for the waveform
     S_COUNT
 };
 

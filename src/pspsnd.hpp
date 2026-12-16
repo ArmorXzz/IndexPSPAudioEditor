@@ -10,6 +10,19 @@
 
 namespace ipsaudio {
 
+// Progress reporting for long operations (WAV import, PS-ADPCM encoding, ATRAC3+
+// encoding, container rebuilds).  `percent` runs 0..100 within one operation and
+// `stage` is one of the ProgStage values below.
+enum ProgStage {
+    PROG_READ = 0,      // reading / decoding the source audio
+    PROG_RESAMPLE = 1,  // sample-rate conversion
+    PROG_ENCODE = 2,    // PS-ADPCM (or ATRAC3+) encoding
+    PROG_WRITE = 3,     // rebuilding / writing the container
+    PROG_OTHER = 4,
+    PROG_DONE = 5,
+};
+typedef void (*ProgressFn)(int percent, int stage, void* ctx);
+
 struct Sample {
     int seg = 0;
     int index = 0;
@@ -128,7 +141,8 @@ public:
     // Per-frame search over the 5 prediction filters and 13 shift values: picks the
     // combination with the lowest reconstruction error for that frame.  Same output
     // format as encode() (16-byte frames + the 00 07 terminator frame).
-    static std::vector<uint8_t> encode_best(const std::vector<int16_t>& pcm);
+    static std::vector<uint8_t> encode_best(const std::vector<int16_t>& pcm,
+                                            ProgressFn progress = nullptr, void* ctx = nullptr);
 
     // Frame-flag helpers: PS-ADPCM loop markers live in byte 1 of every 16-byte frame.
     static void scan_loop(const uint8_t* raw, size_t n, Sample* sample);
@@ -142,14 +156,16 @@ public:
     // points are PS-ADPCM sample indices (not frames); pass end <= start for one-shot.
     // Everything is staged: call commit()/rebuild() to refresh the container index.
     bool append_sample(int seg, const std::string& wav, uint32_t rate, int64_t loop_start,
-                       int64_t loop_end, std::string* err = nullptr);
+                       int64_t loop_end, std::string* err = nullptr,
+                       ProgressFn progress = nullptr, void* ctx = nullptr);
 
     // WAV: accepts integer PCM 8/16/24/32 and IEEE float 32/64, any channel count.
     // Output is always mono 16-bit; extra channels are averaged (not dropped).
     static bool read_wav(const std::string& path, std::vector<int16_t>* pcm, uint32_t* rate,
                          std::string* err = nullptr, WavInfo* info = nullptr);
     static std::vector<uint8_t> wav_bytes(const std::vector<int16_t>& pcm, uint32_t rate);
-    static std::vector<int16_t> resample(const std::vector<int16_t>& pcm, uint32_t src, uint32_t dst);
+    static std::vector<int16_t> resample(const std::vector<int16_t>& pcm, uint32_t src, uint32_t dst,
+                                         ProgressFn progress = nullptr, void* ctx = nullptr);
     // Converts one sample of a WAV data chunk to 16-bit scale.  `format` is the real
     // format tag (1 = PCM, 3 = IEEE float) and `bits` its depth; used by the encoder
     // path to read stereo sources.
@@ -184,20 +200,23 @@ public:
     // custom_rate != 0 = resample the WAV to exactly that rate and store it there
     // (0 means "match the original sample" unless keep_rate is set).
     bool stage_wav(int seg, int index, const std::string& wav, StageInfo* info,
-                   std::string* err, bool keep_rate = false, uint32_t custom_rate = 0);
+                   std::string* err, bool keep_rate = false, uint32_t custom_rate = 0,
+                   ProgressFn progress = nullptr, void* ctx = nullptr);
     bool stage_silence(int seg, int index, StageInfo* info, std::string* err);
     // Rate-only edit of one existing sample: decode its current audio (the staged audio
     // when one is pending, otherwise the original) and resample it to new_rate, keeping
     // the loop markers proportional to the new frame count, then stage the result.
     // A sample whose only pending edit is a rate change goes back to untouched when
     // new_rate equals its stored rate.  Returns false on a bad rate / missing sample.
-    bool stage_rate(int seg, int index, uint32_t new_rate, StageInfo* info, std::string* err);
+    bool stage_rate(int seg, int index, uint32_t new_rate, StageInfo* info, std::string* err,
+                    ProgressFn progress = nullptr, void* ctx = nullptr);
     void unstage(int seg, int index);
     bool staged(int seg, int index) const;
     size_t pending() const { return over.size(); }
     void clear_pending() { over.clear(); over_rate.clear(); rate_only.clear(); }
     // rebuild() + write to `out` + reload from it (so sizes/rates refresh in the UI).
-    bool commit(const std::string& out, size_t* bytes, std::string* err);
+    bool commit(const std::string& out, size_t* bytes, std::string* err,
+                ProgressFn progress = nullptr, void* ctx = nullptr);
 
     // --- relayout support -------------------------------------------------
     // Audio starts at (section_len - max(off+size)); verified on 2124 sections
