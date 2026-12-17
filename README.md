@@ -29,6 +29,10 @@ Single `.exe`, no runtime dependencies.
   embedded as a Win32 resource and extracted on first use) — nothing has to be installed
 - **Player transport bar**: flat light UI, large rounded play/pause button, stop button, elapsed/total
   clock and one full-width seek bar; drag the bar to seek what is playing, or use the keyboard (below)
+- **The bar follows the selection while idle**: when nothing is playing, the seek bar, the
+  *elapsed / total* clock and the A–B region on the bar show the selected row (PSPSND sample, PSPBGM
+  track or external file), so clicking through the list updates the transport immediately; *Play*
+  hands the bar over to the clip, and stopping or reaching the end returns it to the selected row
 - **A-B loop editor window** (*A/B 循环点…*): every sample and BGM track gets a dedicated loop-editing
   window — full waveform, draggable A/B handles, click-to-locate, numeric fields in samples, seconds
   or `m:ss.mmm`, **preview of just the A-B region before saving anything**, *Set A / Set B at the

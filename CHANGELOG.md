@@ -1,3 +1,23 @@
+## v0.15.1 - 2026-12-17
+
+### Transport bar follows the selected row while idle
+
+* **Fixed:** while nothing was playing, the seek bar and the `elapsed / total` clock did not change
+  when another list row was selected — they kept the length of the last played clip (or zero right
+  after opening a file), so the bar looked dead and the clock read `0:00.000 / 0:00.000` until
+  playback started.  The idle transport now follows the selection:
+  * PSPSND samples: effective length/rate/loop (`snd_eff_bytes`, `snd_eff_rate`, `snd_eff_loop`), so
+    staged replacements and rate edits show their new numbers and loop markers even before saving.
+  * PSPBGM tracks: `total_samples`, `rate` and the `smpl` loop (A–B region plus `A`/`B` markers on
+    the bar) as soon as the "follow loop points" box is ticked.
+  * External files (*Other* page): the scanned length and rate (WAV/MP3/OGG/…).
+* Playback still takes the bar over through `syncTransport()`; stopping, reaching the end of the clip
+  or toggling the loop-play checkbox returns the bar to the selected row.  Selecting a row while
+  something is playing leaves the live progress alone.
+* Headless checks: `--uiprobe` now reports the idle transport (`seekstate` for the first row,
+  `selstate` after selecting the first loop-carrying row) and `--shotrow <n>` selects a specific row
+  for `--shot` screenshots.
+
 ## v0.15.0 - 2026-12-17
 
 ### A-B loop editor window

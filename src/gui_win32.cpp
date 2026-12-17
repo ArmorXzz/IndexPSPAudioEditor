@@ -102,6 +102,7 @@ void layout(HWND hwnd);
 void fillList(int keepTop = -1, int keepSel = -1);
 void updateEditors(bool forceRow);
 void doStop();
+void syncTransportToSelection();
 void doAppend(HWND hwnd);
 int selRow();
 int rowHeight();
@@ -1061,6 +1062,7 @@ void updateEditors(bool forceRow) {
     EnableWindow(GetDlgItem(g_hwnd, 1025), loopEditable ? TRUE : FALSE);
     SetWindowTextW(g_loopStartEdit, s);
     SetWindowTextW(g_loopEndEdit, e);
+    syncTransportToSelection();
     (void)forceRow;
 }
 
@@ -1845,6 +1847,73 @@ void syncTransport(std::size_t total, std::uint32_t rate, bool loop, std::size_t
     updatePlayButton();
 }
 
+// While nothing is playing, the transport bar follows the selected item: its
+// length, sample rate and (with "follow loop points" on) its A..B region.  Playback
+// takes the bar over through syncTransport(); this fills the idle state so switching
+// rows updates the progress bar and the time label instead of leaving the previous
+// clip's numbers (or a zero length) on screen.
+void syncTransportToSelection() {
+    if (ipsaudio::ao_playing()) return;  // playback owns the bar
+    std::size_t total = 0;
+    std::uint32_t rate = 44100;
+    bool loop = false;
+    std::size_t begin = 0, end = 0;
+    const int row = selRow();
+    if (row >= 0 && row < (int)g_rows.size()) {
+        if (g_kind == KIND_SND) {
+            const Sample* sp = g_ps.find(g_rows[row].first, g_rows[row].second);
+            if (sp) {
+                const std::uint32_t r = snd_eff_rate(*sp);
+                rate = r ? r : 44100u;
+                total = (std::size_t)(snd_eff_bytes(*sp) / 16u) * 28u;
+                const EffLoop lp = snd_eff_loop(*sp);
+                if (g_loopPlay && lp.has) {
+                    loop = true;
+                    begin = (std::size_t)lp.sf * 28u;
+                    end = (std::size_t)lp.ef * 28u + 28u;
+                }
+            }
+        } else if (g_kind == KIND_BGM) {
+            const ipsaudio::BgmTrack* t = g_bg.track(g_rows[row].first);
+            if (t) {
+                rate = t->rate ? t->rate : 44100u;
+                total = (std::size_t)t->total_samples;
+                if (g_loopPlay && t->has_smpl) {
+                    loop = true;
+                    begin = (std::size_t)t->music_loop_start();
+                    end = (std::size_t)t->music_loop_end() + 1u;
+                }
+            }
+        } else if (g_kind == KIND_OTHER) {
+            const int ei = g_rows[row].first;
+            if (ei >= 0 && ei < (int)g_other.entries.size()) {
+                const ipsaudio::OtherEntry& e = g_other.entries[ei];
+                rate = e.rate ? e.rate : 44100u;
+                if (e.frames) {
+                    total = (std::size_t)e.frames;
+                } else if (e.duration > 0.0) {
+                    total = (std::size_t)(e.duration * (double)rate + 0.5);
+                }
+            }
+        }
+    }
+    if (loop) {
+        if (end > total) end = total;
+        if (begin >= end) loop = false;
+    }
+    g_seekTotal = (uint32_t)total;
+    g_seekRate = rate;
+    g_seekPos = 0;
+    g_seekWasPlaying = false;
+    g_loopA = loop ? begin : 0;
+    g_loopB = loop ? (end ? end - 1u : 0u) : 0;
+    g_hasA = loop;
+    g_hasB = loop && end > begin;
+    if (g_seek) InvalidateRect(g_seek, nullptr, FALSE);
+    updateTimeLabel();
+    updatePlayButton();
+}
+
 // Preview-only conversion for clips above 48 kHz: the PSP banks are all <= 44.1
 // kHz, so nothing meant for the game is touched, but an external 96 kHz file
 // plays without starving the waveOut device.
@@ -1994,11 +2063,7 @@ void doPlay(HWND hwnd) {
 
 void doStop() {
     ipsaudio::ao_stop();
-    g_seekPos = 0;
-    g_seekWasPlaying = false;
-    updateTimeLabel();
-    updatePlayButton();
-    if (g_seek) InvalidateRect(g_seek, nullptr, FALSE);
+    syncTransportToSelection();
 }
 
 // ---- flicker free repaint of the time code ---------------------------------
@@ -4122,12 +4187,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         doPlay(hwnd);
                     }
                     break;
-                case 1003:
-                    doStop();
-                    g_seekPos = 0;
-                    updateTimeLabel();
-                    if (g_seek) InvalidateRect(g_seek, nullptr, FALSE);
-                    break;
+                case 1003: doStop(); break;
                 case 1028:
                     g_loopMode = SendMessageW(g_loopModeChk, BM_GETCHECK, 0, 0) == BST_CHECKED;
                     logf("gui: loop-point mode = %d", (int)g_loopMode);
@@ -4143,6 +4203,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case 1027:
                     g_loopPlay = SendMessageW(g_loopChk, BM_GETCHECK, 0, 0) == BST_CHECKED;
                     logf("gui: loop play = %d", (int)g_loopPlay);
+                    syncTransportToSelection();
                     break;
                 case 1008: {
                     std::wstring lp2 = widen(ipsaudio::log_path());
@@ -4284,11 +4345,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     }
                     g_seekWasPlaying = true;
                 } else if (g_seekWasPlaying) {
-                    g_seekWasPlaying = false;
-                    g_seekPos = 0;
-                    updateTimeLabel();
-                    updatePlayButton();
-                    if (g_seek) InvalidateRect(g_seek, nullptr, FALSE);
+                    // Playback ended on its own: fall back to the selected item's bar.
+                    syncTransportToSelection();
                 }
                 return 0;
             }
@@ -4409,6 +4467,9 @@ void dumpUi(const wchar_t* file) {
         std::printf("marks  A=%s B=%s\n",
                     g_hasA ? u8(fmt_time((std::uint32_t)g_loopA, g_seekRate).c_str()).c_str() : "-",
                     g_hasB ? u8(fmt_time((std::uint32_t)g_loopB, g_seekRate).c_str()).c_str() : "-");
+        std::printf("seekstate pos=%u total=%u rate=%u A=%zu B=%zu hasA=%d hasB=%d\n",
+                    (unsigned)g_seekPos, (unsigned)g_seekTotal, (unsigned)g_seekRate, g_loopA,
+                    g_loopB, (int)g_hasA, (int)g_hasB);
         std::printf("marked %zu entry/entries", g_marks.size());
         {
             const auto ents = g_marks.entries();
@@ -4472,6 +4533,14 @@ void dumpUi(const wchar_t* file) {
             updateEditors(true);
             break;
         }
+    }
+    {
+        // After the selection changed, the idle transport must follow the selected row.
+        wchar_t tl2[128] = L"";
+        if (g_timeLabel) GetWindowTextW(g_timeLabel, tl2, 128);
+        std::printf("selstate time=[%s] pos=%u total=%u rate=%u A=%zu B=%zu hasA=%d hasB=%d\n",
+                    u8(tl2).c_str(), (unsigned)g_seekPos, (unsigned)g_seekTotal,
+                    (unsigned)g_seekRate, g_loopA, g_loopB, (int)g_hasA, (int)g_hasB);
     }
     wchar_t chkText[128] = L"";
     if (g_loopChk) GetWindowTextW(g_loopChk, chkText, 128);
@@ -4718,6 +4787,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         }
     }
     std::wstring shotPath;
+    int shotRow = 0;
     std::wstring openPath;
     std::wstring rateProbeFile;
     std::wstring abTestFile, abTestA, abTestB;
@@ -4747,6 +4817,7 @@ bool askLoopTest = false;
             openPath = args[i + 1];
         }
         if (args[i] == L"--abshot" && i + 1 < args.size()) g_abAutoShot = args[i + 1];
+        if (args[i] == L"--shotrow" && i + 1 < args.size()) shotRow = _wtoi(args[i + 1].c_str());
         if (args[i] == L"--loadshot" && i + 1 < args.size()) loadShotPath = args[i + 1];
     }
     const bool abTest = (args.size() >= 7 && args[1] == L"--abtest");
@@ -5132,8 +5203,14 @@ bool askLoopTest = false;
         return 0;
     }
     if (!shotPath.empty()) {
-        // Select the first row so the note editor shows real content in the shot.
-        if (!g_rows.empty()) selectRow(0);
+        // Select a row (first by default, or --shotrow) so the note editor and the
+        // transport show real content in the shot.
+        if (!g_rows.empty()) {
+            int sr = shotRow;
+            if (sr < 0 || sr >= (int)g_rows.size()) sr = 0;
+            selectRow(sr);
+            updateEditors(true);
+        }
         UpdateWindow(hwnd);
         RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
         Sleep(250);

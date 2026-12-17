@@ -331,3 +331,18 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
   （`PROG_READ/RESAMPLE/ENCODE/ENCODE_AT3/WRITE/OTHER`）。进度回调 `ProgressFn` 由
   `stage_wav / stage_rate / commit / append_sample / encode_best / resample` 与
   `bgm::replace_from_wav / append_track / encode_at3 / wav_to_at3_input` 提供。
+
+## 16. 空闲时传输条跟随选中行（v0.15.1）
+
+* 根因：`g_seekTotal/g_seekRate/g_loopA/g_loopB` 只在 `doPlay()` 里由 `syncTransport()` 赋值，
+  未播放时一直是 0 或上一次播放的值，所以切换列表行后进度条与 `已播放 / 总时长` 时钟不变。
+* 修复：新增 `syncTransportToSelection()`（`doPlay()` 开始播放后提前返回，不抢进度条）：
+  PSPSND 用 `snd_eff_rate / snd_eff_bytes / snd_eff_loop`（暂存替换/改率后的有效值），PSPBGM 用
+  `track().total_samples / rate` 与 `has_smpl` 的 `music_loop_start / music_loop_end`，外部文件用
+  `OtherEntry` 的 `rate / frames / duration`；勾选「循环播放」时按有效循环点画 A–B 区（与播放一致）。
+  调用点：`updateEditors()` 末尾（所有选行/编辑刷新）、`doStop()`、播完计时器分支、
+  「循环播放」复选框切换；`doPlay()` 开始后仍由 `syncTransport()` 接管。
+* 验证：`--uiprobe` 输出 `seekstate`（首行）与 `selstate`（选中带循环行后）：PSPSND 行 0
+  `total=924 rate=22050`，行 20（5/1）`total=66612 rate=22045 A=33544 B=66611`；PSPBGM 行 0
+  `total=1360799 A=75588 B=1360798`，行 4 `total=2790987 A=2211042 B=2790986`；外部页
+  `total=133120 rate=44100`。`--shotrow <n>` 可指定截图时选中的行。
