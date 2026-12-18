@@ -1,7 +1,9 @@
 // IndexPSPAudioEditor - loop-aware waveOut playback with seeking (audio_out.hpp).
 #include "audio_out.hpp"
 
+#include <algorithm>
 #include <atomic>
+#include <cmath>
 #include <cstring>
 #include <mutex>
 #include <thread>
@@ -317,6 +319,47 @@ void ao_pause() {
 void ao_resume() {
 #ifdef _WIN32
     if (g_playing.load()) g_transport.store(2);
+#endif
+}
+
+bool ao_levels(double* peak_db, double* rms_db) {
+#ifdef _WIN32
+    if (!g_playing.load()) return false;
+    const size_t ch = (size_t)(g_channels ? g_channels : 1);
+    const size_t total_frames = g_frames;
+    if (total_frames == 0 || g_pcm.size() < total_frames * ch) return false;
+    // ~40 ms window ending at the current playback position (the first 40 ms
+    // while the position is still 0).  Interleaved: all channels count.
+    const size_t win = std::max<size_t>(1, (size_t)g_sample_rate / 25);
+    size_t end = g_play_pos.load();
+    if (end > total_frames) end = total_frames;
+    size_t begin = end > win ? end - win : 0;
+    if (end - begin < 2) {
+        begin = 0;
+        end = total_frames < win ? total_frames : win;
+    }
+    const size_t first = begin * ch;
+    const size_t last = end * ch;
+    double peak = 0.0;
+    double sum = 0.0;
+    const size_t n = last - first;
+    if (n == 0) return false;
+    for (size_t i = first; i < last; ++i) {
+        const double x = (double)g_pcm[i] / 32768.0;
+        const double a = x < 0 ? -x : x;
+        if (a > peak) peak = a;
+        sum += x * x;
+    }
+    const auto db = [](double lin) {
+        return lin > 1e-6 ? 20.0 * std::log10(lin) : -120.0;
+    };
+    if (peak_db) *peak_db = db(peak);
+    if (rms_db) *rms_db = db(std::sqrt(sum / (double)n));
+    return true;
+#else
+    (void)peak_db;
+    (void)rms_db;
+    return false;
 #endif
 }
 

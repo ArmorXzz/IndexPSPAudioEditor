@@ -5,6 +5,8 @@
 #include <string>
 #include <vector>
 
+#include "json.hpp"
+#include "loudness.hpp"
 #include "pspsnd.hpp"
 #include "snd_names.hpp"
 
@@ -1157,6 +1159,137 @@ int main(int argc, char** argv) {
     }
     } else {
         std::printf("  (skip real-file test: pass PSPSND.BIN as argv[1])\n");
+    }
+
+    // ---- v0.16.0: JSON snapshot helpers ----------------------------------------------
+    {
+        using ipsaudio::json::Value;
+        Value root = Value::object();
+        root.set("app", Value::string("IndexPSPAudioEditor"));
+        root.set("format", Value::number(1));
+        root.set("flag", Value::boolean(true));
+        Value arr = Value::array();
+        arr.push(Value::number(1.5));
+        arr.push(Value::string("a\"b\\c\n"));
+        arr.push(Value::null());
+        root.set("items", arr);
+        const std::string text = root.dump(2);
+        Value back;
+        std::string err;
+        check(Value::parse(text, &back, &err), "json: roundtrip parse succeeds");
+        check(back.str("app") == "IndexPSPAudioEditor", "json: string field roundtrip");
+        check(back.integer("format", 0) == 1, "json: integer field roundtrip");
+        check(back.flag("flag", false), "json: flag roundtrip");
+        const Value* items = back.find("items");
+        check(items && items->is_array() && items->items().size() == 3, "json: array roundtrip");
+        if (items && items->is_array() && items->items().size() == 3) {
+            check(items->items()[0].as_number() == 1.5, "json: number roundtrip");
+            check(items->items()[1].as_string() == "a\"b\\c\n", "json: escaped string roundtrip");
+            check(items->items()[2].is_null(), "json: null roundtrip");
+        }
+        Value bad;
+        check(!Value::parse("{oops", &bad, &err), "json: malformed text rejected");
+        const std::string raw("hello\0world", 11);
+        const std::string enc = ipsaudio::json::b64_encode(
+            reinterpret_cast<const uint8_t*>(raw.data()), raw.size());
+        std::vector<uint8_t> dec;
+        check(ipsaudio::json::b64_decode(enc, &dec) &&
+                  std::string(dec.begin(), dec.end()) == raw,
+              "json: base64 roundtrip keeps embedded NUL bytes");
+    }
+    // ---- v0.16.0: automatic loudness matching ----------------------------------------
+    {
+        auto make_sine = [](double amp, double seconds, uint32_t rate) {
+            std::vector<int16_t> pcm((size_t)(rate * seconds));
+            for (size_t i = 0; i < pcm.size(); ++i) {
+                const double t = (double)i / (double)rate;
+                const double v = amp * std::sin(2.0 * 3.14159265358979323846 * 440.0 * t);
+                pcm[i] = (int16_t)(v < 0 ? v - 0.5 : v + 0.5);
+            }
+            return pcm;
+        };
+        // A quiet 440 Hz tone: RMS gain to the default -18 dBFS target stays inside the
+        // 12 dB boost clamp and the -1 dBFS peak ceiling does not interfere.
+        {
+            std::vector<int16_t> pcm = make_sine(2600.0, 0.5, 22050);
+            ipsaudio::LoudnessCond c;
+            const ipsaudio::LoudnessResult r = ipsaudio::loudness_apply(pcm, 1, 22050, c);
+            check(r.valid && r.adjusted && !r.ceiling_hit, "loudness: quiet tone is boosted");
+            check(std::fabs(r.rms_after_db - c.target_db) <= c.tolerance_db + 0.1,
+                  "loudness: RMS lands on the target");
+            const ipsaudio::LoudnessResult m =
+                ipsaudio::loudness_measure(pcm.data(), pcm.size(), 1, 22050);
+            check(std::fabs(m.rms_before_db - c.target_db) <= 0.2,
+                  "loudness: applied PCM matches result");
+            check(m.peak_before_db <= c.ceiling_db + 0.05, "loudness: peak under the ceiling");
+            check(!ipsaudio::loudness_describe(r).empty(), "loudness: describe is not empty");
+        }
+        // Already in tolerance: the samples are left untouched.
+        {
+            ipsaudio::LoudnessCond c;
+            c.target_db = -20.0;
+            c.tolerance_db = 2.0;
+            std::vector<int16_t> pcm = make_sine(4634.0, 0.3, 22050);  // RMS about -20 dB
+            const std::vector<int16_t> before = pcm;
+            const ipsaudio::LoudnessResult r = ipsaudio::loudness_apply(pcm, 1, 22050, c);
+            check(r.valid && r.in_range && !r.adjusted && pcm == before,
+                  "loudness: in-tolerance input is left alone");
+        }
+        // Very quiet input: the gain is clamped to max_boost instead of chasing the target.
+        {
+            std::vector<int16_t> pcm = make_sine(80.0, 0.4, 22050);
+            ipsaudio::LoudnessCond c;
+            c.max_boost_db = 6.0;
+            const ipsaudio::LoudnessResult r = ipsaudio::loudness_apply(pcm, 1, 22050, c);
+            check(r.valid && r.adjusted && std::fabs(r.gain_db - 6.0) < 0.05,
+                  "loudness: boost clamps at max_boost");
+        }
+        // Very loud input: the gain is clamped to max_cut.
+        {
+            std::vector<int16_t> pcm = make_sine(26000.0, 0.4, 22050);
+            ipsaudio::LoudnessCond c;
+            c.max_cut_db = -6.0;
+            c.ceiling = false;
+            const ipsaudio::LoudnessResult r = ipsaudio::loudness_apply(pcm, 1, 22050, c);
+            check(r.valid && r.adjusted && std::fabs(r.gain_db - (-6.0)) < 0.1,
+                  "loudness: cut clamps at max_cut");
+        }
+        // Peak ceiling wins over the RMS target for a spiky signal.
+        {
+            std::vector<int16_t> pcm = make_sine(3000.0, 0.4, 22050);
+            for (size_t i = 0; i < pcm.size(); i += 2205) pcm[i] = 32000;
+            ipsaudio::LoudnessCond c;
+            c.target_db = -6.0;
+            c.ceiling = true;
+            c.ceiling_db = -2.0;
+            const ipsaudio::LoudnessResult r = ipsaudio::loudness_apply(pcm, 1, 22050, c);
+            check(r.valid && r.ceiling_hit && r.peak_after_db <= c.ceiling_db + 0.1,
+                  "loudness: ceiling stops the gain");
+        }
+        // Disabled: nothing is measured or changed.
+        {
+            std::vector<int16_t> pcm = make_sine(2600.0, 0.3, 22050);
+            const std::vector<int16_t> before = pcm;
+            ipsaudio::LoudnessCond c;
+            c.enabled = false;
+            const ipsaudio::LoudnessResult r = ipsaudio::loudness_apply(pcm, 1, 22050, c);
+            check(r.valid && r.in_range && !r.adjusted && pcm == before,
+                  "loudness: disabled leaves PCM alone");
+        }
+        // Stereo channels are measured together and scaled by the same gain.
+        {
+            std::vector<int16_t> pcm = make_sine(1500.0, 0.3, 44100);
+            std::vector<int16_t> stereo(pcm.size() * 2);
+            for (size_t i = 0; i < pcm.size(); ++i) {
+                stereo[2 * i] = pcm[i];
+                stereo[2 * i + 1] = pcm[i];
+            }
+            ipsaudio::LoudnessCond c;
+            const ipsaudio::LoudnessResult r = ipsaudio::loudness_apply(stereo, 2, 44100, c);
+            check(r.valid && r.adjusted &&
+                      std::fabs(r.rms_after_db - c.target_db) <= c.tolerance_db + 0.1,
+                  "loudness: stereo tone reaches target");
+        }
     }
 
     if (g_fail) {

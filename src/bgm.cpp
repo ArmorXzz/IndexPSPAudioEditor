@@ -682,9 +682,46 @@ void Psbgm::unstage(int index) {
     }
 }
 
+std::vector<std::pair<int, std::vector<std::uint8_t>>> Psbgm::staged_images() const {
+    std::vector<std::pair<int, std::vector<std::uint8_t>>> out;
+    out.reserve(over_.size());
+    for (const auto& kv : over_) out.emplace_back(kv.first, kv.second);
+    return out;
+}
+
+bool Psbgm::restore_staged(int index, std::vector<std::uint8_t> image, std::string* err) {
+    if (tracks_.empty()) {
+        if (err) *err = "nothing loaded";
+        return false;
+    }
+    if (index < 0) {
+        if (err) *err = "bad track index";
+        return false;
+    }
+    if (image.size() < 44 || std::memcmp(image.data(), "RIFF", 4) != 0 ||
+        std::memcmp(image.data() + 8, "WAVE", 4) != 0) {
+        if (err) *err = "staged image is not a RIFF/WAVE file";
+        return false;
+    }
+    if (static_cast<std::size_t>(index) > tracks_.size()) {
+        if (err) *err = "staged image is outside the track table";
+        return false;
+    }
+    if (static_cast<std::size_t>(index) == tracks_.size()) {
+        BgmTrack t;
+        t.index = index;
+        tracks_.push_back(t);
+    }
+    over_[index] = std::move(image);
+    refresh_track(index);
+    return true;
+}
+
 bool Psbgm::append_track(const std::string& wav, std::uint32_t rate, std::int64_t loop_start,
                           std::int64_t loop_end, const std::string& at3tool, std::string* err,
-                          ProgressFn progress, void* ctx) {
+                          ProgressFn progress, void* ctx, const LoudnessCond* loudness,
+                          LoudnessResult* loudness_result) {
+    if (loudness_result) *loudness_result = LoudnessResult();
     if (tracks_.empty()) {
         if (err) *err = "nothing loaded";
         return false;
@@ -699,7 +736,8 @@ bool Psbgm::append_track(const std::string& wav, std::uint32_t rate, std::int64_
     const std::string tmp_wav = choose_temp_dir("") + "\\indexpspaudio_append.tmp.wav";
     const std::string tmp_at3 = dir + "ipsaudio_append.tmp.at3";
     std::uint32_t frames = 0;
-    if (!wav_to_at3_input(wav, rate, tmp_wav, &frames, err, progress, ctx)) {
+    if (!wav_to_at3_input(wav, rate, tmp_wav, &frames, err, progress, ctx, loudness,
+                          loudness_result)) {
         std::remove(tmp_wav.c_str());
         return false;
     }
@@ -1298,12 +1336,19 @@ Psbgm::Decoder Psbgm::find_encoder(const std::string& exe_dir, const std::string
 
 bool Psbgm::wav_to_at3_input(const std::string& in_wav, std::uint32_t rate,
                              const std::string& out_wav, std::uint32_t* frames,
-                             std::string* err, ProgressFn progress, void* ctx) {
+                             std::string* err, ProgressFn progress, void* ctx,
+                             const LoudnessCond* loudness, LoudnessResult* loudness_result) {
+    if (loudness_result) *loudness_result = LoudnessResult();
     if (progress) progress(2, PROG_READ, ctx);
     std::vector<std::int16_t> pcm;
     std::uint32_t src_rate = 0;
     if (!read_wav_stereo16(in_wav, &pcm, &src_rate, err)) return false;
     if (progress) progress(12, PROG_READ, ctx);
+    if (loudness && loudness->enabled && !pcm.empty()) {
+        const LoudnessResult lr = loudness_apply(pcm, 2, src_rate, *loudness);
+        if (loudness_result) *loudness_result = lr;
+        logf("loudness: %s %s", in_wav.c_str(), loudness_describe(lr).c_str());
+    }
     const std::size_t n = pcm.size() / 2;
     if (n == 0) {
         if (err) *err = "the WAV file contains no samples";
@@ -1383,7 +1428,9 @@ bool Psbgm::encode_at3(const std::string& at3tool, const std::string& wav,
 bool Psbgm::replace_from_wav(int index, const std::string& wav, const std::string& at3tool,
                              std::int64_t loop_start, std::int64_t loop_end,
                              std::string* err, std::uint32_t scale_from_total,
-                             ProgressFn progress, void* ctx) {
+                             ProgressFn progress, void* ctx, const LoudnessCond* loudness,
+                             LoudnessResult* loudness_result) {
+    if (loudness_result) *loudness_result = LoudnessResult();
     const BgmTrack* t = track(index);
     if (!t) {
         if (err) *err = "no such track";
@@ -1400,7 +1447,8 @@ bool Psbgm::replace_from_wav(int index, const std::string& wav, const std::strin
     const std::string tmp_wav = join_path(tdir, "indexpspaudio_encode.tmp.wav");
     const std::string tmp_at3 = join_path(tdir, "indexpspaudio_encode.tmp.at3");
     std::uint32_t frames = 0;
-    if (!wav_to_at3_input(wav, t->rate ? t->rate : 44100, tmp_wav, &frames, err, progress, ctx))
+    if (!wav_to_at3_input(wav, t->rate ? t->rate : 44100, tmp_wav, &frames, err, progress, ctx,
+                          loudness, loudness_result))
         return false;
     if (scale_from_total > 0 && loop_start >= 0) {
         // scale_from_total = the old track's total sample count: the caller passed loop

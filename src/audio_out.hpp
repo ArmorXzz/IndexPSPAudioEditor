@@ -48,4 +48,9 @@ bool ao_seek(uint32_t frame);
 void ao_pause();
 void ao_resume();
 
+// Level meter (Audition-style): peak and RMS (effective) value in dBFS of a
+// short window just before the current playback position (~40 ms).  Returns
+// false when nothing is playing or no level is available.
+bool ao_levels(double* peak_db, double* rms_db);
+
 }  // namespace ipsaudio

@@ -13,6 +13,9 @@ Single `.exe`, no runtime dependencies.
 ![PSPBGM](docs/img/gui_bgm_en.png)
 ![A-B loop editor](docs/img/ab_editor_en.png)
 ![Loading window](docs/img/loading_en.png)
+![Loudness matching](docs/img/loudness_en.png)
+![Snapshots](docs/img/snapshots_en.png)
+![Level meter](docs/img/meter_en.png)
 
 ## Features
 
@@ -43,6 +46,18 @@ Single `.exe`, no runtime dependencies.
 - **Responsive loading window**: *Replace WAV…*, *Append WAV…*, decoding a BGM waveform and *Save and
   export…* run on a worker thread and show an animated loading card (spinner, progress bar, current
   stage and percentage) instead of freezing the window
+- **Automatic loudness matching**: *Loudness condition…* (next to the A/B loop button) defines an
+  optional gain applied to every imported WAV so it lands on a target level — RMS or peak metric,
+  target (`-18 dBFS` default), tolerance (`±1 dB`), max boost (`+12 dB`), max cut (`-24 dB`),
+  optional peak ceiling (`-1 dBFS`), and four scope switches (PSPSND replace / append, PSPBGM
+  replace / append). The gain is measured on the 16-bit source before resampling / ATRAC3+ encoding;
+  the last measurement is shown in the dialog, appended to the status line and written to the log
+- **Level meter**: the transport card shows *Peak* and *RMS* bars (green / yellow / red, -60…0 dBFS)
+  with dBFS readouts while playing; after playback stops the bars fall back to `—`
+- **Snapshots**: *Snapshot…* saves the whole in-memory working state (open file, page/selection,
+  staged PSPSND samples + rates + appended records, staged PSPBGM tracks incl. appended, notes,
+  marks, applied state, switches and loudness condition) to `snapshots\<name>.json` and restores it
+  later without touching the audio file on disk
 - **Fine tuning with the keyboard**: focus the seek bar and use ←/→ for ±1 frame, Shift for ±10,
   Ctrl for ±100
 - **Play from the list**: **Space** pauses / resumes whatever is playing, **Enter** plays the selected
@@ -156,6 +171,22 @@ indexpspaudio other-list "E:\path\to\vaw"        # a folder or a single file
 indexpspaudio other-wav "E:\path\to\vaw\ame.vaw" -o ame.wav
 ```
 The same files can be previewed and decoded from the command line shown above.
+
+### Loudness matching, level meter and snapshots (v0.16.0)
+
+- **Loudness condition** settings live in `IndexPSPAudioEditor.ini` (`loud_enabled`, `loud_use_peak`,
+  `loud_target_db`, `loud_tolerance_db`, `loud_max_boost_db`, `loud_max_cut_db`, `loud_ceiling`,
+  `loud_ceiling_db`, `loud_snd_replace`, `loud_snd_append`, `loud_bgm_replace`, `loud_bgm_append`).
+  The condition is measured per imported file: `loudness_apply()` in `src/loudness.{hpp,cpp}` computes
+  peak/RMS on interleaved 16-bit PCM, clamps the gain to `[max_cut, max_boost]`, keeps the output peak
+  under the ceiling, and reports the applied gain; the status line carries a suffix such as
+  `loudness +3.20 dB` (or `loudness in range`) and the log records the detailed result.
+- **Snapshots** are plain JSON (see `src/json.hpp`, a small dependency-free JSON + base64 helper):
+  one file per snapshot in `snapshots\` next to the exe; `--snaptest <file>` verifies save → reload →
+  restore in one go. Restoring requires the original audio file (the BIN on disk is never modified).
+- **Headless checks**: `--loudtest <file>` (replaces one sample with a synthetic tone and reports the
+  loudness result), `--snaptest <file>`, `--playtest <file> <bmp>`, `--loudshot <file> <bmp>`,
+  `--snapshot <file> <bmp>`.
 
 ## Base files (original BINs)
 

@@ -2,10 +2,12 @@
 #pragma once
 #include <cstdint>
 #include <cstddef>
-#include <string>
-#include <vector>
 #include <map>
 #include <set>
+#include <string>
+#include <vector>
+
+#include "loudness.hpp"
 #include <utility>
 
 namespace ipsaudio {
@@ -157,7 +159,17 @@ public:
     // Everything is staged: call commit()/rebuild() to refresh the container index.
     bool append_sample(int seg, const std::string& wav, uint32_t rate, int64_t loop_start,
                        int64_t loop_end, std::string* err = nullptr,
-                       ProgressFn progress = nullptr, void* ctx = nullptr);
+                       ProgressFn progress = nullptr, void* ctx = nullptr,
+                       const LoudnessCond* loudness = nullptr,
+                       LoudnessResult* loudness_result = nullptr);
+
+    // Restores the metadata of a sample created by append_sample() (used when a
+    // snapshot is restored on top of a freshly loaded container: the audio bytes
+    // themselves are restored through `over`, this recreates the PPVA record and
+    // keeps the section's sample list sorted by index).
+    bool restore_sample_meta(int seg, int index, uint32_t rate, uint32_t size, bool has_loop,
+                             uint32_t loop_start_frame, uint32_t loop_end_frame,
+                             std::string* err = nullptr);
 
     // WAV: accepts integer PCM 8/16/24/32 and IEEE float 32/64, any channel count.
     // Output is always mono 16-bit; extra channels are averaged (not dropped).
@@ -201,7 +213,9 @@ public:
     // (0 means "match the original sample" unless keep_rate is set).
     bool stage_wav(int seg, int index, const std::string& wav, StageInfo* info,
                    std::string* err, bool keep_rate = false, uint32_t custom_rate = 0,
-                   ProgressFn progress = nullptr, void* ctx = nullptr);
+                   ProgressFn progress = nullptr, void* ctx = nullptr,
+                   const LoudnessCond* loudness = nullptr,
+                   LoudnessResult* loudness_result = nullptr);
     bool stage_silence(int seg, int index, StageInfo* info, std::string* err);
     // Rate-only edit of one existing sample: decode its current audio (the staged audio
     // when one is pending, otherwise the original) and resample it to new_rate, keeping

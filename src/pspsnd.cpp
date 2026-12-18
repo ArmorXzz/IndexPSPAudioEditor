@@ -1149,12 +1149,14 @@ bool Pspsnd::replace_wav_relayout(int seg, int index, const std::string& wav, si
 // the container is untouched until commit() rebuilds the index once for all edits.
 bool Pspsnd::stage_wav(int seg, int index, const std::string& wav, StageInfo* info,
                        std::string* err, bool keep_rate, uint32_t custom_rate,
-                       ProgressFn progress, void* ctx) {
+                       ProgressFn progress, void* ctx, const LoudnessCond* loudness,
+                       LoudnessResult* loudness_result) {
     const Sample* sp = find(seg, index);
     if (!sp) {
         if (err) *err = "sample not found";
         return false;
     }
+    if (loudness_result) *loudness_result = LoudnessResult();
     if (custom_rate != 0 && (custom_rate < 4000 || custom_rate > 96000)) {
         if (err) *err = "unsupported sample rate (4000..96000 Hz)";
         return false;
@@ -1165,6 +1167,11 @@ bool Pspsnd::stage_wav(int seg, int index, const std::string& wav, StageInfo* in
     if (progress) progress(2, PROG_READ, ctx);
     if (!read_wav(wav, &pcm, &rate, err, &wi)) return false;
     if (progress) progress(12, PROG_READ, ctx);
+    if (loudness && loudness->enabled && !pcm.empty()) {
+        const LoudnessResult lr = loudness_apply(pcm, 1, rate, *loudness);
+        if (loudness_result) *loudness_result = lr;
+        logf("loudness: seg %d #%d %s", seg, index, loudness_describe(lr).c_str());
+    }
     const uint32_t dst_rate = custom_rate ? custom_rate : ((keep_rate && rate) ? rate : sp->rate);
     StageInfo si;
     si.src_rate = rate;
@@ -1380,7 +1387,9 @@ bool Pspsnd::commit(const std::string& out, size_t* bytes, std::string* err,
 
 bool Pspsnd::append_sample(int seg, const std::string& wav, uint32_t rate, int64_t loop_start,
                            int64_t loop_end, std::string* err, ProgressFn progress,
-                           void* ctx) {
+                           void* ctx, const LoudnessCond* loudness,
+                           LoudnessResult* loudness_result) {
+    if (loudness_result) *loudness_result = LoudnessResult();
     if (raw) {
         if (err) *err = "a raw single-section file cannot hold extra samples";
         return false;
@@ -1397,6 +1406,11 @@ bool Pspsnd::append_sample(int seg, const std::string& wav, uint32_t rate, int64
     if (progress) progress(2, PROG_READ, ctx);
     if (!read_wav(wav, &pcm, &src_rate, err, nullptr)) return false;
     if (progress) progress(12, PROG_READ, ctx);
+    if (loudness && loudness->enabled && !pcm.empty()) {
+        const LoudnessResult lr = loudness_apply(pcm, 1, src_rate, *loudness);
+        if (loudness_result) *loudness_result = lr;
+        logf("loudness: append seg %d %s", seg, loudness_describe(lr).c_str());
+    }
     if (rate == 0) rate = src_rate;
     if (rate < 4000 || rate > 96000) {
         if (err) *err = "unsupported sample rate";
@@ -1439,6 +1453,47 @@ bool Pspsnd::append_sample(int seg, const std::string& wav, uint32_t rate, int64
     over[std::make_pair(seg, new_index)] = std::move(bytes);
     if (progress) progress(98, PROG_WRITE, ctx);
     logf("append: seg %d #%d rate=%u pcm=%zu", seg, new_index, rate, pcm.size());
+    return true;
+}
+
+bool Pspsnd::restore_sample_meta(int seg, int index, uint32_t in_rate, uint32_t in_size,
+                                 bool has_loop, uint32_t loop_start_frame,
+                                 uint32_t loop_end_frame, std::string* err) {
+    if (seg < 0 || seg >= (int)sections.size()) {
+        if (err) *err = "bad section index";
+        return false;
+    }
+    if (index < 0) {
+        if (err) *err = "bad sample index";
+        return false;
+    }
+    Section& sec = sections[(size_t)seg];
+    Sample sp;
+    sp.seg = seg;
+    sp.index = index;
+    sp.rate = in_rate;
+    sp.size = in_size;
+    sp.off = 0;
+    sp.abs_off = 0;
+    sp.has_loop = has_loop;
+    sp.loop_start_frame = has_loop ? loop_start_frame : 0;
+    sp.loop_end_frame = has_loop ? loop_end_frame : 0;
+    bool replaced = false;
+    for (Sample& s : sec.samples) {
+        if (s.index == index) {
+            s = sp;
+            replaced = true;
+            break;
+        }
+    }
+    if (!replaced) {
+        sec.samples.push_back(sp);
+        std::sort(sec.samples.begin(), sec.samples.end(),
+                  [](const Sample& a, const Sample& b) { return a.index < b.index; });
+    }
+    if ((int)sec.last < index) sec.last = (uint32_t)index;
+    logf("restore_sample_meta: seg %d #%d rate=%u size=%u loop=%d", seg, index, in_rate, in_size,
+         (int)has_loop);
     return true;
 }
 

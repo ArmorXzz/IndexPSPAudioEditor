@@ -1,3 +1,56 @@
+## v0.16.0 - 2026-12-19
+
+### Automatic loudness matching for imported audio
+
+* **New *Loudness condition…* window** (button in the note row, next to *A/B loop points…*): an optional
+  automatic gain applied to every imported WAV so the result lands on a target level instead of
+  sliding in quiet or clipping:
+  * metric **RMS (effective, default)** or **peak**; target (`-18 dBFS` default), allowed tolerance
+    (`±1 dB`), max boost (`+12 dB`), max cut (`-24 dB`), optional peak ceiling (`-1 dBFS`)
+  * the gain is measured on the 16-bit source PCM **before** resampling (PSPSND) or ATRAC3+ encoding
+    (PSPBGM), then applied in place: on the test tone `+7.02 dB` takes RMS from `-25.02` to `-18.00`
+    dBFS; when the peak ceiling would be crossed the gain is limited and the result says so
+  * scopes: PSPSND replace / append and PSPBGM replace / append, each switchable; the whole feature has
+    a master switch. Settings persist in `IndexPSPAudioEditor.ini` (`loud_*` keys)
+  * the last measurement is shown in the dialog (*Last import check*), appended to the status line
+    (`响度 +3.20 dB` / `响度已在允许范围`) and written to the run log
+  * unit tests cover target, in-tolerance no-op, boost/cut clamps, peak ceiling, disabled and stereo
+* **Level meter in the transport card**: while playing, the card shows current **peak** and **RMS**
+  levels as bars (green under -18 dBFS, yellow under -6, red above) with dBFS readouts, updated from a
+  real-time ~40 ms window at the playback position; idle shows `—` and the bars decay after stop.
+
+### Snapshots: save and restore the current edits
+
+* **New *Snapshot…* window** (button in the note row): saves the whole in-memory working state as a
+  JSON file under `<exe dir>\snapshots\` and restores it later:
+  * the open audio file (path, page, selected row), all staged PSPSND samples (audio data, custom
+    rate, live-rate-only rows, appended records), staged PSPBGM tracks (including appended ones, so
+    `smpl` loop edits survive), notes, colour marks, the applied-row state, the loop-play / rate-mode
+    switches and the loudness condition
+  * *Save current edits* writes `snapshots\<name>.json` (base64 payloads; 14.6 KB for one replaced
+    sample); *Restore* reloads the original container and re-applies everything without touching the
+    audio file on disk (the original BIN is still required)
+  * the list shows each snapshot's time, page and modification count, and automatic test snapshots
+    (`_autoshot`); a snapshot can be deleted and the folder opened; nothing is restored or deleted
+    without a confirmation
+  * a modified sample list survives a restart: for PSPSND appends the snapshot keeps the record
+    metadata (`rate`, `has_loop`, loop frames) and the new `Pspsnd::restore_sample_meta()` re-creates
+    the record on restore
+  * headless checks: `--snaptest <file>` saves, reloads, restores and compares pending edits, loop,
+    rate, bytes, notes, marks and the loudness condition; `--snapshot <file> <bmp>` takes the dialog
+    screenshot
+
+### Docs & tooling
+
+* `src/loudness.{hpp,cpp}` (loudness measurement + gain) and `src/json.hpp` (a dependency-free JSON +
+  base64 helper) added to the core library; `tests/test_core.cpp` gained 21 checks for both (JSON
+  round trip, base64 with embedded NUL, loudness target / in-range / clamps / ceiling / disabled /
+  stereo)
+* New probes: `--loudtest <file>`, `--snaptest <file>`, `--playtest <file> <bmp>`,
+  `--loudshot <file> <bmp>`, `--snapshot <file> <bmp>`; `--abtest` unchanged
+* Screenshots refreshed for all three pages and languages (`docs/img/gui_*.png`) plus
+  `loudness_*.png`, `snapshots_*.png` and `meter_*.png`
+
 ## v0.15.1 - 2026-12-17
 
 ### Transport bar follows the selected row while idle

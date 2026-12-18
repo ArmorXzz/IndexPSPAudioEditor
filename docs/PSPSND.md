@@ -346,3 +346,25 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
   `total=924 rate=22050`，行 20（5/1）`total=66612 rate=22045 A=33544 B=66611`；PSPBGM 行 0
   `total=1360799 A=75588 B=1360798`，行 4 `total=2790987 A=2211042 B=2790986`；外部页
   `total=133120 rate=44100`。`--shotrow <n>` 可指定截图时选中的行。
+
+## 17. 响度自动匹配、电平表与快照（v0.16.0）
+
+* 响度条件（`LoudnessCond`，`src/loudness.{hpp,cpp}`）：`enabled / use_peak / target_db(-18) / tolerance_db(1) /
+  max_boost_db(12) / max_cut_db(-24) / ceiling(true) / ceiling_db(-1) / snd_replace / snd_append / bgm_replace / bgm_append`。
+  测量对象是 16 位源 PCM（PSPSND 单声道、PSPBGM 立体声），**在重采样 / ATRAC3+ 编码之前**施加增益，因此编码结果直接带
+  正确响度。增益 = 目标 − 测量值；`|增益| ≤ 容差` → 不调整；先钳制 `[max_cut, max_boost]`，再受峰值上限约束
+  （`room = ceiling_db − peak_before`）；逐样本乘增益并限制在 ±`ceiling_db`（无上限时 ±32767）；结果含
+  `gain_db / peak_before / rms_before / peak_after / rms_after / ceiling_hit`，状态栏后缀与日志据此生成。
+  PSPSND 的 `stage_wav` / `append_sample` 与 PSPBGM 的 `replace_from_wav` / `append_track` 通过可选参数
+  `const LoudnessCond*, LoudnessResult*` 接入（`nullptr` = 不处理）。
+* 电平表：`audio_out` 新增 `ao_levels(double* peak_db, double* rms_db)`，在播放位置取约 40 ms 窗口的 16 位交织 PCM
+  计算峰值 / 有效值（dBFS）；界面用 `WM_TIMER 1`（33 ms）刷新，未播放时衰减回 `—`。
+* 快照：`snapshots\<名称>.json`（`src/json.hpp` 序列化，base64 存音频数据；`format=1`、`version="0.16.0"`）。字段：
+  `audio{path,rate_mode,loop_play}`、`loudness{...}`、`pspsnd{over[{seg,index,rate,data,appended,has_loop,loop_start_frame,
+  loop_end_frame}], rate_only[[seg,index]], notes[], marks[]}`、`psbgm{over[{index,data}], notes[], marks[]}`、`applied{...}`
+  （由暂存重建）。恢复：校验 `app`/`format` → 若原文件缺失则中止 → 重载底包 → 恢复 PSPSND `over/over_rate/rate_only`
+  （追加样本用新增的 `Pspsnd::restore_sample_meta(seg,index,rate,size,has_loop,ls,le,err)` 补回记录）→
+  `Psbgm::restore_staged(index, image, err)` 按索引升序恢复（含追加轨）→ 备注 / 标记 / 应用状态 / 开关 / 设置 → 重绘。
+* 验证：`tests.exe` 新增 21 项 JSON / 响度检查（真实文件实跑仍 OK）；`--loudtest`（+7.02 dB：RMS -25.02→-18.00、
+  peak -22.01→-14.99）、`--snaptest`（json 14668 B；恢复后 pending=1、loop=[50,200]、rate=22050、bytes=10096、loud -20/1.5
+  一致，磁盘写读 same=1）、`--playtest`（playing=1、seek 0→17408→47104、levels peak=-2.26 rms=-8.83 dBFS）全部 PASS。

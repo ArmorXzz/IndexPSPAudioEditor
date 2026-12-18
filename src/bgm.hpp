@@ -109,6 +109,11 @@ public:
     void clear_pending();
     // Drops the staged replacement of one track (no-op when there is none).
     void unstage(int index);
+    // Snapshot support: every staged image with its track index, and putting a
+    // previously captured image back into the staged map (no container write).
+    std::vector<std::pair<int, std::vector<std::uint8_t>>> staged_images() const;
+    bool restore_staged(int index, std::vector<std::uint8_t> image,
+                        std::string* err = nullptr);
 
     // Writes the rebuilt container (all staged changes applied at once) and
     // reloads it.
@@ -160,7 +165,9 @@ public:
     static bool wav_to_at3_input(const std::string& in_wav, std::uint32_t rate,
                                  const std::string& out_wav, std::uint32_t* frames,
                                  std::string* err,
-                                 ProgressFn progress = nullptr, void* ctx = nullptr);
+                                 ProgressFn progress = nullptr, void* ctx = nullptr,
+                                 const LoudnessCond* loudness = nullptr,
+                                 LoudnessResult* loudness_result = nullptr);
 
     // Runs `at3tool -e [-loop S E]`.  loop_start / loop_end are PCM sample indexes
     // in the *input* WAV (inclusive on both ends), or negative for no loop.
@@ -177,14 +184,18 @@ public:
                           std::int64_t loop_start, std::int64_t loop_end,
                           std::string* err = nullptr,
                           std::uint32_t scale_from_total = 0,
-                          ProgressFn progress = nullptr, void* ctx = nullptr);
+                          ProgressFn progress = nullptr, void* ctx = nullptr,
+                          const LoudnessCond* loudness = nullptr,
+                          LoudnessResult* loudness_result = nullptr);
 
     // Appends a brand-new track: the WAV is resampled to `rate`, encoded with at3tool and
     // put at the end of the container.  The table and the container are rebuilt on commit().
     bool append_track(const std::string& wav, std::uint32_t rate, std::int64_t loop_start,
                       std::int64_t loop_end, const std::string& at3tool,
                       std::string* err = nullptr,
-                      ProgressFn progress = nullptr, void* ctx = nullptr);
+                      ProgressFn progress = nullptr, void* ctx = nullptr,
+                      const LoudnessCond* loudness = nullptr,
+                      LoudnessResult* loudness_result = nullptr);
 
     // Empty string when the container is consistent, otherwise one line per
     // problem.

@@ -13,6 +13,9 @@
 ![PSPBGM](docs/img/gui_bgm_zh.png)
 ![A-B 循环点窗口](docs/img/ab_editor_zh.png)
 ![加载窗口](docs/img/loading_zh.png)
+![响度匹配](docs/img/loudness_zh.png)
+![快照](docs/img/snapshots_zh.png)
+![电平表](docs/img/meter_zh.png)
 
 ## 功能
 
@@ -49,6 +52,16 @@
   它取代了旧版的内联循环输入框与进度条上的“循环点模式”（旧版 A/B 改动只停在暂存层，从未写进音频）
 - **异步加载窗口**：*替换 WAV…*、*追加 WAV…*、解码 BGM 波形、*保存并导出…* 都在工作线程里执行，
   并弹出带动画的加载卡片（旋转弧、进度条、当前阶段与百分比），界面不再卡死无响应
+- **导入音频自动响度匹配**：*响度条件…*（A/B 循环点按钮旁）为每次导入的 WAV 定义可选增益，使其落在目标响度上——
+  指标可选有效值（RMS，默认）或峰值，目标值（默认 `-18 dBFS`）、允许误差（`±1 dB`）、最大提升（`+12 dB`）、
+  最大衰减（`-24 dB`）、可选的峰值上限（`-1 dBFS`），以及四个作用范围开关（PSPSND 替换 / 追加、PSPBGM 替换 / 追加）。
+  增益在 16 位源 PCM 上测量（重采样 / ATRAC3+ 编码之前）；最近一次检查结果显示在对话框、状态栏（如 `响度 +3.20 dB`）
+  和日志里
+- **电平表**：播放时传输条卡片显示**峰值**与**有效值**电平条（-60…0 dBFS，绿 / 黄 / 红三段）与 dBFS 读数；
+  停止后回落为 `—`
+- **快照**：*暂存 / 恢复…* 把整个内存中的工作状态（打开的文件、页面与选中行、暂存的 PSPSND 样本 / 采样率 / 追加记录、
+  暂存的 PSPBGM 轨道（含追加）、备注、标记、应用状态、开关与响度条件）保存为 `snapshots\<名称>.json`，之后可恢复，
+  不会改动磁盘上的音频文件
 - **键盘微调**：焦点在进度条上时，←/→ 为 ±1 帧，Shift 为 ±10，Ctrl 为 ±100
 - 无闪烁绘制（进度条与按钮行双缓冲，时钟标签不再逐帧擦除重绘）
 - **导入任意 WAV**（PSPSND）：读取源格式（8/16/24/32 位整数、32/64 位浮点、单/双声道），
@@ -124,6 +137,18 @@ indexpspaudio other-list "E:\路径\vaw"          # 可以是文件夹或单个�
 indexpspaudio other-wav "E:\路径\vaw\ame.vaw" -o ame.wav
 ```
 同样的文件也可以用上面的命令行参数试听与导出。
+
+### 响度自动匹配、电平表与快照（v0.16.0）
+
+* 响度条件保存在程序目录的 ini（`loud_enabled`、`loud_use_peak`、`loud_target_db`、`loud_tolerance_db`、
+  `loud_max_boost_db`、`loud_max_cut_db`、`loud_ceiling`、`loud_ceiling_db`、`loud_snd_replace`、`loud_snd_append`、
+  `loud_bgm_replace`、`loud_bgm_append`）。测量与施加由 `src/loudness.{hpp,cpp}` 的 `loudness_apply()` 完成：
+  在 16 位交织 PCM 上算峰值 / 有效值，增益钳制在 `[max_cut, max_boost]`，峰值不超过上限，并返回施加的增益；
+  状态栏追加如 ` · 响度 +3.20 dB`（在范围内时 ` · 响度已在允许范围`），日志写入详细结果。
+* 快照是普通 JSON（`src/json.hpp`，无依赖的 JSON + base64 小工具），每个快照一个文件，存在 exe 旁的 `snapshots\`；
+  恢复需要原始音频文件（磁盘上的 BIN 不会被修改）；恢复后会重载底包并重新套用暂存内容。
+* 无头自检：`--loudtest <文件>`（用合成音替换一条样本并报告响度结果）、`--snaptest <文件>`、`--playtest <文件> <bmp>`、
+  `--loudshot <文件> <bmp>`、`--snapshot <文件> <bmp>`。
 
 ## 底包（原版 BIN）
 

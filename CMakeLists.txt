@@ -16,6 +16,7 @@ add_library(ipsaudio_core STATIC
   src/marks.cpp
   src/log.cpp
   src/i18n.cpp
+  src/loudness.cpp
   src/embedded.cpp
   src/audio_other.cpp
   src/snd_names.cpp

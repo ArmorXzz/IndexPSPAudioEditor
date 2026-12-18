@@ -29,8 +29,10 @@
 #include <algorithm>
 #include <cmath>
 #include <cstdlib>
+#include <cstdio>
 #include <cstring>
 #include <functional>
+#include <map>
 #include <string>
 #include <vector>
 
@@ -47,6 +49,8 @@
 #include "pspsnd.hpp"
 #include "snd_names.hpp"
 #include "ui_font.hpp"
+#include "loudness.hpp"
+#include "json.hpp"
 
 using ipsaudio::Lang;
 using ipsaudio::Notes;
@@ -109,6 +113,31 @@ int rowHeight();
 bool saveShot(HWND hwnd, const wchar_t* path);
 std::string exeDir();   // directory of the executable (for tool lookup)
 ipsaudio::Psbgm::Decoder g_decoder;   // ATRAC3+ backend (ffmpeg or at3tool)
+
+// ---- v0.16.0: loudness matching, level meter and snapshots --------------------
+// The implementations live in the block inserted right before doReplace().
+const int kMeterId = 1034;
+const int kLoudBtnId = 1035;
+const int kSnapBtnId = 1036;
+const int kLoudIdEnable = 3101, kLoudIdRms = 3102, kLoudIdPeak = 3103, kLoudIdTarget = 3104,
+          kLoudIdTol = 3105, kLoudIdBoost = 3106, kLoudIdCut = 3107, kLoudIdCeilOn = 3108,
+          kLoudIdCeil = 3109, kLoudIdSndRep = 3110, kLoudIdSndApp = 3111, kLoudIdBgmRep = 3112,
+          kLoudIdBgmApp = 3113, kLoudIdLast = 3114, kLoudIdHint = 3115, kLoudIdMsg = 3116,
+          kLoudIdReset = 3117;
+const int kSnapIdList = 3201, kSnapIdName = 3202, kSnapIdSave = 3203, kSnapIdDelete = 3205,
+          kSnapIdOpenDir = 3206, kSnapIdMsg = 3208, kSnapIdHint = 3209, kSnapIdInfo = 3210;
+HWND g_meter = nullptr;
+bool g_showMeter = true;
+double g_meterPeakDb = -120.0, g_meterRmsDb = -120.0;
+bool g_meterValid = false;
+ipsaudio::LoudnessCond g_loud;
+std::wstring g_loudLastItem, g_loudLastText;
+std::wstring g_loudAutoShot, g_snapAutoShot, g_playTestBmp;
+std::map<int, int> g_snd_base_last;
+void snd_capture_base();
+void meter_reset();
+bool openLoudnessDialog(HWND parent);
+void openSnapshotDialog(HWND parent);
 
 // The note currently shown in the edit box, so a selection change knows what to
 // write back (and whether anything has to be written at all).
@@ -1423,6 +1452,10 @@ void layout(HWND hwnd) {
         const int infoY = chkY + rowHeight() + 6;
         MoveWindow(g_loopInfo, seekX, infoY, seekRight - seekX, rowHeight(), TRUE);
     }
+    if (g_meter && IsWindowVisible(g_meter)) {
+        const int meterY = chkY + rowHeight() + 6 + rowHeight() + 6;
+        MoveWindow(g_meter, seekX, meterY, seekRight - seekX, 40, TRUE);
+    }
 
     // ---- note + loop editors: note+save, loop start/end+save, rate at the far right
     const int row3 = card.bottom + 10;
@@ -1441,6 +1474,14 @@ void layout(HWND hwnd) {
         // the inline start/end editors stay hidden and this button opens the editor.
         MoveWindow(GetDlgItem(hwnd, 1025), x, row3, 136, editH, TRUE);
         x += 136 + 14;
+    }
+    if (IsWindowVisible(GetDlgItem(hwnd, kLoudBtnId))) {
+        MoveWindow(GetDlgItem(hwnd, kLoudBtnId), x, row3, 132, editH, TRUE);
+        x += 132 + 8;
+    }
+    if (IsWindowVisible(GetDlgItem(hwnd, kSnapBtnId))) {
+        MoveWindow(GetDlgItem(hwnd, kSnapBtnId), x, row3, 132, editH, TRUE);
+        x += 132 + 8;
     }
     const int rateEditW = 74;
     const int rateEditX = card.right - rateEditW;
@@ -1696,6 +1737,8 @@ void doOpen(HWND hwnd) {
     g_top_tab[g_tab] = 0;
     g_sel_tab[g_tab] = -1;
     fillList();
+    if (kind == KIND_SND) snd_capture_base();
+    meter_reset();
 
     wchar_t st[300];
     if (bgm) {
@@ -1801,7 +1844,7 @@ RECT card_rect(HWND hwnd) {
     // The loop check boxes only exist on the container pages; the external-file
     // page just needs the play/stop buttons and the seek bar.
     const bool compact = (g_kind == KIND_OTHER || g_kind == KIND_NONE);
-    const int cardH = compact ? 84 : (rowHeight() * 4 + 68);
+    const int cardH = compact ? 84 : (rowHeight() * 4 + 80);
     const int top = pad + (rowHeight() + 8) + 8 + branch_row_h(hwnd) + btnH + 10;
     RECT r{pad, top, rc.right - pad, top + cardH};
     return r;
@@ -3557,6 +3600,1656 @@ bool ends_with_ci(const std::wstring& path, const wchar_t* suffix) {
 
 // PSPSND: stage one replacement (WAV -> mono 16-bit -> original rate -> PS-ADPCM).
 // PSPBGM: stage one complete ATRAC3+ track.
+
+// ============================================================================
+// v0.16.0: automatic loudness matching, level meter and snapshot dialogs
+// ----------------------------------------------------------------------------
+// This block is inserted right before doReplace()/doAppend() so the two import
+// handlers and the WndProc below can use it.  The modal dialogs follow the same
+// recipe as openLoopDialog(): a plain popup window with its own message loop.
+// ============================================================================
+
+std::wstring v16_trim(const std::wstring& s) {
+    size_t a = 0, b = s.size();
+    while (a < b && (s[a] == L' ' || s[a] == L'\t' || s[a] == L'\r' || s[a] == L'\n')) ++a;
+    while (b > a && (s[b - 1] == L' ' || s[b - 1] == L'\t' || s[b - 1] == L'\r' || s[b - 1] == L'\n'))
+        --b;
+    return s.substr(a, b - a);
+}
+
+bool v16_parse_number(const std::wstring& text, double lo, double hi, double* out) {
+    const std::wstring t = v16_trim(text);
+    if (t.empty()) return false;
+    wchar_t* end = nullptr;
+    const double v = wcstod(t.c_str(), &end);
+    if (!end || end == t.c_str()) return false;
+    while (*end == L' ' || *end == L'\t') ++end;
+    if (*end != L'\0') return false;
+    if (!(v >= lo && v <= hi)) return false;
+    *out = v;
+    return true;
+}
+
+void v16_set_text(HWND edit, double v) {
+    wchar_t b[48];
+    swprintf(b, 48, L"%.2f", v);
+    SetWindowTextW(edit, b);
+}
+
+std::wstring v16_now_text(bool compact) {
+    SYSTEMTIME st;
+    GetLocalTime(&st);
+    wchar_t b[64];
+    if (compact)
+        swprintf(b, 64, L"%04d%02d%02d_%02d%02d%02d", st.wYear, st.wMonth, st.wDay, st.wHour,
+                 st.wMinute, st.wSecond);
+    else
+        swprintf(b, 64, L"%04d-%02d-%02d %02d:%02d:%02d", st.wYear, st.wMonth, st.wDay, st.wHour,
+                 st.wMinute, st.wSecond);
+    return b;
+}
+
+bool v16_pref_flag(const std::string& v, bool def) {
+    if (v.empty()) return def;
+    return !(v == "0" || v == "false" || v == "off");
+}
+
+double v16_pref_double(const char* key, double def) {
+    const std::string v = ipsaudio::pref_get(g_exePath.c_str(), key);
+    if (v.empty()) return def;
+    wchar_t* end = nullptr;
+    const std::wstring w = widen(v);
+    const double x = wcstod(w.c_str(), &end);
+    return (end && end != w.c_str()) ? x : def;
+}
+
+void loud_load_prefs() {
+    const char* exe = g_exePath.c_str();
+    g_loud.enabled = v16_pref_flag(ipsaudio::pref_get(exe, "loud_enabled"), g_loud.enabled);
+    g_loud.use_peak = v16_pref_flag(ipsaudio::pref_get(exe, "loud_use_peak"), g_loud.use_peak);
+    g_loud.target_db = v16_pref_double("loud_target_db", g_loud.target_db);
+    g_loud.tolerance_db = v16_pref_double("loud_tolerance_db", g_loud.tolerance_db);
+    g_loud.max_boost_db = v16_pref_double("loud_max_boost_db", g_loud.max_boost_db);
+    g_loud.max_cut_db = v16_pref_double("loud_max_cut_db", g_loud.max_cut_db);
+    g_loud.ceiling = v16_pref_flag(ipsaudio::pref_get(exe, "loud_ceiling"), g_loud.ceiling);
+    g_loud.ceiling_db = v16_pref_double("loud_ceiling_db", g_loud.ceiling_db);
+    g_loud.snd_replace = v16_pref_flag(ipsaudio::pref_get(exe, "loud_snd_replace"), g_loud.snd_replace);
+    g_loud.snd_append = v16_pref_flag(ipsaudio::pref_get(exe, "loud_snd_append"), g_loud.snd_append);
+    g_loud.bgm_replace = v16_pref_flag(ipsaudio::pref_get(exe, "loud_bgm_replace"), g_loud.bgm_replace);
+    g_loud.bgm_append = v16_pref_flag(ipsaudio::pref_get(exe, "loud_bgm_append"), g_loud.bgm_append);
+    // A hand-edited ini must not leave nonsensical numbers in memory.
+    const ipsaudio::LoudnessCond def;
+    auto clamp = [](double v, double lo, double hi, double dflt) {
+        return (v >= lo && v <= hi) ? v : dflt;
+    };
+    g_loud.target_db = clamp(g_loud.target_db, -60.0, 0.0, def.target_db);
+    g_loud.tolerance_db = clamp(g_loud.tolerance_db, 0.0, 12.0, def.tolerance_db);
+    g_loud.max_boost_db = clamp(g_loud.max_boost_db, 0.0, 36.0, def.max_boost_db);
+    g_loud.max_cut_db = clamp(g_loud.max_cut_db, -60.0, 0.0, def.max_cut_db);
+    g_loud.ceiling_db = clamp(g_loud.ceiling_db, -60.0, 0.0, def.ceiling_db);
+}
+
+void loud_save_prefs() {
+    const char* exe = g_exePath.c_str();
+    auto b = [exe](const char* k, bool v) { ipsaudio::pref_set(exe, k, v ? "1" : "0"); };
+    auto d = [exe](const char* k, double v) {
+        char buf[64];
+        std::snprintf(buf, sizeof buf, "%.4f", v);
+        ipsaudio::pref_set(exe, k, buf);
+    };
+    b("loud_enabled", g_loud.enabled);
+    b("loud_use_peak", g_loud.use_peak);
+    d("loud_target_db", g_loud.target_db);
+    d("loud_tolerance_db", g_loud.tolerance_db);
+    d("loud_max_boost_db", g_loud.max_boost_db);
+    d("loud_max_cut_db", g_loud.max_cut_db);
+    b("loud_ceiling", g_loud.ceiling);
+    d("loud_ceiling_db", g_loud.ceiling_db);
+    b("loud_snd_replace", g_loud.snd_replace);
+    b("loud_snd_append", g_loud.snd_append);
+    b("loud_bgm_replace", g_loud.bgm_replace);
+    b("loud_bgm_append", g_loud.bgm_append);
+}
+
+ipsaudio::json::Value v16_loud_to_json(const ipsaudio::LoudnessCond& c) {
+    using ipsaudio::json::Value;
+    Value o = Value::object();
+    o.set("enabled", Value::boolean(c.enabled));
+    o.set("use_peak", Value::boolean(c.use_peak));
+    o.set("target_db", Value::number(c.target_db));
+    o.set("tolerance_db", Value::number(c.tolerance_db));
+    o.set("max_boost_db", Value::number(c.max_boost_db));
+    o.set("max_cut_db", Value::number(c.max_cut_db));
+    o.set("ceiling", Value::boolean(c.ceiling));
+    o.set("ceiling_db", Value::number(c.ceiling_db));
+    o.set("snd_replace", Value::boolean(c.snd_replace));
+    o.set("snd_append", Value::boolean(c.snd_append));
+    o.set("bgm_replace", Value::boolean(c.bgm_replace));
+    o.set("bgm_append", Value::boolean(c.bgm_append));
+    return o;
+}
+
+void v16_loud_from_json(const ipsaudio::json::Value& o, ipsaudio::LoudnessCond* c) {
+    if (!o.is_object()) return;
+    ipsaudio::LoudnessCond def;
+    c->enabled = o.flag("enabled", def.enabled);
+    c->use_peak = o.flag("use_peak", def.use_peak);
+    c->target_db = o.num("target_db", def.target_db);
+    c->tolerance_db = o.num("tolerance_db", def.tolerance_db);
+    c->max_boost_db = o.num("max_boost_db", def.max_boost_db);
+    c->max_cut_db = o.num("max_cut_db", def.max_cut_db);
+    c->ceiling = o.flag("ceiling", def.ceiling);
+    c->ceiling_db = o.num("ceiling_db", def.ceiling_db);
+    c->snd_replace = o.flag("snd_replace", def.snd_replace);
+    c->snd_append = o.flag("snd_append", def.snd_append);
+    c->bgm_replace = o.flag("bgm_replace", def.bgm_replace);
+    c->bgm_append = o.flag("bgm_append", def.bgm_append);
+}
+
+std::wstring v16_metric_text(bool use_peak) {
+    return T(use_peak ? ipsaudio::S_LOUD_PEAK : ipsaudio::S_LOUD_RMS);
+}
+
+// Returns an empty string when the condition is usable, otherwise a reason built
+// from the localized field names and the valid range.
+std::wstring v16_loud_validate(const ipsaudio::LoudnessCond& c) {
+    auto bad = [](ipsaudio::StrId label, const wchar_t* range) {
+        return std::wstring(T(label)) + L" " + range;
+    };
+    if (!(c.target_db >= -60.0 && c.target_db <= 0.0))
+        return bad(ipsaudio::S_LOUD_TARGET, L"[-60, 0]");
+    if (!(c.tolerance_db >= 0.0 && c.tolerance_db <= 12.0))
+        return bad(ipsaudio::S_LOUD_TOL, L"[0, 12]");
+    if (!(c.max_boost_db >= 0.0 && c.max_boost_db <= 36.0))
+        return bad(ipsaudio::S_LOUD_BOOST, L"[0, 36]");
+    if (!(c.max_cut_db < 0.0 && c.max_cut_db >= -60.0))
+        return bad(ipsaudio::S_LOUD_CUT, L"[-60, 0)");
+    if (c.ceiling && !(c.ceiling_db >= -60.0 && c.ceiling_db <= 0.0))
+        return bad(ipsaudio::S_LOUD_CEIL, L"[-60, 0]");
+    if (c.use_peak && c.ceiling && c.target_db > c.ceiling_db + 0.001)
+        return std::wstring(T(ipsaudio::S_LOUD_TARGET)) + L" / " + T(ipsaudio::S_LOUD_CEIL);
+    return L"";
+}
+
+std::wstring v16_loud_result_text(const ipsaudio::LoudnessResult& r,
+                                  const ipsaudio::LoudnessCond& c, bool applied) {
+    if (!applied || !r.valid) return T(ipsaudio::S_LOUD_RES_NONE);
+    const std::wstring metric = v16_metric_text(c.use_peak);
+    wchar_t b[400];
+    if (r.adjusted) {
+        const double before = c.use_peak ? r.peak_before_db : r.rms_before_db;
+        const double after = c.use_peak ? r.peak_after_db : r.rms_after_db;
+        swprintf(b, 400, T(ipsaudio::S_LOUD_RES_ADJ), r.gain_db, metric.c_str(), before, after,
+                 r.peak_before_db, r.peak_after_db);
+        std::wstring out = b;
+        if (r.ceiling_hit) {
+            wchar_t c2[160];
+            swprintf(c2, 160, T(ipsaudio::S_LOUD_RES_CEIL), c.ceiling_db);
+            out += c2;
+        }
+        return out;
+    }
+    const double measured = c.use_peak ? r.peak_before_db : r.rms_before_db;
+    swprintf(b, 400, T(ipsaudio::S_LOUD_RES_RANGE), metric.c_str(), measured, c.target_db,
+             c.tolerance_db);
+    return b;
+}
+
+std::wstring v16_loud_status_suffix(const ipsaudio::LoudnessResult& r,
+                                    const ipsaudio::LoudnessCond* cond) {
+    if (!cond || !r.valid) return L"";
+    if (r.adjusted) {
+        wchar_t b[120];
+        swprintf(b, 120, T(ipsaudio::S_LOUD_ST_ADJ), r.gain_db);
+        std::wstring s = L" · ";
+        s += b;
+        if (r.ceiling_hit) s += T(ipsaudio::S_LOUD_ST_CEIL);
+        return s;
+    }
+    if (r.in_range) return std::wstring(L" · ") + T(ipsaudio::S_LOUD_ST_RANGE);
+    return L"";
+}
+
+void v16_loud_record(const std::wstring& item, const ipsaudio::LoudnessResult& r,
+                     const ipsaudio::LoudnessCond* cond, bool applied) {
+    g_loudLastItem = item;
+    const ipsaudio::LoudnessCond use = cond ? *cond : ipsaudio::LoudnessCond();
+    const std::wstring res = v16_loud_result_text(r, use, applied);
+    wchar_t b[700];
+    swprintf(b, 700, T(ipsaudio::S_LOUD_LAST_FMT), item.c_str(), res.c_str());
+    g_loudLastText = b;
+}
+
+// ---- level meter: 40px high strip inside the transport card --------------------------------
+const wchar_t* kMeterClass = L"IPSAudioMeterClass";
+
+void meter_paint(HWND h) {
+    PAINTSTRUCT ps;
+    HDC dc = BeginPaint(h, &ps);
+    RECT rc;
+    GetClientRect(h, &rc);
+    const int W = rc.right - rc.left, H = rc.bottom - rc.top;
+    if (W <= 0 || H <= 0) {
+        EndPaint(h, &ps);
+        return;
+    }
+    HDC mem = CreateCompatibleDC(dc);
+    HBITMAP bmp = CreateCompatibleBitmap(dc, W, H);
+    HGDIOBJ old = SelectObject(mem, bmp);
+    HBRUSH bg = CreateSolidBrush(kCard);
+    FillRect(mem, &rc, bg);
+    DeleteObject(bg);
+    HFONT f = ipsaudio::ui_font();
+    HGDIOBJ of = f ? SelectObject(mem, f) : nullptr;
+    SetBkMode(mem, TRANSPARENT);
+
+    const bool playing = ipsaudio::ao_playing();
+    const std::wstring head = std::wstring(T(ipsaudio::S_METER_TITLE)) + L"  ·  " +
+                              T(playing ? ipsaudio::S_METER_PLAY : ipsaudio::S_METER_IDLE);
+    RECT hr{2, 1, 172, 18};
+    draw_text(mem, hr, head.c_str(), playing ? kText : kMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+
+    const double vals[2] = {g_meterPeakDb, g_meterRmsDb};
+    const ipsaudio::StrId labs[2] = {ipsaudio::S_METER_PEAK, ipsaudio::S_METER_RMS};
+    for (int i = 0; i < 2; ++i) {
+        const int y = 1 + i * 19;
+        RECT lr{176, y, 226, y + 17};
+        draw_text(mem, lr, T(labs[i]), kMuted, DT_LEFT | DT_VCENTER | DT_SINGLELINE);
+        const int bx0 = 230;
+        const int bx1 = (W > 360) ? (W - 92) : (W - 70);
+        if (bx1 > bx0 + 8) {
+            RECT track{bx0, y + 4, bx1, y + 14};
+            round_box(mem, track, 5, kTrackBg, kTrackBg);
+            double db = vals[i];
+            double frac = (db + 60.0) / 60.0;
+            if (frac < 0.0) frac = 0.0;
+            if (frac > 1.0) frac = 1.0;
+            if (frac > 0.004) {
+                const COLORREF c = db >= -6.0 ? kRed : (db >= -18.0 ? RGB(0xD9, 0x9A, 0x1F) : kGreen);
+                RECT fill{bx0, y + 4, bx0 + (int)((bx1 - bx0) * frac), y + 14};
+                if (fill.right <= fill.left) fill.right = fill.left + 1;
+                round_box(mem, fill, 5, c, c);
+            }
+        }
+        wchar_t vb[48];
+        if (g_meterValid && vals[i] > -100.0)
+            swprintf(vb, 48, L"%.1f dB", vals[i]);
+        else
+            wcscpy(vb, L"--");
+        RECT vr{bx1 + 6, y, W - 2, y + 17};
+        draw_text(mem, vr, vb, g_meterValid ? kText : kMuted, DT_RIGHT | DT_VCENTER | DT_SINGLELINE);
+    }
+
+    if (of) SelectObject(mem, of);
+    BitBlt(dc, 0, 0, W, H, mem, 0, 0, SRCCOPY);
+    SelectObject(mem, old);
+    DeleteObject(bmp);
+    DeleteDC(mem);
+    EndPaint(h, &ps);
+}
+
+LRESULT CALLBACK meter_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
+    switch (msg) {
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT:
+            meter_paint(h);
+            return 0;
+    }
+    return DefWindowProcW(h, msg, wp, lp);
+}
+
+void meter_register_class(HINSTANCE inst) {
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = meter_proc;
+    wc.hInstance = inst;
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kMeterClass;
+    RegisterClassExW(&wc);
+}
+
+// Drives the meter from the 33 ms transport timer: fast attack, smooth release.
+void meter_update() {
+    if (!g_meter) return;
+    const bool playing = ipsaudio::ao_playing();
+    double p = -120.0, r = -120.0;
+    const bool got = playing && ipsaudio::ao_levels(&p, &r);
+    const double np = got ? p : -120.0;
+    const double nr = got ? r : -120.0;
+    auto ball = [](double cur, double nv, double rel) {
+        if (nv >= cur) return nv;
+        return cur + (nv - cur) * rel;
+    };
+    const double up = ball(g_meterPeakDb, np, 0.28);
+    const double ur = ball(g_meterRmsDb, nr, 0.28);
+    if (std::fabs(up - g_meterPeakDb) > 0.04 || std::fabs(ur - g_meterRmsDb) > 0.04 ||
+        g_meterValid != playing) {
+        g_meterPeakDb = up;
+        g_meterRmsDb = ur;
+        g_meterValid = playing;
+        InvalidateRect(g_meter, nullptr, FALSE);
+    }
+}
+
+void meter_reset() {
+    g_meterPeakDb = -120.0;
+    g_meterRmsDb = -120.0;
+    g_meterValid = false;
+    if (g_meter) InvalidateRect(g_meter, nullptr, FALSE);
+}
+
+// ---- shared dialog helpers ------------------------------------------------------------
+HBRUSH v16_dialog_bg_brush() {
+    static HBRUSH b = nullptr;
+    if (!b) b = CreateSolidBrush(kBg);
+    return b;
+}
+
+HBRUSH v16_dialog_card_brush() {
+    static HBRUSH b = nullptr;
+    if (!b) b = CreateSolidBrush(kCard);
+    return b;
+}
+
+HWND v16_make_dialog(HWND parent, const wchar_t* cls, const wchar_t* title, int cw, int ch) {
+    const DWORD dlgStyle = WS_POPUP | WS_CAPTION | WS_SYSMENU | WS_VISIBLE;
+    RECT wr{0, 0, cw, ch};
+    AdjustWindowRectEx(&wr, dlgStyle, FALSE, WS_EX_DLGMODALFRAME);
+    const int ow = wr.right - wr.left, oh = wr.bottom - wr.top;
+    RECT pr{0, 0, 0, 0};
+    if (parent) GetWindowRect(parent, &pr);
+    const int px = pr.left + ((pr.right - pr.left) - ow) / 2;
+    const int py = pr.top + ((pr.bottom - pr.top) - oh) / 2;
+    return CreateWindowExW(WS_EX_DLGMODALFRAME, cls, title, dlgStyle, px, py, ow, oh, parent,
+                           nullptr, GetModuleHandleW(nullptr), nullptr);
+}
+
+// ---- loudness dialog --------------------------------------------------------------------
+struct LoudDlg {
+    HWND wnd = nullptr;
+    HWND hwEnable = nullptr, hwRms = nullptr, hwPeak = nullptr;
+    HWND hwTarget = nullptr, hwTol = nullptr, hwBoost = nullptr, hwCut = nullptr;
+    HWND hwCeilOn = nullptr, hwCeil = nullptr;
+    HWND hwSndRep = nullptr, hwSndApp = nullptr, hwBgmRep = nullptr, hwBgmApp = nullptr;
+    HWND hwLast = nullptr, hwHint = nullptr, hwMsg = nullptr;
+    HWND hwOk = nullptr, hwCancel = nullptr, hwReset = nullptr;
+    ipsaudio::LoudnessCond cond;
+    bool msgErr = false;
+    bool ok = false;
+    bool ending = false;
+};
+
+LoudDlg* g_loudDlg = nullptr;
+
+const wchar_t* kLoudDlgClass = L"IPSAudioLoudDlgClass";
+
+void loud_set_msg(LoudDlg* st, const std::wstring& text, bool err) {
+    st->msgErr = err;
+    if (st->hwMsg) SetWindowTextW(st->hwMsg, text.c_str());
+    if (st->wnd) InvalidateRect(st->hwMsg, nullptr, TRUE);
+}
+
+void loud_fill_fields(LoudDlg* st, const ipsaudio::LoudnessCond& c) {
+    SendMessageW(st->hwEnable, BM_SETCHECK, c.enabled ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(st->hwRms, BM_SETCHECK, c.use_peak ? BST_UNCHECKED : BST_CHECKED, 0);
+    SendMessageW(st->hwPeak, BM_SETCHECK, c.use_peak ? BST_CHECKED : BST_UNCHECKED, 0);
+    v16_set_text(st->hwTarget, c.target_db);
+    v16_set_text(st->hwTol, c.tolerance_db);
+    v16_set_text(st->hwBoost, c.max_boost_db);
+    v16_set_text(st->hwCut, c.max_cut_db);
+    SendMessageW(st->hwCeilOn, BM_SETCHECK, c.ceiling ? BST_CHECKED : BST_UNCHECKED, 0);
+    v16_set_text(st->hwCeil, c.ceiling_db);
+    SendMessageW(st->hwSndRep, BM_SETCHECK, c.snd_replace ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(st->hwSndApp, BM_SETCHECK, c.snd_append ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(st->hwBgmRep, BM_SETCHECK, c.bgm_replace ? BST_CHECKED : BST_UNCHECKED, 0);
+    SendMessageW(st->hwBgmApp, BM_SETCHECK, c.bgm_append ? BST_CHECKED : BST_UNCHECKED, 0);
+    const bool on = c.enabled != 0;
+    EnableWindow(st->hwRms, on);
+    EnableWindow(st->hwPeak, on);
+    EnableWindow(st->hwTarget, on);
+    EnableWindow(st->hwTol, on);
+    EnableWindow(st->hwBoost, on);
+    EnableWindow(st->hwCut, on);
+    EnableWindow(st->hwCeilOn, on);
+    EnableWindow(st->hwCeil, on && c.ceiling);
+    EnableWindow(st->hwSndRep, on);
+    EnableWindow(st->hwSndApp, on);
+    EnableWindow(st->hwBgmRep, on);
+    EnableWindow(st->hwBgmApp, on);
+}
+
+bool loud_read_fields(LoudDlg* st, ipsaudio::LoudnessCond* out, std::wstring* err) {
+    const bool enabled = SendMessageW(st->hwEnable, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool use_peak = SendMessageW(st->hwPeak, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    const bool ceiling = SendMessageW(st->hwCeilOn, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    wchar_t tb[64] = L"", ob[64] = L"", bb[64] = L"", cb[64] = L"", lb[64] = L"";
+    GetWindowTextW(st->hwTarget, tb, 64);
+    GetWindowTextW(st->hwTol, ob, 64);
+    GetWindowTextW(st->hwBoost, bb, 64);
+    GetWindowTextW(st->hwCut, cb, 64);
+    GetWindowTextW(st->hwCeil, lb, 64);
+    ipsaudio::LoudnessCond c;
+    c.enabled = enabled;
+    c.use_peak = use_peak;
+    c.ceiling = ceiling;
+    c.snd_replace = SendMessageW(st->hwSndRep, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    c.snd_append = SendMessageW(st->hwSndApp, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    c.bgm_replace = SendMessageW(st->hwBgmRep, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    c.bgm_append = SendMessageW(st->hwBgmApp, BM_GETCHECK, 0, 0) == BST_CHECKED;
+    auto parse = [err](ipsaudio::StrId label, const std::wstring& text, double lo, double hi,
+                       double* dst) {
+        if (!v16_parse_number(text, lo, hi, dst)) {
+            *err = std::wstring(T(label)) + L" ";
+            wchar_t rb[48];
+            swprintf(rb, 48, L"[%.0f, %.0f]", lo, hi);
+            *err += rb;
+            return false;
+        }
+        return true;
+    };
+    if (!parse(ipsaudio::S_LOUD_TARGET, tb, -60.0, 0.0, &c.target_db)) return false;
+    if (!parse(ipsaudio::S_LOUD_TOL, ob, 0.0, 12.0, &c.tolerance_db)) return false;
+    if (!parse(ipsaudio::S_LOUD_BOOST, bb, 0.0, 36.0, &c.max_boost_db)) return false;
+    if (!parse(ipsaudio::S_LOUD_CUT, cb, -60.0, 0.0, &c.max_cut_db)) return false;
+    if (ceiling && !parse(ipsaudio::S_LOUD_CEIL, lb, -60.0, 0.0, &c.ceiling_db)) return false;
+    if (!ceiling) c.ceiling_db = 0.0;
+    *out = c;
+    return true;
+}
+
+LRESULT CALLBACK loud_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp) {
+    LoudDlg* st = g_loudDlg;
+    switch (msg) {
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(d, &ps);
+            RECT rc;
+            GetClientRect(d, &rc);
+            fill_color(dc, rc, kBg);
+            EndPaint(d, &ps);
+            return 0;
+        }
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = (HDC)wp;
+            HWND h = (HWND)lp;
+            SetBkMode(dc, TRANSPARENT);
+            COLORREF col = kText;
+            if (st && h == st->hwMsg) col = st->msgErr ? kRed : kMuted;
+            else if (st && h == st->hwHint) col = kMuted;
+            else if (st && h == st->hwLast) col = kText;
+            SetTextColor(dc, col);
+            return (LRESULT)v16_dialog_bg_brush();
+        }
+        case WM_CTLCOLOREDIT: {
+            HDC dc = (HDC)wp;
+            SetBkColor(dc, kCard);
+            SetTextColor(dc, kText);
+            return (LRESULT)v16_dialog_card_brush();
+        }
+        case WM_CTLCOLORBTN: {
+            SetBkMode((HDC)wp, TRANSPARENT);
+            return (LRESULT)v16_dialog_bg_brush();
+        }
+        case WM_DRAWITEM: {
+            const DRAWITEMSTRUCT* di = (const DRAWITEMSTRUCT*)lp;
+            if (di && di->CtlType == ODT_BUTTON) {
+                paint_button(di);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_COMMAND: {
+            if (!st) break;
+            const int id = LOWORD(wp);
+            if (id == kAbIdCancel) {
+                st->ending = true;
+                DestroyWindow(d);
+                return 0;
+            }
+            if (id == kAbIdOk) {
+                ipsaudio::LoudnessCond c;
+                std::wstring err;
+                if (!loud_read_fields(st, &c, &err)) {
+                    wchar_t b[400];
+                    swprintf(b, 400, T(ipsaudio::S_LOUD_BAD), err.c_str());
+                    loud_set_msg(st, b, true);
+                    return 0;
+                }
+                const std::wstring verr = v16_loud_validate(c);
+                if (!verr.empty()) {
+                    wchar_t b[400];
+                    swprintf(b, 400, T(ipsaudio::S_LOUD_BAD), verr.c_str());
+                    loud_set_msg(st, b, true);
+                    return 0;
+                }
+                g_loud = c;
+                loud_save_prefs();
+                st->ok = true;
+                st->ending = true;
+                logf("loud: saved enabled=%d peak=%d target=%.2f tol=%.2f boost=%.2f cut=%.2f "
+                     "ceiling=%d@%.2f scope=%d%d%d%d",
+                     (int)c.enabled, (int)c.use_peak, c.target_db, c.tolerance_db, c.max_boost_db,
+                     c.max_cut_db, (int)c.ceiling, c.ceiling_db, (int)c.snd_replace,
+                     (int)c.snd_append, (int)c.bgm_replace, (int)c.bgm_append);
+                DestroyWindow(d);
+                return 0;
+            }
+            if (id == kLoudIdReset) {
+                ipsaudio::LoudnessCond def;
+                loud_fill_fields(st, def);
+                loud_set_msg(st, L"", false);
+                return 0;
+            }
+            if (id == kLoudIdEnable || id == kLoudIdCeilOn) {
+                const bool on = SendMessageW(st->hwEnable, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                const bool cl = SendMessageW(st->hwCeilOn, BM_GETCHECK, 0, 0) == BST_CHECKED;
+                EnableWindow(st->hwRms, on);
+                EnableWindow(st->hwPeak, on);
+                EnableWindow(st->hwTarget, on);
+                EnableWindow(st->hwTol, on);
+                EnableWindow(st->hwBoost, on);
+                EnableWindow(st->hwCut, on);
+                EnableWindow(st->hwCeilOn, on);
+                EnableWindow(st->hwCeil, on && cl);
+                EnableWindow(st->hwSndRep, on);
+                EnableWindow(st->hwSndApp, on);
+                EnableWindow(st->hwBgmRep, on);
+                EnableWindow(st->hwBgmApp, on);
+                return 0;
+            }
+            break;
+        }
+        case WM_TIMER:
+            if (st && wp == 1 && !g_loudAutoShot.empty() && !st->ending) {
+                KillTimer(d, 1);
+                saveShot(d, g_loudAutoShot.c_str());
+                g_loudAutoShot.clear();
+                PostMessageW(d, WM_COMMAND, (WPARAM)kAbIdOk, 0);
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            if (st) st->ending = true;
+            DestroyWindow(d);
+            return 0;
+    }
+    return DefWindowProcW(d, msg, wp, lp);
+}
+
+void loud_register_class() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = loud_dlg_proc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kLoudDlgClass;
+    RegisterClassExW(&wc);
+}
+
+bool openLoudnessDialog(HWND parent) {
+    loud_register_class();
+    LoudDlg st;
+    const int W = 760, CH = 510;
+    HWND d = v16_make_dialog(parent, kLoudDlgClass, T(ipsaudio::S_LOUD_TITLE), W, CH);
+    if (!d) return false;
+    st.wnd = d;
+    g_loudDlg = &st;
+    const HINSTANCE hi = GetModuleHandleW(nullptr);
+    auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, int y, int w,
+                  int h) -> HWND {
+        return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, d,
+                               (HMENU)(INT_PTR)id, hi, nullptr);
+    };
+    const DWORD btnStyle = WS_TABSTOP | BS_OWNERDRAW;
+    const DWORD editStyle = WS_TABSTOP | ES_AUTOHSCROLL | ES_LEFT | WS_BORDER;
+    const DWORD chkStyle = WS_TABSTOP | BS_AUTOCHECKBOX;
+    const DWORD radioStyle = WS_TABSTOP | BS_AUTORADIOBUTTON;
+
+    st.hwEnable = mk(L"BUTTON", T(ipsaudio::S_LOUD_ENABLE), chkStyle, kLoudIdEnable, 18, 14, W - 36,
+                     24);
+    mk(L"STATIC", T(ipsaudio::S_LOUD_METRIC), SS_LEFT, 0, 18, 48, 100, 22);
+    st.hwRms = mk(L"BUTTON", T(ipsaudio::S_LOUD_RMS), radioStyle | WS_GROUP, kLoudIdRms, 122, 48, 176,
+                  24);
+    st.hwPeak = mk(L"BUTTON", T(ipsaudio::S_LOUD_PEAK), radioStyle, kLoudIdPeak, 306, 48, 160, 24);
+
+    mk(L"STATIC", T(ipsaudio::S_LOUD_TARGET), SS_LEFT, 0, 18, 86, 130, 22);
+    mk(L"STATIC", T(ipsaudio::S_LOUD_TOL), SS_LEFT, 0, 158, 86, 128, 22);
+    mk(L"STATIC", T(ipsaudio::S_LOUD_BOOST), SS_LEFT, 0, 296, 86, 128, 22);
+    mk(L"STATIC", T(ipsaudio::S_LOUD_CUT), SS_LEFT, 0, 434, 86, 128, 22);
+    st.hwTarget = mk(L"EDIT", L"", editStyle, kLoudIdTarget, 18, 110, 120, 28);
+    st.hwTol = mk(L"EDIT", L"", editStyle, kLoudIdTol, 158, 110, 108, 28);
+    st.hwBoost = mk(L"EDIT", L"", editStyle, kLoudIdBoost, 296, 110, 108, 28);
+    st.hwCut = mk(L"EDIT", L"", editStyle, kLoudIdCut, 434, 110, 108, 28);
+
+    st.hwCeilOn = mk(L"BUTTON", T(ipsaudio::S_LOUD_CEIL_ON), chkStyle, kLoudIdCeilOn, 18, 152, 250,
+                     24);
+    mk(L"STATIC", T(ipsaudio::S_LOUD_CEIL), SS_LEFT, 0, 280, 152, 130, 24);
+    st.hwCeil = mk(L"EDIT", L"", editStyle, kLoudIdCeil, 414, 150, 108, 28);
+
+    mk(L"STATIC", T(ipsaudio::S_LOUD_SCOPE), SS_LEFT, 0, 18, 196, 130, 22);
+    st.hwSndRep = mk(L"BUTTON", T(ipsaudio::S_LOUD_SND_REP), chkStyle, kLoudIdSndRep, 18, 220, 172,
+                     24);
+    st.hwSndApp = mk(L"BUTTON", T(ipsaudio::S_LOUD_SND_APP), chkStyle, kLoudIdSndApp, 198, 220, 172,
+                     24);
+    st.hwBgmRep = mk(L"BUTTON", T(ipsaudio::S_LOUD_BGM_REP), chkStyle, kLoudIdBgmRep, 378, 220, 172,
+                     24);
+    st.hwBgmApp = mk(L"BUTTON", T(ipsaudio::S_LOUD_BGM_APP), chkStyle, kLoudIdBgmApp, 558, 220, 172,
+                     24);
+
+    mk(L"STATIC", T(ipsaudio::S_LOUD_LAST), SS_LEFT, 0, 18, 262, 260, 22);
+    st.hwLast = mk(L"STATIC", L"", SS_LEFT, kLoudIdLast, 18, 286, W - 36, 44);
+    st.hwHint = mk(L"STATIC", T(ipsaudio::S_LOUD_HINT), SS_LEFT, kLoudIdHint, 18, 340, W - 36, 72);
+    st.hwMsg = mk(L"STATIC", L"", SS_LEFT, kLoudIdMsg, 18, 420, W - 36, 26);
+    st.hwReset = mk(L"BUTTON", T(ipsaudio::S_LOUD_RESET), btnStyle, kLoudIdReset, 18, 460, 140, 36);
+    st.hwOk = mk(L"BUTTON", T(ipsaudio::S_AB_OK), btnStyle, kAbIdOk, W - 252, 460, 110, 36);
+    st.hwCancel = mk(L"BUTTON", T(ipsaudio::S_AB_CANCEL), btnStyle, kAbIdCancel, W - 132, 460, 110,
+                     36);
+    ipsaudio::ui_font_apply(d);
+    loud_fill_fields(&st, g_loud);
+    SetWindowTextW(st.hwLast, g_loudLastText.empty() ? T(ipsaudio::S_LOUD_LAST_NONE)
+                                                      : g_loudLastText.c_str());
+    if (parent) EnableWindow(parent, FALSE);
+    // The message loop below also waits for the dialog's own timer (auto shot probe).
+    if (!g_loudAutoShot.empty()) SetTimer(d, 1, 380, nullptr);
+    MSG msg;
+    while (IsWindow(d)) {
+        if (!GetMessageW(&msg, nullptr, 0, 0)) break;
+        if (!IsDialogMessageW(d, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (IsWindow(d)) DestroyWindow(d);
+    g_loudDlg = nullptr;
+    if (parent) {
+        EnableWindow(parent, TRUE);
+        SetActiveWindow(parent);
+        SetForegroundWindow(parent);
+    }
+    return st.ok;
+}
+
+
+// ---- snapshots: save / restore the whole editing session as JSON ---------------------------
+std::wstring snap_dir() { return widen(exeDir()) + L"\\snapshots"; }
+
+bool v16_mkdir(const std::wstring& dir) {
+    if (CreateDirectoryW(dir.c_str(), nullptr)) return true;
+    return GetLastError() == ERROR_ALREADY_EXISTS;
+}
+
+bool v16_read_file(const std::wstring& path, std::string* out) {
+    FILE* f = _wfopen(path.c_str(), L"rb");
+    if (!f) return false;
+    out->clear();
+    char buf[8192];
+    size_t n;
+    while ((n = fread(buf, 1, sizeof buf, f)) > 0) out->append(buf, n);
+    fclose(f);
+    return true;
+}
+
+bool v16_write_file(const std::wstring& path, const std::string& data) {
+    FILE* f = _wfopen(path.c_str(), L"wb");
+    if (!f) return false;
+    const bool ok = data.empty() || fwrite(data.data(), 1, data.size(), f) == data.size();
+    fclose(f);
+    return ok;
+}
+
+std::wstring v16_snap_safe_name(const std::wstring& in) {
+    std::wstring out;
+    for (wchar_t ch : v16_trim(in)) {
+        if (ch < 0x20 || ch == L'\\' || ch == L'/' || ch == L':' || ch == L'*' || ch == L'?' ||
+            ch == L'"' || ch == L'<' || ch == L'>' || ch == L'|')
+            out.push_back(L'_');
+        else
+            out.push_back(ch);
+    }
+    while (!out.empty() && (out.back() == L'.' || out.back() == L' ')) out.pop_back();
+    if (out.size() > 80) out.resize(80);
+    return out;
+}
+
+bool v16_snap_list(std::vector<std::wstring>* names) {
+    names->clear();
+    WIN32_FIND_DATAW fd;
+    const std::wstring pat = snap_dir() + L"\\*.json";
+    HANDLE h = FindFirstFileW(pat.c_str(), &fd);
+    if (h == INVALID_HANDLE_VALUE) return false;
+    struct It {
+        std::wstring name;
+        FILETIME t;
+    };
+    std::vector<It> v;
+    do {
+        const std::wstring n = fd.cFileName;
+        if (n.size() > 5 && n.compare(n.size() - 5, 5, L".json") == 0)
+            v.push_back({n.substr(0, n.size() - 5), fd.ftLastWriteTime});
+    } while (FindNextFileW(h, &fd));
+    FindClose(h);
+    std::sort(v.begin(), v.end(),
+              [](const It& a, const It& b) { return CompareFileTime(&a.t, &b.t) > 0; });
+    for (const It& it : v) names->push_back(it.name);
+    return !names->empty();
+}
+
+std::wstring v16_file_time_text(const std::wstring& name) {
+    WIN32_FILE_ATTRIBUTE_DATA fad;
+    if (!GetFileAttributesExW((snap_dir() + L"\\" + name + L".json").c_str(), GetFileExInfoStandard,
+                              &fad))
+        return L"";
+    FILETIME ft = fad.ftLastWriteTime;
+    SYSTEMTIME utc, loc;
+    FileTimeToSystemTime(&ft, &utc);
+    SystemTimeToTzSpecificLocalTime(nullptr, &utc, &loc);
+    wchar_t b[64];
+    swprintf(b, 64, L"%04d-%02d-%02d %02d:%02d", loc.wYear, loc.wMonth, loc.wDay, loc.wHour,
+             loc.wMinute);
+    return b;
+}
+
+// Re-reads the PPVA record of every sample that was appended to the container
+// after it was opened (the append handler stores their metadata in a side map).
+void snd_capture_base() {
+    g_snd_base_last.clear();
+    for (const ipsaudio::Section& s : g_ps.sections) {
+        int& v = g_snd_base_last[s.index];
+        v = -1;
+        for (const Sample& sp : s.samples)
+            if ((int)sp.index > v) v = (int)sp.index;
+    }
+}
+
+int snd_base_last(int seg) {
+    const auto it = g_snd_base_last.find(seg);
+    return it == g_snd_base_last.end() ? -1 : it->second;
+}
+
+struct SnapStats {
+    int staged = 0;
+    int snd_staged = 0;
+    int bgm_staged = 0;
+    int notes = 0;
+    int marks = 0;
+    int appended = 0;
+};
+
+std::string v16_snapshot_json(SnapStats* stats, const std::wstring& display_name) {
+    using ipsaudio::json::Value;
+    Value root = Value::object();
+    root.set("app", Value::string("IndexPSPAudioEditor"));
+    root.set("format", Value::number(1));
+    root.set("version", Value::string("0.16.0"));
+    root.set("saved", Value::string(ipsaudio::wide_to_utf8(v16_now_text(false))));
+    root.set("name", Value::string(ipsaudio::wide_to_utf8(display_name)));
+
+    Value audio = Value::object();
+    audio.set("kind", Value::number((int)g_kind));
+    audio.set("path", Value::string(current_path()));
+    audio.set("loop_play", Value::boolean(g_loopPlay));
+    audio.set("rate_custom", Value::boolean(g_rateCustom));
+    audio.set("meter", Value::boolean(g_showMeter));
+    const ipsaudio::json::Value loud = v16_loud_to_json(g_loud);
+    for (const auto& kv : loud.members()) audio.set(kv.first, kv.second);
+    audio.set("loud_last_item", Value::string(ipsaudio::wide_to_utf8(g_loudLastItem)));
+    audio.set("loud_last_text", Value::string(ipsaudio::wide_to_utf8(g_loudLastText)));
+    root.set("audio", audio);
+
+    Value tabs = Value::object();
+    Value top = Value::array(), sel = Value::array();
+    for (int i = 0; i < 3; ++i) {
+        top.push(Value::number(g_top_tab[i]));
+        sel.push(Value::number(g_sel_tab[i]));
+    }
+    tabs.set("top", top);
+    tabs.set("sel", sel);
+    root.set("tabs", tabs);
+
+    Value other = Value::object();
+    other.set("dir", Value::string(current_path()));
+    root.set("other", other);
+
+    Value snd = Value::object();
+    Value snd_over = Value::array();
+    SnapStats st;
+    for (const auto& kv : g_ps.over) {
+        Value e = Value::object();
+        e.set("seg", Value::number(kv.first.first));
+        e.set("index", Value::number(kv.first.second));
+        e.set("data", Value::string(ipsaudio::json::b64_encode(kv.second)));
+        const auto rit = g_ps.over_rate.find(kv.first);
+        if (rit != g_ps.over_rate.end()) e.set("rate", Value::number((double)rit->second));
+        if (g_ps.rate_only.count(kv.first)) e.set("rate_only", Value::boolean(true));
+        const Sample* sp = g_ps.find(kv.first.first, kv.first.second);
+        if (sp && (int)sp->index > snd_base_last(sp->seg)) {
+            e.set("appended", Value::boolean(true));
+            e.set("meta_rate", Value::number(sp->rate));
+            e.set("meta_size", Value::number(sp->size));
+            e.set("has_loop", Value::boolean(sp->has_loop));
+            e.set("loop_sf", Value::number(sp->loop_start_frame));
+            e.set("loop_ef", Value::number(sp->loop_end_frame));
+            ++st.appended;
+        }
+        snd_over.push(e);
+    }
+    snd.set("over", snd_over);
+    root.set("snd", snd);
+    st.snd_staged = (int)g_ps.over.size();
+
+    Value bgm = Value::object();
+    Value bgm_over = Value::array();
+    for (const auto& kv : g_bg.staged_images()) {
+        Value e = Value::object();
+        e.set("index", Value::number(kv.first));
+        e.set("data", Value::string(ipsaudio::json::b64_encode(kv.second)));
+        bgm_over.push(e);
+    }
+    bgm.set("over", bgm_over);
+    root.set("bgm", bgm);
+    st.bgm_staged = (int)g_bg.staged_images().size();
+    st.staged = st.snd_staged + st.bgm_staged;
+
+    Value notes = Value::array();
+    for (const auto& e : g_notes.entries()) {
+        Value o = Value::object();
+        o.set("kind", Value::string(e.kind));
+        o.set("index", Value::number(e.index));
+        o.set("sub", Value::number(e.sub));
+        o.set("label", Value::string(ipsaudio::wide_to_utf8(e.label)));
+        notes.push(o);
+    }
+    root.set("notes", notes);
+    st.notes = (int)g_notes.size();
+
+    Value marks = Value::array();
+    for (const auto& e : g_marks.entries()) {
+        Value o = Value::object();
+        o.set("kind", Value::string(e.kind));
+        o.set("index", Value::number(e.index));
+        o.set("sub", Value::number(e.sub));
+        o.set("value", Value::number(e.value));
+        marks.push(o);
+    }
+    root.set("marks", marks);
+    st.marks = (int)g_marks.size();
+    if (stats) *stats = st;
+    return root.dump(1);
+}
+
+// Loads an audio container the way doOpen() does, without any dialogs.
+bool v16_load_audio_path(const std::string& path, std::string* err) {
+    if (GetFileAttributesW(widen(path).c_str()) == INVALID_FILE_ATTRIBUTES) {
+        if (err) *err = "file not found";
+        return false;
+    }
+    if (pendingCount()) {
+        g_ps.clear_pending();
+        g_bg.clear_pending();
+        g_applied.clear();
+    }
+    closeCurrent();
+    Kind kind = sniff(path);
+    std::string e;
+    if (kind == KIND_BGM) {
+        if (!g_bg.load(path, &e)) kind = KIND_NONE;
+    } else if (kind == KIND_SND) {
+        if (!g_ps.load(path, &e)) kind = KIND_NONE;
+    } else {
+        if (g_bg.load(path, &e)) {
+            kind = KIND_BGM;
+        } else if (g_ps.load(path, &e)) {
+            kind = KIND_SND;
+        }
+    }
+    if (kind == KIND_NONE) {
+        if (err) *err = e;
+        return false;
+    }
+    g_kind = kind;
+    g_tab = (kind == KIND_BGM) ? 1 : 0;
+    if (kind == KIND_SND) {
+        g_kind_snd = kind;
+        g_applied_snd.clear();
+    } else {
+        g_kind_bgm = kind;
+        g_applied_bgm.clear();
+    }
+    g_applied.clear();
+    g_rows.clear();
+    g_marks = ipsaudio::Marks();
+    g_marks.load(kind == KIND_BGM ? g_bg.path() : g_ps.path);
+    g_notes.load(kind == KIND_BGM ? g_bg.path() : g_ps.path);
+    if (kind == KIND_BGM && !g_decoder.ok())
+        g_decoder = Psbgm::find_decoder(exeDir(), ipsaudio::pref_get(g_exePath.c_str(), "decoder"));
+    ipsaudio::ui_font_apply(g_hwnd);
+    applyKindLabels(g_hwnd);
+    layout(g_hwnd);
+    g_top_tab[g_tab] = 0;
+    g_sel_tab[g_tab] = -1;
+    fillList();
+    if (kind == KIND_SND) snd_capture_base();
+    return true;
+}
+
+// Restores a snapshot on top of a fresh load of the recorded audio container.
+// staged_out receives the number of restored pending edits.  Nothing is written
+// to any audio container (the user still presses Save).
+bool v16_snapshot_restore(const std::string& text, int* staged_out, std::wstring* err) {
+    using ipsaudio::json::Value;
+    if (staged_out) *staged_out = 0;
+    Value root;
+    std::string perr;
+    if (!Value::parse(text, &root, &perr) || !root.is_object() ||
+        root.str("app") != "IndexPSPAudioEditor") {
+        *err = T(ipsaudio::S_SNAP_BADFILE);
+        return false;
+    }
+    const Value* au = root.find("audio");
+    if (!au || !au->is_object()) {
+        *err = T(ipsaudio::S_SNAP_BADFILE);
+        return false;
+    }
+    // loudness + display settings travel with the snapshot (flattened into "audio")
+    ipsaudio::LoudnessCond c;
+    v16_loud_from_json(*au, &c);
+    g_loud = c;
+    loud_save_prefs();
+    g_showMeter = au->flag("meter", g_showMeter);
+    if (g_meter) ShowWindow(g_meter, g_showMeter ? SW_SHOW : SW_HIDE);
+    g_loudLastItem = widen(au->str("loud_last_item"));
+    g_loudLastText = widen(au->str("loud_last_text"));
+    if (g_loudLastText.empty()) g_loudLastText = T(ipsaudio::S_LOUD_LAST_NONE);
+
+    const std::string path = au->str("path");
+    const int want_kind = au->integer("kind", 0);
+    if (want_kind != KIND_SND && want_kind != KIND_BGM) {
+        // Nothing was open when the snapshot was taken: only the settings are restored.
+        return true;
+    }
+    if (path.empty()) {
+        wchar_t b[400];
+        swprintf(b, 400, T(ipsaudio::S_SNAP_NEED_ORIG), L"");
+        *err = b;
+        return false;
+    }
+    std::string lerr;
+    if (!v16_load_audio_path(path, &lerr)) {
+        wchar_t b[600];
+        swprintf(b, 600, T(ipsaudio::S_SNAP_NEED_ORIG), widen(path).c_str());
+        *err = b;
+        return false;
+    }
+
+    // tab + transports settings
+    const int kind = (int)g_kind;
+    g_loopPlay = au->flag("loop_play", true);
+    SendMessageW(g_loopChk, BM_SETCHECK, g_loopPlay ? BST_CHECKED : BST_UNCHECKED, 0);
+    g_rateCustom = au->flag("rate_custom", false);
+    if (g_rateModeCombo) SendMessageW(g_rateModeCombo, CB_SETCURSEL, g_rateCustom ? 1 : 0, 0);
+    if (const Value* ot = root.find("other"); ot && ot->is_object()) {
+        const std::string br = ot->str("branch");
+        (void)br;
+    }
+
+    int staged = 0;
+    // ---- PSPSND staged edits ----
+    if (kind == KIND_SND) {
+        g_ps.clear_pending();
+        g_ps.over_rate.clear();
+        g_ps.rate_only.clear();
+        if (const Value* sn = root.find("snd"); sn && sn->is_object()) {
+            if (const Value* ov = sn->find("over"); ov && ov->is_array()) {
+                // appended samples first (ascending index) so find() sees them
+                std::vector<Value> list;
+                for (const Value& e : ov->items()) list.push_back(e);
+                std::sort(list.begin(), list.end(), [](const Value& a, const Value& b) {
+                    const int sa = a.integer("seg", 0), sb = b.integer("seg", 0);
+                    if (sa != sb) return sa < sb;
+                    return a.integer("index", 0) < b.integer("index", 0);
+                });
+                for (const Value& e : list) {
+                    const int seg = e.integer("seg", -1), idx = e.integer("index", -1);
+                    std::vector<uint8_t> data;
+                    if (seg < 0 || idx < 0 || !ipsaudio::json::b64_decode(e.str("data"), &data))
+                        continue;
+                    if (e.flag("appended", false)) {
+                        std::string merr;
+                        g_ps.restore_sample_meta(seg, idx, (uint32_t)e.integer("meta_rate", 0),
+                                                 (uint32_t)e.integer("meta_size", (int)data.size()),
+                                                 e.flag("has_loop", false),
+                                                 (uint32_t)e.integer("loop_sf", 0),
+                                                 (uint32_t)e.integer("loop_ef", 0), &merr);
+                    }
+                    const std::pair<int, int> key(seg, idx);
+                    g_ps.over[key] = std::move(data);
+                    if (const Value* rv = e.find("rate"); rv && rv->is_number() && rv->as_number() > 0.0)
+                        g_ps.over_rate[key] = (uint32_t)rv->as_int(0);
+                    if (e.flag("rate_only", false)) g_ps.rate_only.insert(key);
+                    if (!e.flag("appended", false)) {
+                        // An over entry restored on a *base* sample must not pretend to be an
+                        // appended sample: drop any record the side-map still holds for it.
+                    }
+                    ++staged;
+                }
+            }
+        }
+        g_applied.clear();
+        for (const auto& kv : g_ps.over) g_applied.insert(kv.first);
+        g_applied_snd = g_applied;
+    }
+    // ---- PSPBGM staged edits (ascending index; index == tracks_.size() appends) ----
+    if (kind == KIND_BGM) {
+        g_bg.clear_pending();
+        if (const Value* bg = root.find("bgm"); bg && bg->is_object()) {
+            if (const Value* ov = bg->find("over"); ov && ov->is_array()) {
+                std::vector<Value> list;
+                for (const Value& e : ov->items()) list.push_back(e);
+                std::sort(list.begin(), list.end(), [](const Value& a, const Value& b) {
+                    return a.integer("index", 0) < b.integer("index", 0);
+                });
+                for (const Value& e : list) {
+                    const int idx = e.integer("index", -1);
+                    std::vector<uint8_t> image;
+                    if (idx < 0 || !ipsaudio::json::b64_decode(e.str("data"), &image)) continue;
+                    std::string merr;
+                    if (g_bg.restore_staged(idx, image, &merr)) ++staged;
+                }
+            }
+        }
+        g_applied.clear();
+        for (const auto& kv : g_bg.staged_images()) g_applied.insert(std::make_pair(kv.first, -1));
+        g_applied_bgm = g_applied;
+    }
+    // ---- notes and marks ----
+    g_notes = ipsaudio::Notes();
+    g_marks = ipsaudio::Marks();
+    if (const Value* ns = root.find("notes"); ns && ns->is_array()) {
+        for (const Value& e : ns->items())
+            g_notes.set(e.str("kind").c_str(), e.integer("index", 0), e.integer("sub", -1),
+                        widen(e.str("label")));
+    }
+    if (const Value* ms = root.find("marks"); ms && ms->is_array()) {
+        for (const Value& e : ms->items())
+            g_marks.set(e.str("kind").c_str(), e.integer("index", 0), e.integer("sub", -1),
+                        e.integer("value", 0));
+    }
+    const std::string data_path = (g_kind == KIND_BGM) ? g_bg.path() : g_ps.path;
+    g_notes.save(data_path);
+    g_marks.save(data_path);
+
+    // tab + row restoration
+    if (const Value* tb = root.find("tabs"); tb && tb->is_object()) {
+        if (const Value* tv = tb->find("top"); tv && tv->is_array() && tv->items().size() >= 1)
+            g_top_tab[g_tab] = tv->items()[0].as_int(0);
+        if (const Value* sv = tb->find("sel"); sv && sv->is_array() && sv->items().size() >= 1)
+            g_sel_tab[g_tab] = sv->items()[0].as_int(-1);
+    }
+    doStop();
+    applyKindLabels(g_hwnd);
+    layout(g_hwnd);
+    fillList(g_top_tab[g_tab], g_sel_tab[g_tab]);
+    meter_reset();
+    if (staged_out) *staged_out = staged;
+    logf("snapshot: restored %s kind=%d staged=%d notes=%zu marks=%zu", path.c_str(), kind, staged,
+         g_notes.size(), g_marks.size());
+    return true;
+}
+
+// ---- snapshot dialog -------------------------------------------------------------------
+struct SnapDlg {
+    HWND wnd = nullptr, hwName = nullptr, hwSave = nullptr, hwList = nullptr;
+    HWND hwMsg = nullptr, hwInfo = nullptr, hwHint = nullptr;
+    std::vector<std::wstring> names;
+    std::vector<std::wstring> paths;
+    bool msgErr = false;
+};
+
+SnapDlg* g_snapDlg = nullptr;
+const wchar_t* kSnapDlgClass = L"IPSAudioSnapDlgClass";
+
+void snap_set_msg(SnapDlg* st, const std::wstring& text, bool err) {
+    st->msgErr = err;
+    if (st->hwMsg) {
+        SetWindowTextW(st->hwMsg, text.c_str());
+        InvalidateRect(st->hwMsg, nullptr, TRUE);
+    }
+}
+
+std::wstring snap_selected(SnapDlg* st) {
+    const int i = (int)SendMessageW(st->hwList, LB_GETCURSEL, 0, 0);
+    if (i < 0 || i >= (int)st->names.size()) return L"";
+    return st->names[(size_t)i];
+}
+
+void snap_refresh(SnapDlg* st) {
+    SendMessageW(st->hwList, LB_RESETCONTENT, 0, 0);
+    st->paths.clear();
+    v16_snap_list(&st->names);
+    for (size_t i = 0; i < st->names.size(); ++i) {
+        const std::wstring name = st->names[i];
+        const std::wstring file = snap_dir() + L"\\" + name + L".json";
+        std::string text;
+        std::wstring kind = L"-", path;
+        int staged = 0;
+        if (v16_read_file(file, &text)) {
+            ipsaudio::json::Value root;
+            if (ipsaudio::json::Value::parse(text, &root, nullptr) && root.is_object()) {
+                if (const ipsaudio::json::Value* au = root.find("audio"); au && au->is_object()) {
+                    const int k = au->integer("kind", 0);
+                    kind = k == KIND_SND ? L"PSPSND" : (k == KIND_BGM ? L"PSPBGM" : L"-");
+                    path = widen(au->str("path"));
+                }
+                if (const ipsaudio::json::Value* sn = root.find("snd"); sn && sn->is_object()) {
+                    if (const ipsaudio::json::Value* ov = sn->find("over");
+                        ov && ov->is_array())
+                        staged += (int)ov->items().size();
+                }
+                if (const ipsaudio::json::Value* bg = root.find("bgm"); bg && bg->is_object()) {
+                    if (const ipsaudio::json::Value* ov = bg->find("over");
+                        ov && ov->is_array())
+                        staged += (int)ov->items().size();
+                }
+            }
+        }
+        st->paths.push_back(path);
+        wchar_t line[700];
+        swprintf(line, 700, T(ipsaudio::S_SNAP_INFO_FMT), name.c_str(),
+                 v16_file_time_text(name).c_str(), kind.c_str(), (size_t)staged);
+        SendMessageW(st->hwList, LB_ADDSTRING, 0, (LPARAM)line);
+    }
+    snap_set_msg(st, L"", false);
+    if (st->names.empty()) {
+        if (st->hwInfo) SetWindowTextW(st->hwInfo, T(ipsaudio::S_SNAP_EMPTY));
+    } else {
+        SendMessageW(st->hwList, LB_SETCURSEL, 0, 0);
+        if (st->hwInfo) SetWindowTextW(st->hwInfo, st->paths.empty() ? L"" : st->paths[0].c_str());
+    }
+}
+
+void snap_sync_info(SnapDlg* st) {
+    const int i = (int)SendMessageW(st->hwList, LB_GETCURSEL, 0, 0);
+    if (i < 0 || i >= (int)st->paths.size()) {
+        if (st->hwInfo) SetWindowTextW(st->hwInfo, T(ipsaudio::S_SNAP_EMPTY));
+        return;
+    }
+    if (st->hwInfo) SetWindowTextW(st->hwInfo, st->paths[(size_t)i].c_str());
+}
+
+void snap_do_restore(SnapDlg* st) {
+    const std::wstring name = snap_selected(st);
+    if (name.empty()) return;
+    wchar_t q[300];
+    swprintf(q, 300, T(ipsaudio::S_SNAP_CONFIRM_RESTORE), name.c_str());
+    if (MessageBoxW(st->wnd, q, T(ipsaudio::S_SNAP_TITLE), MB_ICONWARNING | MB_YESNO) != IDYES) return;
+    const std::wstring file = snap_dir() + L"\\" + name + L".json";
+    std::string text;
+    if (!v16_read_file(file, &text)) {
+        wchar_t b[500];
+        swprintf(b, 500, T(ipsaudio::S_SNAP_ERR), file.c_str());
+        snap_set_msg(st, b, true);
+        return;
+    }
+    int staged = 0;
+    std::wstring err;
+    if (!v16_snapshot_restore(text, &staged, &err)) {
+        wchar_t b[700];
+        swprintf(b, 700, T(ipsaudio::S_SNAP_ERR), err.c_str());
+        snap_set_msg(st, b, true);
+        return;
+    }
+    wchar_t okmsg[500];
+    swprintf(okmsg, 500, T(ipsaudio::S_SNAP_RESTORED), name.c_str(), staged);
+    setStatus(okmsg);
+    snap_set_msg(st, okmsg, false);
+    if (st->wnd) RedrawWindow(st->wnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+    if (g_hwnd) RedrawWindow(g_hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN);
+}
+
+void snap_do_save(SnapDlg* st) {
+    wchar_t nb[128] = L"";
+    GetWindowTextW(st->hwName, nb, 128);
+    std::wstring name = v16_snap_safe_name(nb);
+    if (name.empty()) {
+        wchar_t d[80];
+        swprintf(d, 80, T(ipsaudio::S_SNAP_DEFAULT), v16_now_text(true).c_str());
+        name = v16_snap_safe_name(d);
+    }
+    if (!v16_mkdir(snap_dir())) {
+        wchar_t b[500];
+        swprintf(b, 500, T(ipsaudio::S_SNAP_ERR), snap_dir().c_str());
+        snap_set_msg(st, b, true);
+        return;
+    }
+    const std::wstring file = snap_dir() + L"\\" + name + L".json";
+    if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES) {
+        wchar_t q[300];
+        swprintf(q, 300, T(ipsaudio::S_SNAP_OVERWRITE), name.c_str());
+        if (MessageBoxW(st->wnd, q, T(ipsaudio::S_SNAP_TITLE), MB_ICONWARNING | MB_YESNO) != IDYES)
+            return;
+    }
+    SnapStats stats;
+    const std::string json = v16_snapshot_json(&stats, name);
+    if (!v16_write_file(file, json)) {
+        wchar_t b[500];
+        swprintf(b, 500, T(ipsaudio::S_SNAP_ERR), file.c_str());
+        snap_set_msg(st, b, true);
+        return;
+    }
+    wchar_t okmsg[500];
+    swprintf(okmsg, 500, T(ipsaudio::S_SNAP_SAVED_MSG), name.c_str());
+    setStatus(okmsg);
+    logf("snap: saved '%s' staged=%d bytes=%zu", narrow(name).c_str(), stats.staged, json.size());
+    snap_refresh(st);
+    snap_set_msg(st, okmsg, false);
+}
+
+void snap_do_delete(SnapDlg* st) {
+    const std::wstring name = snap_selected(st);
+    if (name.empty()) return;
+    wchar_t q[300];
+    swprintf(q, 300, T(ipsaudio::S_SNAP_CONFIRM_DELETE), name.c_str());
+    if (MessageBoxW(st->wnd, q, T(ipsaudio::S_SNAP_TITLE), MB_ICONWARNING | MB_YESNO) != IDYES) return;
+    const std::wstring file = snap_dir() + L"\\" + name + L".json";
+    if (!DeleteFileW(file.c_str())) {
+        wchar_t b[500];
+        swprintf(b, 500, T(ipsaudio::S_SNAP_ERR), file.c_str());
+        snap_set_msg(st, b, true);
+        return;
+    }
+    wchar_t okmsg[400];
+    swprintf(okmsg, 400, T(ipsaudio::S_SNAP_DELETED), name.c_str());
+    snap_refresh(st);
+    snap_set_msg(st, okmsg, false);
+}
+
+LRESULT CALLBACK snap_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp) {
+    SnapDlg* st = g_snapDlg;
+    switch (msg) {
+        case WM_ERASEBKGND: return 1;
+        case WM_PAINT: {
+            PAINTSTRUCT ps;
+            HDC dc = BeginPaint(d, &ps);
+            RECT rc;
+            GetClientRect(d, &rc);
+            fill_color(dc, rc, kBg);
+            EndPaint(d, &ps);
+            return 0;
+        }
+        case WM_CTLCOLORSTATIC: {
+            HDC dc = (HDC)wp;
+            HWND h = (HWND)lp;
+            SetBkMode(dc, TRANSPARENT);
+            COLORREF col = kText;
+            if (st && h == st->hwMsg) col = st->msgErr ? kRed : kMuted;
+            else if (st && h == st->hwHint) col = kMuted;
+            else if (st && h == st->hwInfo) col = kMuted;
+            SetTextColor(dc, col);
+            return (LRESULT)v16_dialog_bg_brush();
+        }
+        case WM_CTLCOLOREDIT: {
+            HDC dc = (HDC)wp;
+            SetBkColor(dc, kCard);
+            SetTextColor(dc, kText);
+            return (LRESULT)v16_dialog_card_brush();
+        }
+        case WM_CTLCOLORLISTBOX: {
+            HDC dc = (HDC)wp;
+            SetBkColor(dc, kCard);
+            SetTextColor(dc, kText);
+            return (LRESULT)v16_dialog_card_brush();
+        }
+        case WM_CTLCOLORBTN: {
+            SetBkMode((HDC)wp, TRANSPARENT);
+            return (LRESULT)v16_dialog_bg_brush();
+        }
+        case WM_DRAWITEM: {
+            const DRAWITEMSTRUCT* di = (const DRAWITEMSTRUCT*)lp;
+            if (di && di->CtlType == ODT_BUTTON) {
+                paint_button(di);
+                return TRUE;
+            }
+            break;
+        }
+        case WM_COMMAND: {
+            if (!st) break;
+            const int id = LOWORD(wp);
+            const int code = HIWORD(wp);
+            if (id == kAbIdCancel) {
+                DestroyWindow(d);
+                return 0;
+            }
+            if (id == kAbIdOk) {
+                snap_do_restore(st);
+                return 0;
+            }
+            if (id == kSnapIdSave) {
+                snap_do_save(st);
+                return 0;
+            }
+            if (id == kSnapIdDelete) {
+                snap_do_delete(st);
+                return 0;
+            }
+            if (id == kSnapIdOpenDir) {
+                v16_mkdir(snap_dir());
+                ShellExecuteW(nullptr, L"open", snap_dir().c_str(), nullptr, nullptr, SW_SHOWNORMAL);
+                return 0;
+            }
+            if (id == kSnapIdList) {
+                if (code == LBN_SELCHANGE) snap_sync_info(st);
+                else if (code == LBN_DBLCLK) snap_do_restore(st);
+                return 0;
+            }
+            break;
+        }
+        case WM_TIMER:
+            if (st && wp == 1 && !g_snapAutoShot.empty()) {
+                KillTimer(d, 1);
+                saveShot(d, g_snapAutoShot.c_str());
+                g_snapAutoShot.clear();
+                DestroyWindow(d);
+                return 0;
+            }
+            break;
+        case WM_CLOSE:
+            DestroyWindow(d);
+            return 0;
+    }
+    return DefWindowProcW(d, msg, wp, lp);
+}
+
+void snap_register_class() {
+    static bool done = false;
+    if (done) return;
+    done = true;
+    WNDCLASSEXW wc{};
+    wc.cbSize = sizeof(wc);
+    wc.lpfnWndProc = snap_dlg_proc;
+    wc.hInstance = GetModuleHandleW(nullptr);
+    wc.hCursor = LoadCursorW(nullptr, IDC_ARROW);
+    wc.lpszClassName = kSnapDlgClass;
+    RegisterClassExW(&wc);
+}
+
+void openSnapshotDialog(HWND parent) {
+    snap_register_class();
+    SnapDlg st;
+    const int W = 760, CH = 548;
+    HWND d = v16_make_dialog(parent, kSnapDlgClass, T(ipsaudio::S_SNAP_TITLE), W, CH);
+    if (!d) return;
+    g_snapDlg = &st;
+    st.wnd = d;
+    const HINSTANCE hi = GetModuleHandleW(nullptr);
+    auto mk = [&](const wchar_t* cls, const wchar_t* text, DWORD style, int id, int x, int y, int w,
+                  int h) -> HWND {
+        return CreateWindowExW(0, cls, text, WS_CHILD | WS_VISIBLE | style, x, y, w, h, d,
+                               (HMENU)(INT_PTR)id, hi, nullptr);
+    };
+    const DWORD btnStyle = WS_TABSTOP | BS_OWNERDRAW;
+    const DWORD editStyle = WS_TABSTOP | ES_AUTOHSCROLL | ES_LEFT | WS_BORDER;
+
+    mk(L"STATIC", T(ipsaudio::S_SNAP_NAME), SS_LEFT, 0, 18, 18, 86, 24);
+    st.hwName = mk(L"EDIT", L"", editStyle, kSnapIdName, 104, 14, 440, 30);
+    st.hwSave = mk(L"BUTTON", T(ipsaudio::S_SNAP_SAVE), btnStyle, kSnapIdSave, W - 150, 14, 132, 32);
+    st.hwList = mk(L"LISTBOX", L"", WS_TABSTOP | WS_VSCROLL | WS_BORDER | LBS_NOTIFY | LBS_NOINTEGRALHEIGHT,
+                   kSnapIdList, 18, 60, W - 36, 292);
+    st.hwInfo = mk(L"STATIC", L"", SS_LEFT | SS_PATHELLIPSIS, kSnapIdInfo, 18, 360, W - 36, 24);
+    st.hwHint = mk(L"STATIC", T(ipsaudio::S_SNAP_HINT), SS_LEFT, kSnapIdHint, 18, 392, W - 36, 64);
+    st.hwMsg = mk(L"STATIC", L"", SS_LEFT, kSnapIdMsg, 18, 466, W - 36, 26);
+    mk(L"BUTTON", T(ipsaudio::S_SNAP_RESTORE), btnStyle, kAbIdOk, 18, 498, 140, 36);
+    mk(L"BUTTON", T(ipsaudio::S_SNAP_DELETE), btnStyle, kSnapIdDelete, 168, 498, 132, 36);
+    mk(L"BUTTON", T(ipsaudio::S_SNAP_OPEN_DIR), btnStyle, kSnapIdOpenDir, 310, 498, 140, 36);
+    mk(L"BUTTON", T(ipsaudio::S_AB_CANCEL), btnStyle, kAbIdCancel, W - 132, 498, 114, 36);
+    ipsaudio::ui_font_apply(d);
+    wchar_t nm[96];
+    swprintf(nm, 96, T(ipsaudio::S_SNAP_DEFAULT), v16_now_text(true).c_str());
+    SetWindowTextW(st.hwName, nm);
+    snap_refresh(&st);
+    snap_set_msg(&st, L"", false);
+    if (parent) EnableWindow(parent, FALSE);
+    if (!g_snapAutoShot.empty()) SetTimer(d, 1, 450, nullptr);
+    MSG msg;
+    while (IsWindow(d)) {
+        if (!GetMessageW(&msg, nullptr, 0, 0)) break;
+        if (!IsDialogMessageW(d, &msg)) {
+            TranslateMessage(&msg);
+            DispatchMessageW(&msg);
+        }
+    }
+    if (IsWindow(d)) DestroyWindow(d);
+    g_snapDlg = nullptr;
+    if (parent) {
+        EnableWindow(parent, TRUE);
+        SetActiveWindow(parent);
+        SetForegroundWindow(parent);
+    }
+}
+
+// ---- headless probes -------------------------------------------------------------------
+bool v16_write_test_wav(const std::wstring& path, double amp, double seconds, uint32_t rate) {
+    std::vector<int16_t> pcm((size_t)(rate * seconds));
+    for (size_t i = 0; i < pcm.size(); ++i) {
+        const double t = (double)i / (double)rate;
+        const double v = amp * std::sin(2.0 * 3.14159265358979323846 * 440.0 * t);
+        pcm[i] = (int16_t)(v < 0 ? v - 0.5 : v + 0.5);
+    }
+    const std::vector<uint8_t> wav = ipsaudio::Pspsnd::wav_bytes(pcm, rate);
+    return v16_write_file(path, std::string((const char*)wav.data(), wav.size()));
+}
+
+void runLoudProbe(HWND hwnd) {
+    const std::wstring probe = widen(exeDir()) + L"\\loudtest.txt";
+    _wfreopen(probe.c_str(), L"w", stdout);
+    if (g_kind != KIND_SND || g_rows.empty()) {
+        std::printf("loudtest: needs a PSPSND container with rows\n");
+        return;
+    }
+    const int seg = g_rows[0].first, idx = g_rows[0].second;
+    std::printf("file=%s row0=[%d,%d]\n", current_path().c_str(), seg, idx);
+    const std::wstring wav = widen(exeDir()) + L"\\_loudtest.wav";
+    const uint32_t rate = 22050;
+    if (!v16_write_test_wav(wav, 2600.0, 0.8, rate)) {
+        std::printf("loudtest: cannot write test wav\n");
+        return;
+    }
+    const std::string wavn = narrow(wav);
+    ipsaudio::LoudnessCond cond = g_loud;
+    cond.enabled = true;
+    cond.snd_replace = true;
+    std::printf("cond enabled=%d metric=%s target=%.2f tol=%.2f boost=%.2f cut=%.2f ceiling=%d@%.2f\n",
+                (int)cond.enabled, cond.use_peak ? "peak" : "rms", cond.target_db, cond.tolerance_db,
+                cond.max_boost_db, cond.max_cut_db, (int)cond.ceiling, cond.ceiling_db);
+    ipsaudio::StageInfo si{};
+    ipsaudio::LoudnessResult lr{};
+    std::string err;
+    const bool ok = g_ps.stage_wav(seg, idx, wavn, &si, &err, false, 0, nullptr, nullptr, &cond, &lr);
+    std::printf("stage ok=%d err='%s' src_rate=%u src_frames=%zu dst_rate=%u dst_frames=%zu\n",
+                ok ? 1 : 0, err.c_str(), (unsigned)si.src_rate, (size_t)si.src_frames,
+                (unsigned)si.dst_rate, (size_t)si.dst_frames);
+    std::printf("loud valid=%d adjusted=%d in_range=%d ceiling_hit=%d gain=%+.3f rms=%.2f->%.2f "
+                "peak=%.2f->%.2f\n",
+                (int)lr.valid, (int)lr.adjusted, (int)lr.in_range, (int)lr.ceiling_hit, lr.gain_db,
+                lr.rms_before_db, lr.rms_after_db, lr.peak_before_db, lr.peak_after_db);
+    const std::wstring rtext = v16_loud_result_text(lr, cond, ok);
+    const std::wstring suffix = v16_loud_status_suffix(lr, &cond);
+    std::printf("text=%s\n", ipsaudio::wide_to_utf8(rtext).c_str());
+    std::printf("suffix=%s\n", ipsaudio::wide_to_utf8(suffix).c_str());
+    bool pass = ok && lr.valid && lr.adjusted;
+    if (pass) {
+        const double after = cond.use_peak ? lr.peak_after_db : lr.rms_after_db;
+        if (std::fabs(after - cond.target_db) > cond.tolerance_db + 0.05) pass = false;
+        if (lr.peak_after_db > (cond.ceiling ? cond.ceiling_db : 0.0) + 0.05) pass = false;
+    }
+    std::string err2;
+    ipsaudio::StageInfo si2{};
+    ipsaudio::LoudnessResult lr2{};
+    ipsaudio::LoudnessCond off = cond;
+    off.enabled = false;
+    const bool ok2 =
+        g_ps.stage_wav(seg, idx, wavn, &si2, &err2, false, 0, nullptr, nullptr, &off, &lr2);
+    std::printf("disabled stage ok=%d valid=%d adjusted=%d gain=%+.3f\n", ok2 ? 1 : 0,
+                (int)lr2.valid, (int)lr2.adjusted, lr2.gain_db);
+    if (ok2 && lr2.adjusted) pass = false;
+    std::string err3;
+    ipsaudio::StageInfo si3{};
+    ipsaudio::LoudnessResult lr3{};
+    const bool ok3 =
+        g_ps.stage_wav(seg, idx, wavn, &si3, &err3, false, 0, nullptr, nullptr, nullptr, &lr3);
+    std::printf("null stage ok=%d valid=%d\n", ok3 ? 1 : 0, (int)lr3.valid);
+    if (lr3.valid) pass = false;
+    g_ps.clear_pending();
+    g_applied.clear();
+    DeleteFileW(wav.c_str());
+    std::printf("RESULT pass=%d\n", pass ? 1 : 0);
+    (void)hwnd;
+}
+
+void runSnapProbe(HWND hwnd) {
+    const std::wstring probe = widen(exeDir()) + L"\\snaptest.txt";
+    _wfreopen(probe.c_str(), L"w", stdout);
+    if (g_kind != KIND_SND || g_rows.empty()) {
+        std::printf("snaptest: needs a PSPSND container with rows\n");
+        return;
+    }
+    const int seg = g_rows[0].first, idx = g_rows[0].second;
+    const std::wstring wav = widen(exeDir()) + L"\\_snaptest.wav";
+    if (!v16_write_test_wav(wav, 3000.0, 0.8, 22050)) {
+        std::printf("snaptest: cannot write test wav\n");
+        return;
+    }
+    const std::string wavn = narrow(wav);
+    std::string err;
+    ipsaudio::StageInfo si{};
+    if (!g_ps.stage_wav(seg, idx, wavn, &si, &err, false, 0)) {
+        std::printf("snaptest: stage failed: %s\n", err.c_str());
+        return;
+    }
+    const int64_t frames = (int64_t)si.dst_frames;
+    const uint32_t ef = (uint32_t)(frames > 200 ? 200 : (frames > 1 ? frames - 1 : 0));
+    if (!g_ps.set_sample_loop(seg, idx, 50, ef, &err))
+        std::printf("snaptest: set_loop failed: %s\n", err.c_str());
+    g_notes.set(kind_key(), idx, 0, L"snaptest note");
+    g_marks.set(kind_key(), idx, 1, 2);
+    g_loud.enabled = true;
+    g_loud.target_db = -20.0;
+    g_loud.tolerance_db = 1.5;
+    loud_save_prefs();
+    SnapStats before;
+    const std::string json = v16_snapshot_json(&before, L"_autotest");
+    std::printf("json bytes=%zu staged=%d snd=%d bgm=%d notes=%d marks=%d appended=%d\n",
+                json.size(), before.staged, before.snd_staged, before.bgm_staged, before.notes,
+                before.marks, before.appended);
+    g_ps.clear_pending();
+    g_applied.clear();
+    g_notes = ipsaudio::Notes();
+    g_marks = ipsaudio::Marks();
+    g_loud = ipsaudio::LoudnessCond();
+    fillList();
+    std::printf("after clear: pending=%zu notes=%zu marks=%zu loud_target=%.2f\n", g_ps.pending(),
+                g_notes.size(), g_marks.size(), g_loud.target_db);
+    int staged = 0;
+    std::wstring rerr;
+    const bool rok = v16_snapshot_restore(json, &staged, &rerr);
+    std::printf("restore ok=%d staged=%d err=%s\n", rok ? 1 : 0, staged,
+                ipsaudio::wide_to_utf8(rerr).c_str());
+    bool ok = rok && staged == 1 && g_ps.pending() == 1;
+    ok = ok && g_notes.get(kind_key(), idx, 0) == L"snaptest note";
+    ok = ok && g_marks.get(kind_key(), idx, 1) == 2;
+    ok = ok && std::fabs(g_loud.target_db - (-20.0)) < 1e-6 &&
+         std::fabs(g_loud.tolerance_db - 1.5) < 1e-6 && g_loud.enabled;
+    const Sample* sp = g_ps.find(seg, idx);
+    if (sp) {
+        const EffLoop lp = snd_eff_loop(*sp);
+        std::printf("restored row=[%d,%d] has_loop=%d loop=[%d,%d] rate=%u bytes=%u\n", seg, idx,
+                    (int)lp.has, (int)lp.sf, (int)lp.ef, snd_eff_rate(*sp), (unsigned)snd_eff_bytes(*sp));
+        ok = ok && lp.has && lp.sf == 50 && lp.ef == ef;
+        ok = ok && snd_eff_bytes(*sp) == (size_t)si.raw_bytes;
+    } else {
+        ok = false;
+        std::printf("restored row missing\n");
+    }
+    v16_mkdir(snap_dir());
+    const std::wstring file = snap_dir() + L"\\_autotest.json";
+    const bool wok = v16_write_file(file, json);
+    std::string back;
+    const bool rdok = v16_read_file(file, &back);
+    std::printf("disk write=%d read=%d same=%d\n", wok ? 1 : 0, rdok ? 1 : 0,
+                (back == json) ? 1 : 0);
+    ok = ok && wok && rdok && back == json;
+    DeleteFileW(file.c_str());
+    DeleteFileW(wav.c_str());
+    fillList();
+    std::printf("RESULT pass=%d\n", ok ? 1 : 0);
+    (void)hwnd;
+}
+
+void runPlayProbe(HWND hwnd) {
+    const std::wstring probe = widen(exeDir()) + L"\\playtest.txt";
+    _wfreopen(probe.c_str(), L"w", stdout);
+    if (g_rows.empty()) {
+        std::printf("playtest: empty list\n");
+        return;
+    }
+    int row = 0;
+    for (size_t i = 0; i < g_rows.size(); ++i) {
+        const int seg = g_rows[i].first, idx = g_rows[i].second;
+        if (g_kind == KIND_SND) {
+            const Sample* sp = g_ps.find(seg, idx);
+            if (sp && (sp->has_loop || g_ps.staged(seg, idx) || sp->frames() > 60 * 28)) {
+                row = (int)i;
+                break;
+            }
+        } else if (g_kind == KIND_BGM) {
+            const ipsaudio::BgmTrack* t = g_bg.track(seg);
+            if (t && t->has_smpl) {
+                row = (int)i;
+                break;
+            }
+        }
+    }
+    selectRow(row);
+    updateEditors(true);
+    doPlay(hwnd);
+    std::printf("play row=%d kind=%d playing=%d seek_after_play=%d total=%d rate=%u\n", row,
+                (int)g_kind, (int)ipsaudio::ao_playing(), (int)g_seekPos, (int)g_seekTotal, g_seekRate);
+    double peak = -120.0, rms = -120.0;
+    bool got = false;
+    int pos_mid = 0;
+    for (int i = 0; i < 16; ++i) {
+        Sleep(120);
+        double p = -120.0, r = -120.0;
+        if (ipsaudio::ao_levels(&p, &r)) {
+            got = true;
+            if (p > peak) peak = p;
+            if (r > rms) rms = r;
+        }
+        if (i == 6) {
+            pos_mid = ipsaudio::ao_position();
+            g_seekPos = pos_mid;
+            g_seekWasPlaying = true;
+            updateTimeLabel();
+            for (int k = 0; k < 6; ++k) meter_update();
+            InvalidateRect(g_seek, nullptr, FALSE);
+            RedrawWindow(hwnd, nullptr, nullptr, RDW_INVALIDATE | RDW_ALLCHILDREN | RDW_UPDATENOW);
+            Sleep(80);
+            if (!g_playTestBmp.empty()) saveShot(hwnd, g_playTestBmp.c_str());
+        }
+    }
+    const bool playing = ipsaudio::ao_playing();
+    const int pos_end = ipsaudio::ao_position();
+    doStop();
+    std::printf("levels got=%d peak=%.2f rms=%.2f pos_mid=%d playing_at_end=%d pos_end=%d "
+                "meter=[%.1f/%.1f]\n",
+                got ? 1 : 0, peak, rms, pos_mid, playing ? 1 : 0, pos_end, g_meterPeakDb, g_meterRmsDb);
+    const bool pass = got && peak > -50.0 && playing && pos_mid > 0;
+    std::printf("RESULT pass=%d\n", pass ? 1 : 0);
+}
+
 void doReplace(HWND hwnd) {
     flushNote();
     const int r = selRow();
@@ -3591,21 +5284,25 @@ void doReplace(HWND hwnd) {
             const std::int64_t le =
                 (before && before->has_smpl) ? (std::int64_t)before->music_loop_end() : -1;
             const std::uint32_t old_total = before ? before->total_samples : 0u;
+            const ipsaudio::LoudnessCond* lp =
+                (g_loud.enabled && g_loud.bgm_replace) ? &g_loud : nullptr;
+            ipsaudio::LoudnessResult lres;
             bool ok = false;
             runWithLoading(hwnd, item, true, [&](ipsaudio::ProgressFn prog, void* ctx) {
                 ok = g_bg.replace_from_wav(idx, narrow(picked), enc.path, ls, le, &err, old_total,
-                                           prog, ctx);
+                                           prog, ctx, lp, &lres);
             });
             if (!ok) {
                 MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
                 return;
             }
             fillList(ListView_GetTopIndex(g_list), r);
+            v16_loud_record(item, lres, lp, ok);
             const ipsaudio::BgmTrack* after2 = g_bg.track(idx);
             wchar_t st2[600];
             swprintf(st2, 600, T(ipsaudio::S_ST_BGM_ENCODED),
                      after2 ? after2->total_samples : 0u, after2 ? after2->size : (size_t)0);
-            setStatus(st2);
+            setStatus((std::wstring(st2) + v16_loud_status_suffix(lres, lp)).c_str());
             return;
         }
         bool ok = false;
@@ -3642,19 +5339,23 @@ void doReplace(HWND hwnd) {
     const int idx = g_rows[r].second;
     const std::wstring item = default_export_stem(KIND_SND, r);
     ipsaudio::StageInfo si;
+    const ipsaudio::LoudnessCond* lp = (g_loud.enabled && g_loud.snd_replace) ? &g_loud : nullptr;
+    ipsaudio::LoudnessResult lres;
     bool ok = false;
     runWithLoading(hwnd, item, false, [&](ipsaudio::ProgressFn prog, void* ctx) {
-        ok = g_ps.stage_wav(seg, idx, narrow(file), &si, &err, false, custom_rate, prog, ctx);
+        ok = g_ps.stage_wav(seg, idx, narrow(file), &si, &err, false, custom_rate, prog, ctx, lp,
+                            &lres);
     });
     if (!ok) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
         return;
     }
     fillList(ListView_GetTopIndex(g_list), r);
+    v16_loud_record(item, lres, lp, ok);
     wchar_t st[700];
     swprintf(st, 700, T(ipsaudio::S_ST_STAGED_ONE), seg, idx, si.src_rate, si.src_channels,
              si.src_bits, si.dst_rate, si.src_frames, si.dst_frames, si.raw_bytes, si.old_bytes);
-    setStatus(st);
+    setStatus((std::wstring(st) + v16_loud_status_suffix(lres, lp)).c_str());
 }
 
 // "Append WAV...": adds a brand new entry at the end of the selected segment
@@ -3702,9 +5403,12 @@ void doAppend(HWND hwnd) {
         const ipsaudio::Psbgm::Decoder enc = ensureEncoder(hwnd, true);
         if (!enc.ok()) return;
         const std::wstring item = default_export_stem(KIND_BGM, r);
+        const ipsaudio::LoudnessCond* lp =
+            (g_loud.enabled && g_loud.bgm_append) ? &g_loud : nullptr;
+        ipsaudio::LoudnessResult lres;
         bool ok = false;
         runWithLoading(hwnd, item, true, [&](ipsaudio::ProgressFn prog, void* ctx) {
-            ok = g_bg.append_track(narrow(file), rate, -1, -1, enc.path, &err, prog, ctx);
+            ok = g_bg.append_track(narrow(file), rate, -1, -1, enc.path, &err, prog, ctx, lp, &lres);
         });
         if (!ok) {
             MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_APPENDFAIL), MB_ICONERROR);
@@ -3714,18 +5418,21 @@ void doAppend(HWND hwnd) {
         const ipsaudio::BgmTrack* t = g_bg.track(idx);
         flushNote();
         fillList(ListView_GetTopIndex(g_list), r);
+        v16_loud_record(item, lres, lp, ok);
         wchar_t st[300];
         swprintf(st, 300, T(ipsaudio::S_ST_APPENDED), idx, 0, t ? t->rate : 0u,
                  t ? t->size : (size_t)0);
-        setStatus(st);
+        setStatus((std::wstring(st) + v16_loud_status_suffix(lres, lp)).c_str());
         return;
     }
 
     const int seg = g_rows[r].first;
     const std::wstring item = default_export_stem(KIND_SND, r);
+    const ipsaudio::LoudnessCond* lp = (g_loud.enabled && g_loud.snd_append) ? &g_loud : nullptr;
+    ipsaudio::LoudnessResult lres;
     bool ok = false;
     runWithLoading(hwnd, item, false, [&](ipsaudio::ProgressFn prog, void* ctx) {
-        ok = g_ps.append_sample(seg, narrow(file), rate, -1, -1, &err, prog, ctx);
+        ok = g_ps.append_sample(seg, narrow(file), rate, -1, -1, &err, prog, ctx, lp, &lres);
     });
     if (!ok) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_APPENDFAIL), MB_ICONERROR);
@@ -3735,12 +5442,13 @@ void doAppend(HWND hwnd) {
     const ipsaudio::Section sec = g_ps.section(seg);
     if (!sec.samples.empty()) newIdx = (int)sec.samples.size() - 1;
     fillList(ListView_GetTopIndex(g_list), r);
+    v16_loud_record(item, lres, lp, ok);
     wchar_t st[300];
     const ipsaudio::Sample* sp = nullptr;
     if (newIdx >= 0 && newIdx < (int)sec.samples.size()) sp = &sec.samples[(size_t)newIdx];
     swprintf(st, 300, T(ipsaudio::S_ST_APPENDED), seg, newIdx, sp ? sp->rate : 0u,
              sp ? sp->size : (size_t)0);
-    setStatus(st);
+    setStatus((std::wstring(st) + v16_loud_status_suffix(lres, lp)).c_str());
 }
 
 void doSaveNote(HWND hwnd) {
@@ -3901,6 +5609,8 @@ void applyKindLabels(HWND hwnd) {
     label(1014, ipsaudio::S_APPEND);
     label(1021, ipsaudio::S_NOTE_SAVE);
     label(1025, ipsaudio::S_AB_EDIT);
+    label(kLoudBtnId, ipsaudio::S_LOUD_BTN);
+    label(kSnapBtnId, ipsaudio::S_SNAP_BTN);
 
     // Buttons: every page offers open/play/stop/export-WAV/log; the container
     // pages additionally get the container-native export, replace, append,
@@ -3934,9 +5644,11 @@ void applyKindLabels(HWND hwnd) {
         ShowWindow(g_loopModeChk, SW_HIDE);
     }
     for (HWND w : {g_noteLabel, g_noteEdit, GetDlgItem(hwnd, 1021), g_loopInfo,
-                   GetDlgItem(hwnd, 1025)}) {
+                   GetDlgItem(hwnd, 1025), GetDlgItem(hwnd, kLoudBtnId),
+                   GetDlgItem(hwnd, kSnapBtnId)}) {
         if (w) ShowWindow(w, containers ? SW_SHOW : SW_HIDE);
     }
+    if (g_meter) ShowWindow(g_meter, (containers && g_showMeter) ? SW_SHOW : SW_HIDE);
     for (HWND w : {g_loopStartLabel, g_loopEndLabel, g_loopStartEdit, g_loopEndEdit}) {
         if (w) ShowWindow(w, SW_HIDE);
     }
@@ -4053,6 +5765,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                                             WS_CHILD | BS_AUTOCHECKBOX, 0, 0, 0, 0, hwnd,
                                             (HMENU)(INT_PTR)kLoopModeId, nullptr, nullptr);
             SendMessageW(g_loopModeChk, BM_SETCHECK, BST_UNCHECKED, 0);
+            meter_register_class(inst);
+            g_meter = CreateWindowExW(0, kMeterClass, L"", WS_CHILD, 0, 0, 0, 0, hwnd,
+                                      (HMENU)(INT_PTR)kMeterId, nullptr, nullptr);
             SetTimer(hwnd, 1, 33, nullptr);
     g_hint = CreateWindowExW(0, L"STATIC", L"", WS_CHILD | WS_VISIBLE | SS_LEFT, 0, 0, 0, 0,
                                      hwnd, nullptr, nullptr, nullptr);
@@ -4079,8 +5794,11 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             g_loopStartEdit = makeEdit(hwnd, 1023);
             g_loopEndEdit = makeEdit(hwnd, 1024);
             makeButton(hwnd, 1025, T(ipsaudio::S_AB_EDIT));
+            makeButton(hwnd, kLoudBtnId, T(ipsaudio::S_LOUD_BTN));
+            makeButton(hwnd, kSnapBtnId, T(ipsaudio::S_SNAP_BTN));
             for (HWND w : {g_loopStartLabel, g_loopEndLabel, g_loopStartEdit, g_loopEndEdit,
-                           g_loopModeChk, GetDlgItem(hwnd, 1025)}) {
+                           g_loopModeChk, GetDlgItem(hwnd, 1025),
+                           GetDlgItem(hwnd, kLoudBtnId), GetDlgItem(hwnd, kSnapBtnId)}) {
                 if (w) ShowWindow(w, SW_HIDE);
             }
             // Digits only in the loop fields.
@@ -4200,6 +5918,8 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case 1011: doRevert(hwnd); break;
                 case 1021: doSaveNote(hwnd); break;
                 case 1025: openLoopDialog(hwnd, selRow()); break;
+                case kLoudBtnId: openLoudnessDialog(hwnd); break;
+                case kSnapBtnId: openSnapshotDialog(hwnd); break;
                 case 1027:
                     g_loopPlay = SendMessageW(g_loopChk, BM_GETCHECK, 0, 0) == BST_CHECKED;
                     logf("gui: loop play = %d", (int)g_loopPlay);
@@ -4336,6 +6056,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         }
         case WM_TIMER:
             if (wp == 1) {
+                meter_update();
                 if (ipsaudio::ao_playing()) {
                     const std::uint32_t pos = ipsaudio::ao_position();
                     if (pos != g_seekPos) {
@@ -4764,6 +6485,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
         g_exePath = exe;
         ipsaudio::log_init(exe);
         ipsaudio::load_pref(exe);
+        loud_load_prefs();
         ipsaudio::ui_font_init(exe);
         logf("gui: start, argv=%ls", GetCommandLineW());
         logf("gui: language=%d face=%ls", (int)ipsaudio::get_lang(), ipsaudio::ui_font_face_name());
@@ -4792,6 +6514,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     std::wstring rateProbeFile;
     std::wstring abTestFile, abTestA, abTestB;
     std::wstring loadShotPath;
+    std::wstring loudTestFile, snapTestFile, playTestFile;
     int abTestSeg = -1, abTestIdx = -1;
     bool fontcheck = false;
     bool uiProbe = false;
@@ -4831,6 +6554,15 @@ bool askLoopTest = false;
         abTestB = args[6];
         openPath = abTestFile;
     }
+    if (args.size() >= 3 && args[1] == L"--loudtest") { loudTestFile = args[2]; openPath = args[2]; }
+    if (args.size() >= 3 && args[1] == L"--snaptest") { snapTestFile = args[2]; openPath = args[2]; }
+    if (args.size() >= 3 && args[1] == L"--playtest") {
+        playTestFile = args[2];
+        if (args.size() >= 4) g_playTestBmp = args[3];
+        openPath = args[2];
+    }
+    if (args.size() >= 4 && args[1] == L"--loudshot") { g_loudAutoShot = args[3]; openPath = args[2]; }
+    if (args.size() >= 4 && args[1] == L"--snapshot") { g_snapAutoShot = args[3]; openPath = args[2]; }
     if (!sndTestFile.empty() && sndTestSeg >= 0 && sndTestIdx >= 0) {
         // Headless check of the PSPSND preview path, including the 0x06/0x03 loop
         // markers.  Frames are decoded, wrapped in an AudioClip and handed to the
@@ -5106,7 +6838,43 @@ bool askLoopTest = false;
             layout(hwnd);
             applyKindLabels(hwnd);
             fillList();
+            if (kind == KIND_SND) snd_capture_base();
+            meter_reset();
         }
+    }
+    if (!loudTestFile.empty()) {
+        runLoudProbe(hwnd);
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (!snapTestFile.empty()) {
+        runSnapProbe(hwnd);
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (!playTestFile.empty()) {
+        runPlayProbe(hwnd);
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (!g_loudAutoShot.empty()) {
+        if (!g_rows.empty()) {
+            selectRow(0);
+            updateEditors(true);
+        }
+        openLoudnessDialog(hwnd);
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (!g_snapAutoShot.empty()) {
+        v16_mkdir(snap_dir());
+        SnapStats autoStats;
+        v16_write_file(snap_dir() + L"\\_autoshot.json",
+                       v16_snapshot_json(&autoStats, L"_autoshot"));
+        openSnapshotDialog(hwnd);
+        DeleteFileW((snap_dir() + L"\\_autoshot.json").c_str());
+        DestroyWindow(hwnd);
+        return 0;
     }
     if (!loadShotPath.empty()) {
         g_loadShotPath = loadShotPath;
