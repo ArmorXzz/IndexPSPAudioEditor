@@ -1,3 +1,20 @@
+## v0.16.3 - 2026-12-19
+
+### No flash when dialogs close, columns follow header drags
+
+* **Closing a modal window no longer flashes the desktop for a frame.**  The loudness-condition,
+  A-B loop, snapshot, branch-pick and loop-export windows were destroyed while still the active
+  window, so Windows briefly re-activated the previous foreground window (another app on top of
+  the editor).  The new `v16_close_dialog()` re-enables and re-activates the owner, repaints it
+  synchronously (`RedrawWindow(... RDW_UPDATENOW ...)`) and only then destroys the dialog; the
+  modal tails re-enable and repaint the owner before returning.  Verified with a screen-capture
+  probe: no dark frame while the loudness window closes (min brightness 237.6, previously 124/256
+  for one frame).
+* **Drag-resizing a column in the list header now moves the cell contents with it.**  The
+  owner-draw `paint_row()` laid cells out from its cached default widths (`g_colW`), so after
+  dragging a header divider the text stayed at the old positions.  It now reads the current
+  column width with `ListView_GetColumnWidth()`.
+
 ## v0.16.2 - 2026-12-19
 
 ### Seamless A-B preview loop

@@ -172,6 +172,14 @@ indexpspaudio other-wav "E:\path\to\vaw\ame.vaw" -o ame.wav
 ```
 The same files can be previewed and decoded from the command line shown above.
 
+### No flash when dialogs close, columns follow header drags (v0.16.3)
+
+- **Closing a modal window no longer flashes the desktop for a frame**: the loudness-condition,
+  A-B loop, snapshot, branch-pick and loop-export windows now re-enable, re-activate and repaint
+  the editor window before they are destroyed (no more one-frame "another app on top" flash).
+- **Dragging a column divider in the list header moves the cell contents with it**:
+  `paint_row()` reads the live `ListView_GetColumnWidth()` instead of cached default widths.
+
 ### Seamless A-B loop preview (v0.16.2)
 
 - **No more hesitation at the B->A wrap**: the preview player was rewritten to be event-driven

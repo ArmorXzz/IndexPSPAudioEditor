@@ -419,3 +419,24 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
     jitter=2.1 eff_rate=44106.6 (+0.01 %) max_pos_gap_ms=13.0 RESULT pass=1`。
 * 回归：`tests.exe build\data\PSPSND.BIN` OK；`bgm_test.exe PSPBGM.BIN` 70 checks OK；`--v17test` / `--snaptest` /
   `--loudtest` 均 `RESULT pass=1`；`--abtest` 循环值与输入一致。
+
+## 20. 弹窗关闭闪屏与列宽跟随（v0.16.3）
+
+* **问题 1（闪黑屏）**：关闭「响度条件…」等模态窗口时，主窗口会短暂消失一帧、桌面/其它应用透出来。原因是这些窗口都
+  是 `WS_POPUP` 模态弹窗（`v16_make_dialog()`，主窗口为 owner、打开期间 owner 被 `EnableWindow(parent, FALSE)`
+  禁用），关闭路径直接 `DestroyWindow(d)`；销毁活动弹窗时 Windows 会先激活上一个前台窗口（另一个应用），
+  造成一帧"别家窗口盖住编辑器"。抓帧复现：取消后约 0.01–0.07 s 出现暗帧（亮度 228→124），画面为主窗口消失、响度窗口仍在。
+* **修复 1**：新增 `v16_close_dialog(HWND d)`（在 `loop_ask_proc` 前）：先 `EnableWindow(owner, TRUE)`、
+  `SetActiveWindow(owner)`、`SetForegroundWindow(owner)`，再 `RedrawWindow(owner, nullptr, nullptr,
+  RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN)`，最后 `DestroyWindow(d)`；`ask_loop_export`、`ab_*`、
+  `pick_*`、`runWithLoading`、`loud_*`、`snap_*` 的 `DestroyWindow` 全部改用该函数；各模态尾部在
+  `EnableWindow(parent, TRUE)` 后追加 `RedrawWindow(parent, ... RDW_UPDATENOW | RDW_ALLCHILDREN)`。
+  复测：关闭响度窗口期间抓帧 25 帧，最小亮度 237.6（旧版暗帧 124），无暗帧。
+* **问题 2（列宽不跟随）**：列表为 owner-draw（`LVS_OWNERDRAWFIXED` + `paint_row()`），单元格按静态缓存
+  `g_colW` 排版；`rebuildColumns()` 只在列表重建时填默认列宽。拖动表头分隔线后表头变宽/变窄，但 `g_colW`
+  不变，行数据仍按旧列宽绘制。
+* **修复 2**：`paint_row()` 的列宽改为 `ListView_GetColumnWidth(g_list, col)` 实时读取；用
+  `LVM_SETCOLUMNWIDTH` 改列宽后截图验证：表头与行内容同步移动。
+* 回归：`tests.exe build\data\PSPSND.BIN` OK；`bgm_test.exe PSPBGM.BIN` 70 checks OK；`--v17test` /
+  `--snaptest` / `--loudtest` 均 `RESULT pass=1`；`--abtest` 一致。
+

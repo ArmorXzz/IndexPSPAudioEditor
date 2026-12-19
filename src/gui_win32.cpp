@@ -843,7 +843,9 @@ void paint_row(const DRAWITEMSTRUCT* di) {
 
     int x = r.left;
     for (int col = 0; col < g_numCols; ++col) {
-        const int w = (col < (int)g_colW.size()) ? g_colW[col] : 80;
+        // Live width: dragging a header divider must move the owner-drawn
+        // cells together with the header (g_colW keeps only the defaults).
+        const int w = ListView_GetColumnWidth(g_list, col);
         RECT cell{x, r.top, x + w, r.bottom};
         if (col == 0 && mk) fill_color(di->hDC, cell, mark_color(mk));
         else if (mk) fill_color(di->hDC, cell, mark_pale(mk));
@@ -2280,6 +2282,28 @@ struct LoopAskState {
 LoopAskState g_loopAsk;
 bool g_askAuto = false;      // --asklooptest: accept the dialog automatically
 
+// Repaints the modal dialog's owner synchronously before the popup goes away.
+// Destroying an owned popup leaves the owner's exposed area invalidated, and
+// because the main window relies on WM_PAINT (it does not erase on
+// WM_ERASEBKGND), DWM showed that unpainted area as a brief black flash when
+// the loudness dialog closed.  Painting first keeps the composite seamless.
+void v16_close_dialog(HWND d) {
+    if (!d) return;
+    HWND owner = GetWindow(d, GW_OWNER);
+    if (owner && IsWindow(owner)) {
+        // Re-enable and re-activate the owner while the dialog still exists.
+        // Destroying the active dialog lets Windows activate the previous
+        // foreground window for a frame, which flashed another window over the
+        // editor; activating the owner first avoids that hand-over.
+        EnableWindow(owner, TRUE);
+        SetActiveWindow(owner);
+        SetForegroundWindow(owner);
+        RedrawWindow(owner, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
+    }
+    DestroyWindow(d);
+}
+
 LRESULT CALLBACK loop_ask_proc(HWND h, UINT msg, WPARAM wp, LPARAM lp) {
     switch (msg) {
         case WM_COMMAND: {
@@ -2389,8 +2413,10 @@ bool ask_loop_export(HWND parent, int* loops) {
             DispatchMessageW(&msg);
         }
     }
-    if (IsWindow(dlg)) DestroyWindow(dlg);
+    if (IsWindow(dlg)) v16_close_dialog(dlg);
     EnableWindow(parent, TRUE);
+    RedrawWindow(parent, nullptr, nullptr,
+                 RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
     SetActiveWindow(parent);
     SetForegroundWindow(parent);
     if (!g_loopAsk.accepted) return false;
@@ -2705,11 +2731,13 @@ void runWithLoading(HWND parent, const std::wstring& item, bool at3,
     }
     if (ctx.wnd) {
         KillTimer(ctx.wnd, 1);
-        DestroyWindow(ctx.wnd);
+        v16_close_dialog(ctx.wnd);
     }
     g_loadCtx = nullptr;
     if (parent) {
         EnableWindow(parent, TRUE);
+        RedrawWindow(parent, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         SetForegroundWindow(parent);
     }
 }
@@ -3143,7 +3171,7 @@ void ab_apply_from_fields(HWND d) {
     g_sel_tab[g_tab] = st->row;
     fillList(g_top_tab[g_tab], st->row);
     st->applied = true;
-    DestroyWindow(d);
+    v16_close_dialog(d);
 }
 
 void ab_clear_loop(HWND d) {
@@ -3159,7 +3187,7 @@ void ab_clear_loop(HWND d) {
     fillList(g_top_tab[g_tab], st->row);
     setStatus(T(ipsaudio::S_ST_LOOP_CLEARED));
     st->applied = true;
-    DestroyWindow(d);
+    v16_close_dialog(d);
 }
 
 LRESULT CALLBACK ab_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp) {
@@ -3199,7 +3227,7 @@ LRESULT CALLBACK ab_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp) {
             const int id = LOWORD(wp);
             const int code = HIWORD(wp);
             if (id == IDCANCEL || id == IDOK) {
-                DestroyWindow(d);
+                v16_close_dialog(d);
                 return 0;
             }
             if (id == kAbIdA || id == kAbIdB) {
@@ -3257,7 +3285,7 @@ LRESULT CALLBACK ab_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp) {
                     ab_apply_from_fields(d);
                     return 0;
                 case kAbIdCancel:
-                    DestroyWindow(d);
+                    v16_close_dialog(d);
                     return 0;
                 default:
                     break;
@@ -3293,7 +3321,7 @@ LRESULT CALLBACK ab_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         }
         case WM_CLOSE:
-            DestroyWindow(d);
+            v16_close_dialog(d);
             return 0;
         case WM_DESTROY:
             if (st) {
@@ -3474,10 +3502,12 @@ bool openLoopDialog(HWND parent, int r) {
             DispatchMessageW(&msg);
         }
     }
-    if (IsWindow(d)) DestroyWindow(d);
+    if (IsWindow(d)) v16_close_dialog(d);
     g_ab = nullptr;
     if (parent) {
         EnableWindow(parent, TRUE);
+        RedrawWindow(parent, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         SetActiveWindow(parent);
         SetForegroundWindow(parent);
     }
@@ -3955,11 +3985,11 @@ LRESULT CALLBACK pick_dlg_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
                         st->done = true;
                     }
                 }
-                DestroyWindow(wnd);
+                v16_close_dialog(wnd);
                 return 0;
             }
             if (id == kAbIdCancel) {
-                DestroyWindow(wnd);
+                v16_close_dialog(wnd);
                 return 0;
             }
             break;
@@ -3973,7 +4003,7 @@ LRESULT CALLBACK pick_dlg_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
                     st->chosen = r;
                     st->done = true;
                 }
-                DestroyWindow(wnd);
+                v16_close_dialog(wnd);
                 return 0;
             }
             break;
@@ -3988,12 +4018,12 @@ LRESULT CALLBACK pick_dlg_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
                     st->done = true;
                     saveShot(wnd, g_pickAutoShot.c_str());
                 }
-                DestroyWindow(wnd);
+                v16_close_dialog(wnd);
                 return 0;
             }
             break;
         case WM_CLOSE:
-            DestroyWindow(wnd);
+            v16_close_dialog(wnd);
             return 0;
         case WM_DESTROY:
             if (st) st->wnd = nullptr;
@@ -4111,6 +4141,8 @@ bool pick_pspbgm_track(HWND parent, ipsaudio::Psbgm& bgm, const std::wstring& ps
     }
     if (parent) {
         EnableWindow(parent, TRUE);
+        RedrawWindow(parent, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         SetActiveWindow(parent);
         SetForegroundWindow(parent);
     }
@@ -4763,7 +4795,7 @@ LRESULT CALLBACK loud_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp) {
             const int id = LOWORD(wp);
             if (id == kAbIdCancel) {
                 st->ending = true;
-                DestroyWindow(d);
+                v16_close_dialog(d);
                 return 0;
             }
             if (id == kAbIdOk) {
@@ -4791,7 +4823,7 @@ LRESULT CALLBACK loud_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp) {
                      (int)c.enabled, (int)c.use_peak, c.target_db, c.tolerance_db, c.max_boost_db,
                      c.max_cut_db, (int)c.ceiling, c.ceiling_db, (int)c.manual, c.manual_db,
                      (int)c.snd_replace, (int)c.snd_append, (int)c.bgm_replace, (int)c.bgm_append);
-                DestroyWindow(d);
+                v16_close_dialog(d);
                 return 0;
             }
             if (id == kLoudIdReset) {
@@ -4833,7 +4865,7 @@ LRESULT CALLBACK loud_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp) {
             break;
         case WM_CLOSE:
             if (st) st->ending = true;
-            DestroyWindow(d);
+            v16_close_dialog(d);
             return 0;
     }
     return DefWindowProcW(d, msg, wp, lp);
@@ -4930,10 +4962,12 @@ bool openLoudnessDialog(HWND parent) {
             DispatchMessageW(&msg);
         }
     }
-    if (IsWindow(d)) DestroyWindow(d);
+    if (IsWindow(d)) v16_close_dialog(d);
     g_loudDlg = nullptr;
     if (parent) {
         EnableWindow(parent, TRUE);
+        RedrawWindow(parent, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         SetActiveWindow(parent);
         SetForegroundWindow(parent);
     }
@@ -5629,7 +5663,7 @@ LRESULT CALLBACK snap_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp) {
             const int id = LOWORD(wp);
             const int code = HIWORD(wp);
             if (id == kAbIdCancel) {
-                DestroyWindow(d);
+                v16_close_dialog(d);
                 return 0;
             }
             if (id == kAbIdOk) {
@@ -5661,12 +5695,12 @@ LRESULT CALLBACK snap_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp) {
                 KillTimer(d, 1);
                 saveShot(d, g_snapAutoShot.c_str());
                 g_snapAutoShot.clear();
-                DestroyWindow(d);
+                v16_close_dialog(d);
                 return 0;
             }
             break;
         case WM_CLOSE:
-            DestroyWindow(d);
+            v16_close_dialog(d);
             return 0;
     }
     return DefWindowProcW(d, msg, wp, lp);
@@ -5730,10 +5764,12 @@ void openSnapshotDialog(HWND parent) {
             DispatchMessageW(&msg);
         }
     }
-    if (IsWindow(d)) DestroyWindow(d);
+    if (IsWindow(d)) v16_close_dialog(d);
     g_snapDlg = nullptr;
     if (parent) {
         EnableWindow(parent, TRUE);
+        RedrawWindow(parent, nullptr, nullptr,
+                     RDW_INVALIDATE | RDW_UPDATENOW | RDW_ALLCHILDREN);
         SetActiveWindow(parent);
         SetForegroundWindow(parent);
     }
