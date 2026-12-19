@@ -1290,6 +1290,54 @@ int main(int argc, char** argv) {
                       std::fabs(r.rms_after_db - c.target_db) <= c.tolerance_db + 0.1,
                   "loudness: stereo tone reaches target");
         }
+
+    // manual gain: explicit dB overrides the automatic target, ceiling still applies
+    {
+        std::vector<int16_t> pm(2000, 1000);
+        ipsaudio::LoudnessCond c;
+        c.manual = true;
+        c.manual_db = 3.0;
+        c.ceiling = false;
+        const ipsaudio::LoudnessResult r = ipsaudio::loudness_apply(pm, 1, 22050, c);
+        check(r.valid && r.adjusted && !r.in_range, "loudness: manual gain is applied");
+        check(std::fabs(r.gain_db - 3.0) < 1e-6, "loudness: manual gain keeps the typed dB");
+        check(pm[0] == 1413, "loudness: manual +3 dB scales the PCM");
+    }
+    {
+        // manual gain is still limited by the peak ceiling
+        std::vector<int16_t> pm(2000, 30000);
+        ipsaudio::LoudnessCond c;
+        c.manual = true;
+        c.manual_db = 6.0;
+        c.ceiling = true;
+        c.ceiling_db = -1.0;
+        const ipsaudio::LoudnessResult r = ipsaudio::loudness_apply(pm, 1, 22050, c);
+        check(r.valid && r.adjusted && r.ceiling_hit, "loudness: manual gain hits the ceiling");
+        check(r.gain_db < 0.0 && r.gain_db > -1.0, "loudness: ceiling limits manual gain");
+        check(r.peak_after_db <= c.ceiling_db + 0.05, "loudness: manual output under the ceiling");
+    }
+    {
+        // manual 0 dB: nothing to do, no adjustment reported
+        std::vector<int16_t> pm(2000, 4000);
+        ipsaudio::LoudnessCond c;
+        c.manual = true;
+        c.manual_db = 0.0;
+        const ipsaudio::LoudnessResult r = ipsaudio::loudness_apply(pm, 1, 22050, c);
+        check(r.valid && !r.adjusted && r.in_range, "loudness: manual 0 dB leaves PCM alone");
+        check(pm[0] == 4000, "loudness: manual 0 dB keeps samples");
+    }
+    {
+        // manual wins over a wildly different automatic target
+        std::vector<int16_t> pm(2000, 8000);
+        ipsaudio::LoudnessCond c;
+        c.manual = true;
+        c.manual_db = 1.0;
+        c.ceiling = false;
+        c.target_db = -18.0;
+        const ipsaudio::LoudnessResult r = ipsaudio::loudness_apply(pm, 1, 22050, c);
+        check(r.valid && r.adjusted && std::fabs(r.gain_db - 1.0) < 1e-6,
+              "loudness: manual gain wins over the automatic target");
+    }
     }
 
     if (g_fail) {

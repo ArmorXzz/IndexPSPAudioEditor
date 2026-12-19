@@ -359,7 +359,7 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
   `const LoudnessCond*, LoudnessResult*` 接入（`nullptr` = 不处理）。
 * 电平表：`audio_out` 新增 `ao_levels(double* peak_db, double* rms_db)`，在播放位置取约 40 ms 窗口的 16 位交织 PCM
   计算峰值 / 有效值（dBFS）；界面用 `WM_TIMER 1`（33 ms）刷新，未播放时衰减回 `—`。
-* 快照：`snapshots\<名称>.json`（`src/json.hpp` 序列化，base64 存音频数据；`format=1`、`version="0.16.0"`）。字段：
+* 快照：`snapshots\<名称>.json`（`src/json.hpp` 序列化，base64 存音频数据；`format=1`、`version="0.16.1"`）。字段：
   `audio{path,rate_mode,loop_play}`、`loudness{...}`、`pspsnd{over[{seg,index,rate,data,appended,has_loop,loop_start_frame,
   loop_end_frame}], rate_only[[seg,index]], notes[], marks[]}`、`psbgm{over[{index,data}], notes[], marks[]}`、`applied{...}`
   （由暂存重建）。恢复：校验 `app`/`format` → 若原文件缺失则中止 → 重载底包 → 恢复 PSPSND `over/over_rate/rate_only`
@@ -368,3 +368,37 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
 * 验证：`tests.exe` 新增 21 项 JSON / 响度检查（真实文件实跑仍 OK）；`--loudtest`（+7.02 dB：RMS -25.02→-18.00、
   peak -22.01→-14.99）、`--snaptest`（json 14668 B；恢复后 pending=1、loop=[50,200]、rate=22050、bytes=10096、loud -20/1.5
   一致，磁盘写读 same=1）、`--playtest`（playing=1、seek 0→17408→47104、levels peak=-2.26 rms=-8.83 dBFS）全部 PASS。
+
+
+## 18. 手动增益、跨页保留、任意格式导入与目录记忆（v0.16.1）
+
+* **手动增益**：`LoudnessCond` 新增 `manual` / `manual_db`（ini 键 `loud_manual` / `loud_manual_db`）。开启时
+  `loudness_apply()` 直接取 `manual_db` 为增益（跳过目标值/容差，仍先钳制 `[max_cut, max_boost]` 再受峰值上限约束），
+  结果文本 `手动 +x.xx dB（RMS: a → b dBFS）`，状态后缀 `· 手动 +x.xx dB`，日志同样记录；对话框新增「手动增益（优先于
+  自动响度）」复选框与 dB 输入（`kLoudIdManual` / `kLoudIdManualDb`），`--loudtest` 增加 manual 用例，`tests.exe`
+  新增 4 组手动增益检查。
+* **跨页保留与切换提示**：`v17_park_tab()` 在切页/打开外部目录/打开容器前把当前页的 `g_kind_* / g_rows_* /
+  g_applied_* / g_top_tab / g_sel_tab` 存好；`v17_confirm_switch()` 在 `pendingCount()>0` 时弹出「保存并继续 / 不保存
+  继续 / 取消」（保存走 `v17_save_current()`，与「保存并导出…」同路径）；`switchTab()` 与 `openOtherDir()` 不再
+  调用 `closeCurrent()` 清空两个容器的暂存，切回时恢复列表、选中行与应用标记。`doOpen()` 打开容器时：提示统计
+  `g_ps.pending()+g_bg.pending()`，只清除即将被替换的那个容器的暂存（`v17_park_tab()` 保留另一页），`doRevert()`
+  只对当前页生效（PSPSND 重新 `load()` 原文件，sample 循环标记与追加记录回到盘上状态）。
+* **任意音频导入**：导入文件对话框改为 `filter_audio()`（`wav;mp3;flac;mp4;m4a;ogg;wma;aiff;aac;at3;at9`）；
+  `v17_to_wav()` 对非 `.wav` 用 `ensureDecoder()` + `Psbgm::decode_file()` 在加载窗内解码成临时 WAV（`ipsaudio_import.wav`），
+  `v17_choose_snd_source()` 统一「同目录 PSPBGM 选曲 / 本地音频」流程；实测 MP4/AAC 48 kHz→22050 与 FLAC 96 kHz→22050
+  都能成功 stage（`--v17test <PSPSND.BIN> <extra.flac>`：`import used=1 converted=1 frames=... ch=2 staged=1`）。
+* **同目录 PSPBGM 选曲**：`v17_sibling_pspbgm()` 检查 `g_ps.path` 同目录的 `PSPBGM.BIN`；存在时 `v17_choose_snd_source()`
+  弹 `S_PSPBGM_FOUND`（是=选曲 / 否=选音频文件 / 取消）；`pick_pspbgm_track()` 为 660×440 模态窗口（列表：序/名称/采样率/
+  时长/循环，双击或确定选曲，取消返回），`v17_decode_pspbgm_track()` 在加载窗内用 `Psbgm::decode_wav()` 解码所选轨到
+  临时 WAV（`ipsaudio_bgmsrc.wav`）。
+* **外部格式播放修复**：OTHER 页 `doPlay` 解码失败时记录日志并弹出 `S_OTHER_PLAYFAIL`（带原因）；`runPlayProbe` 的
+  通过条件改为 `got && peak > -50.0 && pos_mid > 0`（短 clip 播完不再误判）。`--playtest <目录> <bmp>` 已验证
+  `01_ok01.wav` 等与 MP4 行可播放。
+* **目录记忆与快照**：ini 新增 `dir_open` / `dir_other` / `dir_import` / `dir_export` / `dir_save`；
+  `v17_remember_dir()` 在每次文件/文件夹选择后写入，`v17_init_dir()` 给 `OPENFILENAME::lpstrInitialDir` 与
+  `pick_folder()` 设初值。快照 JSON 的 `audio.other_dir`、`other.root`、`other.dirs{open,other,import,export,save}` 保存
+  这些路径；恢复时调用 `v17_remember_dir` 写回 ini，若快照是 OTHER 页则重新 `openOtherDir()` 打开文件夹；`S_SNAP_HINT`
+  三语同步更新。
+* 验证：`tests.exe build\data\PSPSND.BIN` OK（真实文件）；`bgm_test.exe PSPBGM.BIN` 70 checks OK；`--v17test` 输出
+  `RESULT pass=1`（跨页保留、外部格式往返、快照目录字段 `dirs=1 other_dir=1`）；`--loudtest`/`--snaptest`/`--playtest`
+  均 pass；`--playtest <外部格式目录>` `RESULT pass=1`。

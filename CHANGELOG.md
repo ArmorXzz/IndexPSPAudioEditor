@@ -1,3 +1,41 @@
+## v0.16.1 - 2026-12-19
+
+### Manual gain for imports, remembered folders, and six usability fixes
+
+* **Manual gain** in the *Loudness condition…* window: tick *Manual gain (overrides automatic
+  matching)* and enter a gain in dB.  The import is then processed with exactly that gain: it skips
+  the target / tolerance logic but still obeys `max_boost` / `max_cut` and the peak ceiling, and the
+  result is reported in the status line, the log and *Last import check* (`manual +3.00 dB`);
+  `loud_manual` / `loud_manual_db` persist in the ini.  Unit tests cover the priority, the ceiling
+  clamp and the range clamp.
+* **Switching pages keeps your edits**: the `PSPSND`, `PSPBGM` and *Other* pages each keep their own
+  staged edits.  When unsaved changes exist, switching away asks: *Yes* → write the mod file and
+  continue, *No* → keep the edits in memory and continue, *Cancel* → stay on the page; coming back
+  restores the parked list, selection and applied-row marks.  Opening an *Other* folder never drops
+  PSPSND / PSPBGM staged edits any more, and opening a container replaces only that container (the
+  discard prompt counts the pending edits of both container pages).
+* **Discard edits** now only touches the current page; on PSPSND it reloads the original file, so
+  loop markers and appended records really return to the on-disk state.
+* **PSPSND import accepts any audio file** (`WAV, MP3, FLAC, MP4/M4A, OGG, WMA, AIFF, AAC, AT3/AT9`):
+  non-WAV sources are decoded to a temporary 16-bit WAV with the embedded decoder / ffmpeg under the
+  loading overlay and then staged like a WAV.  Verified with an `MP4/AAC 48 kHz` and a `FLAC 96 kHz`
+  source.
+* **Pick a track from the sibling `PSPBGM.BIN`**: when a `PSPBGM.BIN` sits next to the opened
+  `PSPSND.BIN`, a PSPSND import first asks whether to use a track from it.  The picker lists every
+  track with name, rate, duration and loop; the chosen track is decoded and used as the import
+  source.
+* **Other page playback fixed**: MP3 / FLAC / MP4 files in the *Other* list now decode and play
+  (decoding runs under the loading overlay; failures are written to the log and reported in a
+  message box), and the transport card shows the real duration.
+* **Remembered folders everywhere**: Open / Import / Export / Save / *Other* folder dialogs reopen
+  in the folder used last time (`dir_open`, `dir_other`, `dir_import`, `dir_export`, `dir_save` in
+  the ini).  Snapshots additionally store the *Other* folder, the page / row, the loudness and
+  meter settings and those folders (`audio.other_dir`, `other.root`, `other.dirs`), and restoring a
+  snapshot restores them, including reopening the *Other* folder.
+* Headless checks: `--v17test <PSPSND.BIN> [extra-audio]` covers cross-tab persistence, the *Other*
+  round trip, the snapshot folder fields and the non-WAV import chain; `--playtest <file> <bmp>`
+  reports pass on short clips too (position advanced + levels captured).
+
 ## v0.16.0 - 2026-12-19
 
 ### Automatic loudness matching for imported audio

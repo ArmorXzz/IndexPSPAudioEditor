@@ -20,6 +20,8 @@ struct LoudnessCond {
     double tolerance_db = 1.0;   // |measured - target| <= tolerance -> no change
     double max_boost_db = 12.0;  // upper clamp of the applied gain (dB)
     double max_cut_db = -24.0;   // lower clamp of the applied gain (dB)
+    bool manual = false;         // apply `manual_db` instead of matching the target
+    double manual_db = 0.0;      // explicit gain in dB (clamped to [-36, 36])
     bool ceiling = true;         // keep the output peak under `ceiling_db`
     double ceiling_db = -1.0;    // peak ceiling in dBFS
     bool snd_replace = true;     // apply on PSPSND replace

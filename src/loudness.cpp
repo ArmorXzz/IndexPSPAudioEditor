@@ -49,20 +49,24 @@ LoudnessResult loudness_apply(std::vector<int16_t>& pcm, size_t channels, uint32
         return r;
     }
     const double measured = cond.use_peak ? r.peak_before_db : r.rms_before_db;
-    double gain = cond.target_db - measured;
-    if (std::fabs(gain) <= cond.tolerance_db + 1e-9) {
+    double gain = cond.manual ? cond.manual_db : (cond.target_db - measured);
+    if (cond.manual) {
+        // An explicit gain does not care about the tolerance; the user typed it.
+        gain = std::max(-60.0, std::min(36.0, gain));
+    } else if (std::fabs(gain) <= cond.tolerance_db + 1e-9) {
         r.in_range = true;
         r.adjusted = false;
         return r;
+    } else {
+        gain = std::max(cond.max_cut_db, std::min(cond.max_boost_db, gain));
     }
-    gain = std::max(cond.max_cut_db, std::min(cond.max_boost_db, gain));
     if (cond.ceiling) {
         const double room = cond.ceiling_db - r.peak_before_db;
         if (gain > room) {
             gain = room;
             r.ceiling_hit = true;
         }
-        if (gain < cond.max_cut_db) gain = cond.max_cut_db;
+        if (!cond.manual && gain < cond.max_cut_db) gain = cond.max_cut_db;
     }
     if (std::fabs(gain) < 0.05) {
         // The ceiling (or the tolerance) leaves nothing to do.

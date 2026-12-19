@@ -172,6 +172,29 @@ indexpspaudio other-wav "E:\path\to\vaw\ame.vaw" -o ame.wav
 ```
 The same files can be previewed and decoded from the command line shown above.
 
+### Manual gain, page prompts, any-format import and folder memory (v0.16.1)
+
+- **Manual gain**: tick *Manual gain (overrides automatic matching)* in *Loudness condition…* and
+  enter a gain in dB — it takes priority over the target/tolerance, is still clamped by
+  `max_cut` / `max_boost` and the peak ceiling, and is reported like the automatic result
+  (`manual +3.00 dB`, stored as `loud_manual` / `loud_manual_db`).
+- **Page switches never lose edits**: each of the three pages parks its own staged edits, list
+  position, selection and applied marks; with pending edits a prompt offers *save to the mod file
+  and continue* / *keep them in memory and continue* / *stay*.  Opening an *Other* folder no longer
+  clears PSPSND/PSPBGM pending edits; *Discard edits* only affects the current page (PSPSND reloads
+  the original file).
+- **PSPSND import accepts WAV / MP3 / FLAC / MP4(M4A) / OGG / WMA / AIFF / AAC / AT3 / AT9**; non-WAV
+  sources are decoded to a temporary WAV under the loading overlay before staging.
+- **Sibling `PSPBGM.BIN` picker**: when a `PSPBGM.BIN` lies next to the opened `PSPSND.BIN`, an
+  import asks whether to pick a track from it (list with name, rate, duration, loop).
+- **Other page playback fixed** (MP3/FLAC/MP4 decode under the loading overlay, failures reported
+  and logged); **all file dialogs remember their last folder** (`dir_open`, `dir_other`,
+  `dir_import`, `dir_export`, `dir_save`), and snapshots now also store/restore the *Other* folder,
+  the page/row, the loudness/meter settings and these folders (`audio.other_dir`, `other.root`,
+  `other.dirs`).
+- Headless checks: `--v17test <PSPSND.BIN> [extra-audio]`, `--playtest <file> <bmp>` (short clips
+  pass once the position advanced and levels were captured).
+
 ### Loudness matching, level meter and snapshots (v0.16.0)
 
 - **Loudness condition** settings live in `IndexPSPAudioEditor.ini` (`loud_enabled`, `loud_use_peak`,
