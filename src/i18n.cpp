@@ -244,6 +244,9 @@ const wchar_t* kZh[] = {
     L"无法解码所选音频：%ls",
     L"播放失败：%ls",
     L"音频 (*.wav;*.mp3;*.flac;*.mp4;*.m4a;*.ogg;*.wma;*.aiff;*.aac;*.at3;*.at9)",
+    L"正在重新应用增益…",
+    L"已按新响度重新生成 %d 个已导入条目",
+    L"重新应用增益失败：%ls",
 };
 
 const wchar_t* kEn[] = {
@@ -476,6 +479,9 @@ const wchar_t* kEn[] = {
     L"Cannot decode the selected audio: %ls",
     L"Playback failed: %ls",
     L"Audio (*.wav;*.mp3;*.flac;*.mp4;*.m4a;*.ogg;*.wma;*.aiff;*.aac;*.at3;*.at9)",
+    L"Re-applying gain…",
+    L"Re-rendered %d imported item(s) with the new loudness condition",
+    L"Re-applying gain failed: %ls",
 };
 
 const wchar_t* kJa[] = {
@@ -708,6 +714,9 @@ const wchar_t* kJa[] = {
     L"選択した音声をデコードできません：%ls",
     L"再生に失敗：%ls",
     L"音声 (*.wav;*.mp3;*.flac;*.mp4;*.m4a;*.ogg;*.wma;*.aiff;*.aac;*.at3;*.at9)",
+    L"ゲインを再適用中…",
+    L"新しいラウドネス条件で取り込み済み %d 件を再生成しました",
+    L"ゲインの再適用に失敗：%ls",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");

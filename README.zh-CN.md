@@ -151,6 +151,18 @@ indexpspaudio other-wav "E:\路径\vaw\ame.vaw" -o ame.wav
 * **验证**：新增 `--edittest <PSPSND.BIN>` 探针（21 项全 PASS，`build\edittest.txt`）；`--abtest` 验证改循环有记录、同帧循环无记录；
   回归 `--v17test/--loudtest/--snaptest/--playtest` 全部 `RESULT pass=1`，`tests.exe` 与 `bgm_test.exe`（真实文件 70 checks）全过。
 
+### 导入后可反复调整增益（v0.16.7）
+
+* **导入的音频不再被「定型」**：在 PSPSND / PSPBGM 页替换或追加音频后，原始源文件会另存到程序目录的
+  `gain_src\gNNN.wav`。之后在「响度条件…」里修改条件或手动增益并点「确定」，所有受影响的已导入条目会按
+  新条件重新生成——手动增益 = 源文件原始电平 + 该增益；关闭响度条件 = 回到原始电平；再次开启 = 重新按
+  自动响度匹配。
+* 替换与追加都支持；PSPBGM 保持总时长与循环点，PSPSND 保持采样率与循环标记且不新增/删除样本；未导入过
+  的原版行不受影响。每次重算在日志写一条 `重新应用增益` 修改记录（含上一版条件）。
+* 放弃修改 / 还原该行 / 打开其它文件 / 恢复快照后不再重算这些条目；快照恢复的待应用音频不保留源文件。
+* **验证**：`--gaintest` 探针 22 项全 PASS（`build\gaintest.txt`）；`tests.exe`、`bgm_test.exe`（70 checks）与
+  `--edittest / --loudtest / --snaptest / --v17test / --playtest` 回归全部通过。
+
 ### 取消同目录 PSPBGM 检测（v0.16.5）
 
 * **导入始终走音频文件对话框**：在 PSPSND 页「替换 WAV…」/「追加 WAV…」不再检测同目录 `PSPBGM.BIN`，也不再打开曲目选择窗；

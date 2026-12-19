@@ -192,6 +192,23 @@ The same files can be previewed and decoded from the command line shown above.
   changed vs. same-frame loop, and the regression probes (`RESULT pass=1` for
   `--v17test/--loudtest/--snaptest/--playtest`; real-file `tests.exe` and `bgm_test.exe` 70 checks pass).
 
+### Re-apply gain after import (v0.16.7)
+
+- **Imported audio is no longer frozen at its first gain.**  Every Replace / Append on the PSPSND and
+  PSPBGM pages keeps the original source WAV under `gain_src\gNNN.wav` next to the executable.  When
+  you change the loudness condition in *Loudness condition…* and press OK, every affected imported item
+  is re-rendered with the new condition: manual gain = source level + that gain, loudness off = back to
+  the source level, loudness on again = automatic matching again.
+- Replace and Append both work; PSPBGM keeps the track length and loop points, PSPSND keeps its sample
+  rate and loop markers without adding or removing samples, and rows that were never imported are left
+  alone.  Each re-render appends a `重新应用增益` edit record carrying the previous condition.
+- *Discard edits*, the per-row revert, opening another file and snapshot restore forget the tracked
+  imports (so a later gain change cannot re-stage discarded audio); audio restored from a snapshot has
+  no kept source and is not re-gained.
+- **Verified**: new probe `--gaintest` (22 checks, `build\gaintest.txt`); real-file `tests.exe`,
+  `bgm_test.exe` (70 checks) and the `--edittest / --loudtest / --snaptest / --v17test / --playtest`
+  regressions pass.
+
 ### Sibling PSPBGM detection removed (v0.16.5)
 
 - **Import always uses the audio file dialog**: *Replace WAV…* / *Append WAV…* on a PSPSND sample

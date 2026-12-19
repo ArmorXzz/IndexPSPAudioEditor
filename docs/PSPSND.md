@@ -516,3 +516,30 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
   快照保存/覆盖/删除、打开丢弃、`record_open` SND/BGM）；`--abtest` 改循环有记录、同帧循环无记录（实测）；回归
   `--v17test / --loudtest / --snaptest / --playtest` 均 `RESULT pass=1`；`tests.exe build\data\PSPSND.BIN` 全过；
   `bgm_test.exe` 真实 PSPBGM.BIN `OK: 70 checks, 0 failed`。
+
+## 24. 导入后可反复调整增益（v0.16.7）
+
+* **问题**：v0.16.1 起响度条件只在「替换/追加音频」那一刻生效，导入之后再去「响度条件…」改条件/手动增益，
+  已导入音频的音量不会再变。对应需求 m16490「当音频导入后，每次调整音频增益该音频的音量将被调整，而不是再也修改不了了」。
+* **方案**：导入时把源 WAV 另存到 `gain_src\gNNN.wav` 并记 `GainItem`（kind、目标 `(a,b)`、是否追加、条目名、
+  上次生效的条件 `cond`、`gain_on`、源文件路径）；响度窗口确定后（或 `--loudshot` 探针后）调用 `gain_apply_all()`：
+  对每个「当前条件/范围」与上次生效状态不同的条目从源文件重新生成：替换条目走 `stage_wav()`（保持采样率与
+  循环标记、不增删样本），追加条目走 `Pspsnd::restage_appended()`（原地更新 `over[{seg,index}]` 与 `sp->size`，
+  保留循环标记），PSPBGM 条目走 `replace_from_wav(…, 当前轨音乐循环点, scale_from_total=0)`（同一轨原地
+  重编码，保持总时长与循环点）。
+* **条件语义**：`want = g_loud.enabled && gain_scope_on(kind, appended)`；`gain_on` 记录条目当前是否带增益；
+  `want==gain_on` 且条件相同 → 跳过；`want=false` → 从源文件恢复原始电平；范围关闭（PSPSND/PSPBGM × 替换/追加）
+  同样触发恢复。
+* **生命周期**：`closeCurrent()`（打开其它文件/切换容器）→ `gain_clear()`；`doRevert()`（放弃修改）→
+  `gain_forget_kind(g_kind)`；`revertRow()`（还原该行）→ `gain_forget(a,b)`；`v16_snapshot_restore()` 开头
+  `gain_clear()`（快照恢复的待应用音频不保留源文件，不参与后续重算）。同一行再次导入时 `gain_track()` 先
+  `gain_forget()` 覆盖旧来源。
+* **记录**：`重新应用增益：<条目>；<新条件> | 删除=上一版：<旧条件>`，`何地` 由 `gain_where_row()` 按条目自身页面
+  与文件生成（跟踪跨页共享）；条件未改变不写记录。
+* **附带修复**：PSPSND 追加的真实索引 `Sample::index = sec->last+1` 与样本列表位置不同，v0.16.7 起追加条目
+  的跟踪/记录/状态改用真实索引（此前记录里写的是列表位置）；`stage_wav()` 循环缩放改为读取当前待应用字节的
+  0x06/0x03 帧标记（第一次重算采样率/内容变化后循环点随之缩放，多轮重算不再累积漂移）。
+* **验证**：`--gaintest <PSPSND.BIN> [PSPBGM.BIN]` → `build\gaintest.txt` 22 项全 PASS（自动 -18 dBFS、手动 -12/+6、
+  关闭恢复源电平、再开启自动、追加条目 -12→-6 不增样本且循环保持、放弃修改清除跟踪且不再暂存、PSPBGM 替换后
+  -12 保持 total=35280 与循环 1960..35279、日志含 `重新应用增益`）；`tests.exe` / `bgm_test.exe`（70）/ `--edittest`
+  （21 项）/ `--loudtest / --snaptest / --v17test / --playtest` 全过。

@@ -1193,19 +1193,35 @@ bool Pspsnd::stage_wav(int seg, int index, const std::string& wav, StageInfo* in
     if (fr.size() < 16) fr.resize(16, 0);
     fr.resize((fr.size() + 15) / 16 * 16, 0);
     si.raw_bytes = fr.size();
-    if (sp->has_loop && fr.size() >= 32) {
-        // Re-apply the loop markers, scaled into the new frame count, so replacing the
-        // audio of a looping sample keeps looping instead of silently turning one-shot.
-        const int64_t oldn = (int64_t)(sp->size / 16);
+    // v0.16.7: the loop in effect right now can live in the staged (pending) audio - an
+    // A-B edit or an earlier import - rather than in the stored sample fields; prefer the
+    // staged markers and fall back to the stored ones.  Keep the loop (scaled onto the new
+    // frame count) in both cases.
+    bool have_loop = sp->has_loop;
+    int64_t loop_sf = sp->loop_start_frame;
+    int64_t loop_ef = sp->loop_end_frame;
+    int64_t oldn = (int64_t)(sp->size / 16);
+    {
+        const auto oit = over.find({seg, index});
+        if (oit != over.end() && oit->second.size() >= 32) {
+            Sample tmp = *sp;
+            scan_loop(oit->second.data(), oit->second.size(), &tmp);
+            have_loop = tmp.has_loop;
+            loop_sf = tmp.loop_start_frame;
+            loop_ef = tmp.loop_end_frame;
+            oldn = (int64_t)(oit->second.size() / 16);
+        }
+    }
+    if (have_loop && fr.size() >= 32) {
         const int64_t newn = (int64_t)(fr.size() / 16);
-        int64_t ns = oldn > 1 ? (int64_t)(((int64_t)sp->loop_start_frame * newn + oldn / 2) / oldn) : 0;
-        int64_t ne = oldn > 1 ? (int64_t)(((int64_t)sp->loop_end_frame * newn + oldn / 2) / oldn) : newn - 1;
+        int64_t ns = oldn > 1 ? (int64_t)((loop_sf * newn + oldn / 2) / oldn) : 0;
+        int64_t ne = oldn > 1 ? (int64_t)((loop_ef * newn + oldn / 2) / oldn) : newn - 1;
         if (ns < 0) ns = 0;
         if (ne >= newn) ne = newn - 1;
         if (ne < ns) ne = ns;
         write_loop_flags(fr, ns, ne);
-        logf("stage: kept loop %lld..%lld -> %lld..%lld frames", (long long)sp->loop_start_frame,
-             (long long)sp->loop_end_frame, (long long)ns, (long long)ne);
+        logf("stage: kept loop %lld..%lld -> %lld..%lld frames", (long long)loop_sf,
+             (long long)loop_ef, (long long)ns, (long long)ne);
     }
     rate_only.erase({seg, index});
     over[{seg, index}] = std::move(fr);
@@ -1453,6 +1469,69 @@ bool Pspsnd::append_sample(int seg, const std::string& wav, uint32_t rate, int64
     over[std::make_pair(seg, new_index)] = std::move(bytes);
     if (progress) progress(98, PROG_WRITE, ctx);
     logf("append: seg %d #%d rate=%u pcm=%zu", seg, new_index, rate, pcm.size());
+    return true;
+}
+
+// v0.16.7: re-render a sample that append_sample() created.  The entry stays at the same
+// index and keeps its rate and loop markers; only the staged audio bytes are replaced.
+bool Pspsnd::restage_appended(int seg, int index, const std::string& wav, int64_t loop_start,
+                              int64_t loop_end, std::string* err, ProgressFn progress,
+                              void* ctx, const LoudnessCond* loudness,
+                              LoudnessResult* loudness_result) {
+    if (loudness_result) *loudness_result = LoudnessResult();
+    const Sample* sp = find(seg, index);
+    if (!sp) {
+        if (err) *err = "no such sample";
+        return false;
+    }
+    if (over.find({seg, index}) == over.end()) {
+        if (err) *err = "sample has no staged audio to re-render";
+        return false;
+    }
+    std::vector<int16_t> pcm;
+    uint32_t src_rate = 0;
+    if (progress) progress(2, PROG_READ, ctx);
+    if (!read_wav(wav, &pcm, &src_rate, err, nullptr)) return false;
+    if (progress) progress(12, PROG_READ, ctx);
+    if (loudness && loudness->enabled && !pcm.empty()) {
+        const LoudnessResult lr = loudness_apply(pcm, 1, src_rate, *loudness);
+        if (loudness_result) *loudness_result = lr;
+        logf("loudness: restage seg %d #%d %s", seg, index, loudness_describe(lr).c_str());
+    }
+    const uint32_t rate = sp->rate ? sp->rate : src_rate;
+    if (rate < 4000 || rate > 96000) {
+        if (err) *err = "unsupported sample rate";
+        return false;
+    }
+    if (progress) progress(12, PROG_RESAMPLE, ctx);
+    if (src_rate != rate) pcm = resample(pcm, src_rate, rate, progress, ctx);
+    if (progress) progress(24, PROG_ENCODE, ctx);
+    std::vector<uint8_t> bytes = encode_best(pcm, progress, ctx);
+    if (bytes.size() < 16) {
+        if (err) *err = "cannot encode";
+        return false;
+    }
+    while (bytes.size() % 16) bytes.push_back(0);
+    Sample* mut = const_cast<Sample*>(sp);
+    mut->has_loop = false;
+    if (loop_end > loop_start && loop_start >= 0) {
+        const uint32_t frames = (uint32_t)(bytes.size() / 16);
+        int64_t sf = loop_start / 28;
+        int64_t ef = loop_end / 28;
+        if (sf < 0) sf = 0;
+        if (ef >= (int64_t)frames) ef = (int64_t)frames - 1;
+        if (sf <= ef && ef >= 0) {
+            write_loop_flags(bytes, (uint32_t)sf, (uint32_t)ef);
+            mut->has_loop = true;
+            mut->loop_start_frame = (uint32_t)sf;
+            mut->loop_end_frame = (uint32_t)ef;
+        }
+    }
+    mut->size = (uint32_t)bytes.size();
+    over[{seg, index}] = std::move(bytes);
+    if (progress) progress(98, PROG_WRITE, ctx);
+    logf("restage: seg %d #%d rate=%u pcm=%zu loop=%d", seg, index, rate, pcm.size(),
+         (int)mut->has_loop);
     return true;
 }
 

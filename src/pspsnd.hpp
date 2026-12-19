@@ -163,6 +163,16 @@ public:
                        const LoudnessCond* loudness = nullptr,
                        LoudnessResult* loudness_result = nullptr);
 
+    // v0.16.7: re-renders a sample that append_sample() created from its source WAV
+    // (used when the loudness condition changes after import).  The staged bytes of
+    // `index` are replaced in place; the sample keeps its rate, size and loop markers
+    // (loop_start / loop_end are PS-ADPCM sample indices, like append_sample()).
+    bool restage_appended(int seg, int index, const std::string& wav, int64_t loop_start,
+                          int64_t loop_end, std::string* err = nullptr,
+                          ProgressFn progress = nullptr, void* ctx = nullptr,
+                          const LoudnessCond* loudness = nullptr,
+                          LoudnessResult* loudness_result = nullptr);
+
     // Restores the metadata of a sample created by append_sample() (used when a
     // snapshot is restored on top of a freshly loaded container: the audio bytes
     // themselves are restored through `over`, this recreates the PPVA record and

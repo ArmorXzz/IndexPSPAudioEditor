@@ -165,6 +165,28 @@ void meter_reset();
 bool openLoudnessDialog(HWND parent);
 void openSnapshotDialog(HWND parent);
 
+// --- v0.16.7: imported audio can be re-gained after import (调整增益) -----------------
+// Every Replace / Append that goes through the loudness condition keeps a private copy
+// of its source WAV here, so a later change of the condition can re-render the staged
+// audio instead of leaving the first gain baked in forever.
+struct GainItem {
+    Kind kind = KIND_NONE;
+    int a = -1;             // PSPSND: segment; PSPBGM: track index
+    int b = -1;             // PSPSND: sample index; PSPBGM: -1
+    bool appended = false;  // added by Append (no original audio to replace)
+    bool gain_on = false;   // whether the staged audio currently carries a gain
+    ipsaudio::LoudnessCond cond;  // condition used for the current render
+    std::wstring src;       // private copy of the source WAV
+    std::wstring item;      // label for the loading overlay
+};
+std::vector<GainItem> g_gain_items;
+int g_gain_seq = 0;
+std::wstring g_autoImportPath;  // probes: path used instead of the Import file dialog
+bool loud_same(const ipsaudio::LoudnessCond& x, const ipsaudio::LoudnessCond& y);
+void gain_clear();
+void gain_forget(int a, int b);
+void gain_apply_all(HWND hwnd);
+
 // The note currently shown in the edit box, so a selection change knows what to
 // write back (and whether anything has to be written at all).
 std::string g_selKind;
@@ -1688,6 +1710,7 @@ void revertRow(int row) {
         g_ps.unstage(key.first, key.second);
     }
     g_applied.erase(key);
+    gain_forget(key.first, key.second);
     if (pendingCount() < pend_before)
         edit_record(edit_where_row(key), L"还原该行：撤销待应用的修改（放弃修改）",
                     L"暂存修改：" + row_label);
@@ -1843,6 +1866,7 @@ void closeCurrent() {
     PlaySoundW(nullptr, nullptr, 0);
     g_ps.clear_pending();
     g_bg.clear_pending();
+    gain_clear();
     g_notes = Notes();
     g_kind = KIND_NONE;
     g_rows.clear();
@@ -4223,6 +4247,20 @@ bool v17_to_wav(HWND hwnd, const std::wstring& picked, const std::wstring& item,
 // source could not be decoded.
 int v17_choose_snd_source(HWND hwnd, std::wstring* file_wav, std::wstring* desc,
                           std::string* err) {
+    if (!g_autoImportPath.empty()) {
+        // probes: use the given path instead of opening the file dialog
+        const std::wstring picked = g_autoImportPath;
+        g_autoImportPath.clear();
+        *desc = leaf_name(picked);
+        if (!v17_to_wav(hwnd, picked, leaf_name(picked), file_wav, err)) {
+            wchar_t e[700];
+            swprintf(e, 700, T(ipsaudio::S_IMPORT_DECODEFAIL),
+                     widen(err->empty() ? std::string("decode failed") : *err).c_str());
+            MessageBoxW(hwnd, e, T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
+            return 1;
+        }
+        return 0;
+    }
     wchar_t file[MAX_PATH] = L"";
     wchar_t dirbuf[MAX_PATH] = L"";
     OPENFILENAMEW ofn{};
@@ -5264,6 +5302,9 @@ bool v16_load_audio_path(const std::string& path, std::string* err) {
 bool v16_snapshot_restore(const std::string& text, int* staged_out, std::wstring* err) {
     using ipsaudio::json::Value;
     if (staged_out) *staged_out = 0;
+    // v0.16.7: a restored snapshot replaces the imported-audio tracking (the staged audio
+    // comes from the snapshot itself, there is no source WAV to re-render from).
+    gain_clear();
     // v0.16.6: pending edits of the page being replaced (for the 修改记录 line).
     const size_t old_pending = pendingCount();
     const std::wstring old_pending_txt =
@@ -5836,6 +5877,195 @@ bool v16_write_test_wav(const std::wstring& path, double amp, double seconds, ui
     }
     const std::vector<uint8_t> wav = ipsaudio::Pspsnd::wav_bytes(pcm, rate);
     return v16_write_file(path, std::string((const char*)wav.data(), wav.size()));
+}
+
+// ---------------------------------------------------------------------------------------
+// v0.16.7: re-gain imported audio
+// Changing the loudness condition after an import must actually change the volume of the
+// imported audio again (and again, and back to the original level when the gain is
+// turned off).  Each imported item keeps a private copy of its source WAV; the staged
+// audio is re-rendered from that copy whenever the condition changes.
+// ---------------------------------------------------------------------------------------
+bool loud_same(const ipsaudio::LoudnessCond& x, const ipsaudio::LoudnessCond& y) {
+    return x.enabled == y.enabled && x.use_peak == y.use_peak && x.target_db == y.target_db &&
+           x.tolerance_db == y.tolerance_db && x.max_boost_db == y.max_boost_db &&
+           x.max_cut_db == y.max_cut_db && x.manual == y.manual && x.manual_db == y.manual_db &&
+           x.ceiling == y.ceiling && x.ceiling_db == y.ceiling_db;
+}
+
+void gain_src_dir(std::wstring* dir) {
+    *dir = widen(exeDir()) + L"\\gain_src";
+    v16_mkdir(*dir);
+}
+
+void gain_clear() {
+    for (const auto& it : g_gain_items)
+        if (!it.src.empty()) DeleteFileW(it.src.c_str());
+    g_gain_items.clear();
+}
+
+void gain_forget(int a, int b) {
+    for (size_t i = 0; i < g_gain_items.size();) {
+        if (g_gain_items[i].a == a && g_gain_items[i].b == b) {
+            if (!g_gain_items[i].src.empty()) DeleteFileW(g_gain_items[i].src.c_str());
+            g_gain_items.erase(g_gain_items.begin() + (std::ptrdiff_t)i);
+        } else {
+            ++i;
+        }
+    }
+}
+
+// Forgets every tracked import of one page (used when that page's pending edits are
+// discarded: the imported audio is gone, so a later gain change must not re-stage it).
+void gain_forget_kind(Kind kind) {
+    for (size_t i = 0; i < g_gain_items.size();) {
+        if (g_gain_items[i].kind == kind) {
+            if (!g_gain_items[i].src.empty()) DeleteFileW(g_gain_items[i].src.c_str());
+            g_gain_items.erase(g_gain_items.begin() + (std::ptrdiff_t)i);
+        } else {
+            ++i;
+        }
+    }
+}
+
+// "何地" for one tracked import.  Tracking is shared by both pages, so the page / file
+// shown in a 修改记录 line has to come from the item itself, not from the current tab.
+std::wstring gain_where_row(Kind kind, const std::pair<int, int>& key) {
+    const Kind keep = g_kind;
+    g_kind = kind;
+    const std::wstring t = edit_row_label(key);
+    g_kind = keep;
+    std::wstring w = (kind == KIND_BGM) ? L"PSPBGM" : L"PSPSND";
+    const std::string cp = (kind == KIND_BGM) ? g_bg.path() : g_ps.path;
+    if (!cp.empty()) w += L" · 文件 \"" + edit_file_of(widen(cp)) + L"\"";
+    w += L" · " + t;
+    return w;
+}
+
+// Scope flag of one import channel (PSPSND/PSPBGM x replace/append).
+bool gain_scope_on(Kind kind, bool appended) {
+    if (kind == KIND_BGM) return appended ? g_loud.bgm_append : g_loud.bgm_replace;
+    return appended ? g_loud.snd_append : g_loud.snd_replace;
+}
+
+// Keeps the source WAV of one imported row so its gain can be re-applied later.  When
+// the row is imported again the old source is dropped first.
+void gain_track(Kind kind, int a, int b, bool appended, const std::wstring& src,
+                const std::wstring& item, const ipsaudio::LoudnessCond* lp) {
+    if (src.empty()) return;
+    gain_forget(a, b);
+    std::wstring dir;
+    gain_src_dir(&dir);
+    wchar_t name[64];
+    swprintf(name, 64, L"g%03d.wav", g_gain_seq++);
+    const std::wstring dst = dir + L"\\" + name;
+    if (!CopyFileW(src.c_str(), dst.c_str(), FALSE)) {
+        logf("gain: cannot keep source %ls (err %lu)", src.c_str(), GetLastError());
+        return;
+    }
+    GainItem it;
+    it.kind = kind;
+    it.a = a;
+    it.b = b;
+    it.appended = appended;
+    it.gain_on = (lp != nullptr);
+    it.cond = lp ? *lp : ipsaudio::LoudnessCond();
+    it.src = dst;
+    it.item = item;
+    g_gain_items.push_back(it);
+    logf("gain: tracked %ls (kind=%d, %d/%d, appended=%d, gain_on=%d)", item.c_str(), (int)kind,
+         a, b, (int)appended, (int)it.gain_on);
+}
+
+const wchar_t* kGainOffText = L"增益处理：按原文件（响度条件关闭）";
+
+// Re-renders every tracked import whose effective gain (or channel scope) changed.  Runs
+// under the loading overlay; each re-rendered row also gets a 修改记录 line.
+void gain_apply_all(HWND hwnd) {
+    if (g_gain_items.empty()) return;
+    std::vector<std::size_t> targets;
+    for (std::size_t i = 0; i < g_gain_items.size(); ++i) {
+        const GainItem& it = g_gain_items[i];
+        const bool want = g_loud.enabled && gain_scope_on(it.kind, it.appended);
+        if (!want && !it.gain_on) continue;
+        if (want && it.gain_on && loud_same(it.cond, g_loud)) continue;
+        targets.push_back(i);
+    }
+    if (targets.empty()) return;
+    const ipsaudio::LoudnessCond newc = g_loud;
+    const ipsaudio::LoudnessCond* lp = newc.enabled ? &newc : nullptr;
+    std::wstring first_err;
+    int done = 0;
+    for (const std::size_t ti : targets) {
+        GainItem& t = g_gain_items[ti];
+        std::string err;
+        ipsaudio::LoudnessResult lres;
+        bool ok = false;
+        const bool want = newc.enabled && gain_scope_on(t.kind, t.appended);
+        if (t.kind == KIND_BGM) {
+            const ipsaudio::Psbgm::Decoder enc = ensureEncoder(hwnd, true);
+            if (!enc.ok()) {
+                if (first_err.empty()) first_err = L"at3tool not found";
+                continue;
+            }
+            const ipsaudio::BgmTrack* bt = g_bg.track(t.a);
+            const bool looped = bt && bt->has_smpl;
+            const std::int64_t ls = looped ? (std::int64_t)bt->music_loop_start() : -1;
+            const std::int64_t le = looped ? (std::int64_t)bt->music_loop_end() : -1;
+            // BGM replace and BGM append are both staged RIFF images: replacing the staged
+            // image from the kept source re-renders the entry in place (an appended track
+            // is already in the table, so it is replaced at its own index).
+            runWithLoading(hwnd, t.item, true, [&](ipsaudio::ProgressFn prog, void* ctx) {
+                ok = g_bg.replace_from_wav(t.a, narrow(t.src), enc.path, ls, le, &err, 0, prog, ctx,
+                                           want ? lp : nullptr, &lres);
+            });
+        } else {
+            const ipsaudio::Sample* sp = g_ps.find(t.a, t.b);
+            const std::uint32_t want_rate = sp ? snd_eff_rate(*sp) : 0u;
+            if (t.appended) {
+                const EffLoop el = sp ? snd_eff_loop(*sp) : EffLoop{false, 0, 0};
+                const std::int64_t ls = el.has ? (std::int64_t)el.sf * 28 : -1;
+                const std::int64_t le = el.has ? (std::int64_t)el.ef * 28 + 27 : -1;
+                runWithLoading(hwnd, t.item, false, [&](ipsaudio::ProgressFn prog, void* ctx) {
+                    ok = g_ps.restage_appended(t.a, t.b, narrow(t.src), ls, le, &err, prog, ctx,
+                                               want ? lp : nullptr, &lres);
+                });
+            } else {
+                ipsaudio::StageInfo si{};
+                runWithLoading(hwnd, t.item, false, [&](ipsaudio::ProgressFn prog, void* ctx) {
+                    ok = g_ps.stage_wav(t.a, t.b, narrow(t.src), &si, &err, false, want_rate, prog,
+                                        ctx, want ? lp : nullptr, &lres);
+                });
+            }
+        }
+        if (!ok) {
+            if (first_err.empty()) first_err = widen(err.empty() ? std::string("failed") : err);
+            continue;
+        }
+        // 修改记录: what the audio had, and what the re-render applied.
+        {
+            const std::wstring old_txt = t.gain_on ? edit_loud_choice(t.cond, t.cond.manual)
+                                                   : std::wstring(kGainOffText);
+            const std::wstring new_txt =
+                want ? edit_loud_choice(newc, newc.manual) : std::wstring(kGainOffText);
+            edit_record(gain_where_row(t.kind, {t.a, t.b}),
+                        L"重新应用增益：" + t.item + L"；" + new_txt, L"上一版：" + old_txt);
+        }
+        t.gain_on = want;
+        t.cond = want ? newc : ipsaudio::LoudnessCond();
+        ++done;
+    }
+    if (done > 0) {
+        fillList(ListView_GetTopIndex(g_list), selRow());
+        wchar_t st[400];
+        swprintf(st, 400, T(ipsaudio::S_GAIN_REAPPLIED), done);
+        setStatus((std::wstring(st) + L"（" + edit_loud_choice(newc, newc.manual) + L"）").c_str());
+    }
+    if (!first_err.empty()) {
+        wchar_t e[700];
+        swprintf(e, 700, T(ipsaudio::S_GAIN_FAILED), first_err.c_str());
+        MessageBoxW(hwnd, e, T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
+    }
 }
 
 void runLoudProbe(HWND hwnd) {
@@ -6516,9 +6746,15 @@ void doReplace(HWND hwnd) {
         ofn.lpstrFile = file;
         ofn.nMaxFile = MAX_PATH;
         v17_init_dir(&ofn, "dir_import");
-        if (!GetOpenFileNameW(&ofn)) return;
+        const bool auto_imp = !g_autoImportPath.empty();
+        if (auto_imp) {
+            lstrcpynW(file, g_autoImportPath.c_str(), MAX_PATH);
+            g_autoImportPath.clear();
+        } else if (!GetOpenFileNameW(&ofn)) {
+            return;
+        }
         const std::wstring picked(file);
-        v17_remember_dir("dir_import", picked);
+        if (!auto_imp) v17_remember_dir("dir_import", picked);
         const int idx = g_rows[r].first;
         const ipsaudio::BgmTrack* before = g_bg.track(idx);
         const size_t old_size = before ? before->size : 0;
@@ -6577,6 +6813,7 @@ void doReplace(HWND hwnd) {
             }
             fillList(ListView_GetTopIndex(g_list), r);
             v16_loud_record(item, lres, lp, ok);
+            gain_track(KIND_BGM, idx, -1, false, picked, item, lp);
             wchar_t st2[600];
             swprintf(st2, 600, T(ipsaudio::S_ST_BGM_ENCODED),
                      after2 ? after2->total_samples : 0u, after2 ? after2->size : (size_t)0);
@@ -6673,6 +6910,7 @@ void doReplace(HWND hwnd) {
     }
     fillList(ListView_GetTopIndex(g_list), r);
     v16_loud_record(item, lres, lp, ok);
+    gain_track(KIND_SND, seg, idx, false, src_wav, item, lp);
     wchar_t st[700];
     swprintf(st, 700, T(ipsaudio::S_ST_STAGED_ONE), seg, idx, si.src_rate, si.src_channels,
              si.src_bits, si.dst_rate, si.src_frames, si.dst_frames, si.raw_bytes, si.old_bytes);
@@ -6714,10 +6952,16 @@ void doAppend(HWND hwnd) {
         ofn.nMaxFile = MAX_PATH;
         ofn.lpstrTitle = T(ipsaudio::S_APPEND);
         v17_init_dir(&ofn, "dir_import");
-        if (!GetOpenFileNameW(&ofn)) return;
+        const bool auto_imp = !g_autoImportPath.empty();
+        if (auto_imp) {
+            lstrcpynW(file, g_autoImportPath.c_str(), MAX_PATH);
+            g_autoImportPath.clear();
+        } else if (!GetOpenFileNameW(&ofn)) {
+            return;
+        }
         file_w = file;
         desc = leaf_name(file_w);
-        v17_remember_dir("dir_import", file_w);
+        if (!auto_imp) v17_remember_dir("dir_import", file_w);
         if (g_rateEdit) {
             wchar_t rb[32] = L"";
             GetWindowTextW(g_rateEdit, rb, 32);
@@ -6757,6 +7001,7 @@ void doAppend(HWND hwnd) {
         }
         fillList(ListView_GetTopIndex(g_list), r);
         v16_loud_record(item, lres, lp, ok);
+        gain_track(KIND_BGM, idx, -1, true, file_w, item, lp);
         wchar_t st[300];
         swprintf(st, 300, T(ipsaudio::S_ST_APPENDED), idx, 0, t ? t->rate : 0u,
                  t ? t->size : (size_t)0);
@@ -6781,24 +7026,26 @@ void doAppend(HWND hwnd) {
     int newIdx = 0;
     const ipsaudio::Section sec = g_ps.section(seg);
     if (!sec.samples.empty()) newIdx = (int)sec.samples.size() - 1;
+    // The list column and Pspsnd::find() address samples by Sample::index.  An appended
+    // sample takes one past the section's last index, which is not its vector position.
+    const ipsaudio::Sample* sp = nullptr;
+    if (newIdx >= 0 && newIdx < (int)sec.samples.size()) sp = &sec.samples[(size_t)newIdx];
+    const int realIdx = sp ? (int)sp->index : newIdx;
     // v0.16.6: 修改记录 for the appended sample.
     {
-        const ipsaudio::Sample* nsp = nullptr;
-        if (newIdx >= 0 && newIdx < (int)sec.samples.size()) nsp = &sec.samples[(size_t)newIdx];
         wchar_t s1[500];
         swprintf(s1, 500, L"追加音频：%ls → 段 %d 新条目 #%d（%u Hz，%zu B）",
-                 edit_file_of(file_w).c_str(), seg, newIdx, nsp ? nsp->rate : 0u,
-                 nsp ? nsp->size : (size_t)0);
+                 edit_file_of(file_w).c_str(), seg, realIdx, sp ? sp->rate : 0u,
+                 sp ? sp->size : (size_t)0);
         std::wstring added = s1;
         if (lp) edit_append0(added, edit_loud_choice(*lp, lp->manual));
-        edit_record(edit_where_row({seg, newIdx}), added, L"");
+        edit_record(edit_where_row({seg, realIdx}), added, L"");
     }
     fillList(ListView_GetTopIndex(g_list), r);
     v16_loud_record(item, lres, lp, ok);
+    gain_track(KIND_SND, seg, realIdx, true, file_w, item, lp);
     wchar_t st[300];
-    const ipsaudio::Sample* sp = nullptr;
-    if (newIdx >= 0 && newIdx < (int)sec.samples.size()) sp = &sec.samples[(size_t)newIdx];
-    swprintf(st, 300, T(ipsaudio::S_ST_APPENDED), seg, newIdx, sp ? sp->rate : 0u,
+    swprintf(st, 300, T(ipsaudio::S_ST_APPENDED), seg, realIdx, sp ? sp->rate : 0u,
              sp ? sp->size : (size_t)0);
     setStatus((std::wstring(st) + v16_loud_status_suffix(lres, lp)).c_str());
 }
@@ -6954,7 +7201,9 @@ void doRevert(HWND hwnd) {
     if (g_kind == KIND_BGM) {
         g_bg.clear_pending();
         g_applied_bgm.clear();
+        gain_forget_kind(KIND_BGM);
     } else if (g_kind == KIND_SND) {
+        gain_forget_kind(KIND_SND);
         // clear_pending() drops the staged bytes, but the sample loop markers and
         // appended entries were changed in memory as well; reloading the original
         // file restores the on-disk bytes, loop info and sample list.
@@ -6973,6 +7222,206 @@ void doRevert(HWND hwnd) {
     wchar_t st[256];
     swprintf(st, 256, T(ipsaudio::S_ST_DISCARDED), (int)n);
     setStatus(st);
+}
+
+// ---- v0.16.7: probe for re-gaining imported audio ----------------------------------------
+double gain_probe_rms_db(const std::vector<uint8_t>& bytes) {
+    const std::vector<int16_t> pcm = ipsaudio::Pspsnd::decode(bytes.data(), bytes.size());
+    if (pcm.empty()) return -120.0;
+    double sum = 0.0;
+    for (const int16_t v : pcm) sum += (double)v * (double)v;
+    const double rms = std::sqrt(sum / (double)pcm.size());
+    return rms > 1.0 ? 20.0 * std::log10(rms / 32768.0) : -120.0;
+}
+
+void runGainProbe(HWND hwnd, const std::wstring& bgm_path) {
+    const std::wstring probe = widen(exeDir()) + L"\\gaintest.txt";
+    _wfreopen(probe.c_str(), L"w", stdout);
+    int pass = 0, fail = 0;
+    auto check = [&](const char* name, bool ok) {
+        std::printf("%s: %s\n", ok ? "PASS" : "FAIL", name);
+        if (ok) ++pass; else ++fail;
+    };
+    if (g_kind != KIND_SND || g_rows.empty()) {
+        std::printf("gaintest: needs a PSPSND container\n");
+        return;
+    }
+    const std::wstring wav = widen(exeDir()) + L"\\_gaintest.wav";
+    if (!v16_write_test_wav(wav, 8000.0, 0.8, 22050)) {
+        std::printf("gaintest: cannot write test wav\n");
+        return;
+    }
+    std::vector<int16_t> src_pcm;
+    uint32_t src_rate = 0;
+    std::string rerr;
+    if (!ipsaudio::Pspsnd::read_wav(narrow(wav), &src_pcm, &src_rate, &rerr)) {
+        std::printf("gaintest: cannot read test wav: %s\n", rerr.c_str());
+        return;
+    }
+    double src_sum = 0.0;
+    for (const int16_t v : src_pcm) src_sum += (double)v * (double)v;
+    const double src_rms =
+        20.0 * std::log10(std::sqrt(src_sum / (double)src_pcm.size()) / 32768.0);
+    std::printf("src rms0=%.2f dBFS rate=%u samples=%zu\n", src_rms, (unsigned)src_rate,
+                src_pcm.size());
+    auto audio_of = [&](int seg, int idx) -> std::vector<uint8_t> {
+        const auto it = g_ps.over.find({seg, idx});
+        return it == g_ps.over.end() ? std::vector<uint8_t>() : it->second;
+    };
+    auto log_text = [&]() -> std::wstring {
+        std::string t;
+        if (!v16_read_file(widen(log_path()), &t)) return std::wstring();
+        return widen(t);
+    };
+    auto log_has = [&](const std::wstring& needle) {
+        return log_text().find(needle) != std::wstring::npos;
+    };
+    const int seg0 = g_rows[0].first, idx0 = g_rows[0].second;
+    selectRow(0);
+    updateEditors(true);
+    // 1. import with the default loudness condition (auto, target -18 dBFS)
+    g_loud = ipsaudio::LoudnessCond();
+    g_autoImportPath = wav;
+    doReplace(hwnd);
+    check("import stages audio", !audio_of(seg0, idx0).empty());
+    check("import tracked",
+          g_gain_items.size() == 1 && g_gain_items[0].gain_on && g_gain_items[0].a == seg0 &&
+              g_gain_items[0].b == idx0 && !g_gain_items[0].appended);
+    const double rms1 = gain_probe_rms_db(audio_of(seg0, idx0));
+    std::printf("  after default import: rms=%.2f\n", rms1);
+    check("default auto gain matches target (-18 dBFS)", std::fabs(rms1 + 18.0) <= 2.0);
+    // 2. manual gain: -12 dB from the original source level; also keep a loop on the row
+    g_loud.manual = true;
+    g_loud.manual_db = -12.0;
+    g_loud.ceiling = false;
+    g_ps.set_sample_loop(seg0, idx0, 5, 25, &rerr);
+    const size_t samples_before = g_ps.section(seg0).samples.size();
+    gain_apply_all(hwnd);
+    const double rms2 = gain_probe_rms_db(audio_of(seg0, idx0));
+    std::printf("  after manual -12: rms=%.2f (src %+.2f)\n", rms2, src_rms - 12.0);
+    check("manual -12 re-applied (rms = src - 12)", std::fabs(rms2 - (src_rms - 12.0)) <= 0.8);
+    check("replace keeps sample count", g_ps.section(seg0).samples.size() == samples_before);
+    {
+        const EffLoop el = snd_eff_loop(*g_ps.find(seg0, idx0));
+        check("replace keeps loop markers", el.has && el.sf == 5 && el.ef == 25);
+    }
+    // 3. manual gain: +6 dB
+    g_loud.manual_db = 6.0;
+    gain_apply_all(hwnd);
+    const double rms3 = gain_probe_rms_db(audio_of(seg0, idx0));
+    std::printf("  after manual +6: rms=%.2f (src %+.2f)\n", rms3, src_rms + 6.0);
+    check("manual +6 re-applied (rms = src + 6)", std::fabs(rms3 - (src_rms + 6.0)) <= 0.8);
+    // 4. disable loudness: back to the original source level
+    g_loud.enabled = false;
+    gain_apply_all(hwnd);
+    const double rms4 = gain_probe_rms_db(audio_of(seg0, idx0));
+    std::printf("  after disabled: rms=%.2f (src %.2f)\n", rms4, src_rms);
+    check("disabled gain restores original level", std::fabs(rms4 - src_rms) <= 0.5);
+    check("disabled gain clears tracking flag", !g_gain_items.empty() && !g_gain_items[0].gain_on);
+    {
+        const EffLoop el = snd_eff_loop(*g_ps.find(seg0, idx0));
+        check("disable keeps loop markers", el.has && el.sf == 5 && el.ef == 25);
+    }
+    // 5. enable default auto again
+    g_loud = ipsaudio::LoudnessCond();
+    gain_apply_all(hwnd);
+    const double rms5 = gain_probe_rms_db(audio_of(seg0, idx0));
+    std::printf("  after default auto: rms=%.2f\n", rms5);
+    check("auto gain re-applied after re-enable", std::fabs(rms5 + 18.0) <= 2.0);
+    // 6. an appended sample can be re-gained as well
+    g_loud.manual = true;
+    g_loud.manual_db = -12.0;
+    g_loud.ceiling = false;
+    g_autoImportPath = wav;
+    doAppend(hwnd);
+    const int appended_idx = (int)g_ps.section(seg0).samples.back().index;
+    check("append tracked", g_gain_items.size() == 2 && g_gain_items[1].appended &&
+                                g_gain_items[1].b == appended_idx);
+    {
+        const double ra = gain_probe_rms_db(audio_of(seg0, appended_idx));
+        std::printf("  appended after -12: rms=%.2f (src %+.2f)\n", ra, src_rms - 12.0);
+        check("append -12 applied", std::fabs(ra - (src_rms - 12.0)) <= 0.8);
+    }
+    g_ps.set_sample_loop(seg0, appended_idx, 3, 40, &rerr);
+    g_loud.manual_db = -6.0;
+    gain_apply_all(hwnd);
+    {
+        const size_t n2 = g_ps.section(seg0).samples.size();
+        const double rb = gain_probe_rms_db(audio_of(seg0, appended_idx));
+        std::printf("  appended after -6: rms=%.2f (src %+.2f) count=%zu\n", rb, src_rms - 6.0,
+                    n2);
+        check("append -6 re-applied without adding a sample",
+              n2 == samples_before + 1 && std::fabs(rb - (src_rms - 6.0)) <= 0.8);
+        const EffLoop el = snd_eff_loop(*g_ps.find(seg0, appended_idx));
+        check("append keeps loop markers", el.has && el.sf == 3 && el.ef == 40);
+    }
+    // 6b. "放弃修改" forgets the tracked imports of the page; a later gain change must
+    // not re-stage the discarded audio.
+    {
+        g_autoConfirm = true;
+        doRevert(hwnd);
+        g_autoConfirm = false;
+        bool any_snd = false;
+        for (const auto& it : g_gain_items)
+            if (it.kind == KIND_SND) any_snd = true;
+        check("revert forgets tracked imports", !any_snd && audio_of(seg0, idx0).empty());
+        g_loud = ipsaudio::LoudnessCond();
+        g_loud.manual = true;
+        g_loud.manual_db = -12.0;
+        g_loud.ceiling = false;
+        gain_apply_all(hwnd);
+        check("no re-stage after revert", audio_of(seg0, idx0).empty());
+        g_loud = ipsaudio::LoudnessCond();
+    }
+    // 7. BGM: a replaced track can be re-gained and keeps its length and loop markers
+    if (!bgm_path.empty()) {
+        std::string lerr;
+        if (v16_load_audio_path(narrow(bgm_path), &lerr)) {
+            selectRow(0);
+            updateEditors(true);
+            g_loud = ipsaudio::LoudnessCond();
+            g_autoImportPath = wav;
+            doReplace(hwnd);
+            const ipsaudio::BgmTrack* bt = g_bg.track(0);
+            const std::uint32_t total1 = bt ? bt->total_samples : 0;
+            const bool loop1 = bt && bt->has_smpl;
+            const std::uint32_t ls1 = loop1 ? bt->music_loop_start() : 0;
+            const std::uint32_t le1 = loop1 ? bt->music_loop_end() : 0;
+            std::printf("  bgm after import: total=%u has_smpl=%d loop=%u..%u\n", total1,
+                        (int)loop1, ls1, le1);
+            check("bgm replace staged and tracked",
+                  g_bg.staged(0) && !g_gain_items.empty() &&
+                      g_gain_items.back().kind == KIND_BGM && g_gain_items.back().gain_on);
+            const std::vector<uint8_t> img1 = g_bg.track_image(0);
+            g_loud.manual = true;
+            g_loud.manual_db = -12.0;
+            g_loud.ceiling = false;
+            gain_apply_all(hwnd);
+            bt = g_bg.track(0);
+            const std::uint32_t total2 = bt ? bt->total_samples : 0;
+            const bool loop2 = bt && bt->has_smpl;
+            const std::uint32_t ls2 = loop2 ? bt->music_loop_start() : 0;
+            const std::uint32_t le2 = loop2 ? bt->music_loop_end() : 0;
+            const std::vector<uint8_t> img2 = g_bg.track_image(0);
+            std::printf("  bgm after -12: total=%u has_smpl=%d loop=%u..%u bytes=%zu->%zu\n",
+                        total2, (int)loop2, ls2, le2, img1.size(), img2.size());
+            check("bgm re-gain keeps length",
+                  total1 > 0 && std::abs((int)total2 - (int)total1) <= 4096);
+            check("bgm re-gain keeps loop markers",
+                  loop2 && std::abs((int)ls2 - (int)ls1) <= 64 &&
+                      std::abs((int)le2 - (int)le1) <= 64);
+            check("bgm re-gain changes audio bytes", img2 != img1);
+        } else {
+            check("bgm container opens", false);
+        }
+    }
+    // 8. edit records
+    check("log records re-apply", log_has(L"重新应用增益：") && log_has(L"上一版："));
+    // cleanup
+    gain_clear();
+    DeleteFileW(wav.c_str());
+    g_loud = ipsaudio::LoudnessCond();
+    std::printf("RESULT pass=%d fail=%d\n", pass, fail);
 }
 
 HWND makeButton(HWND hwnd, int id, const wchar_t* text) {
@@ -7332,7 +7781,9 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                 case 1011: doRevert(hwnd); break;
                 case 1021: doSaveNote(hwnd); break;
                 case 1025: openLoopDialog(hwnd, selRow()); break;
-                case kLoudBtnId: openLoudnessDialog(hwnd); break;
+                case kLoudBtnId:
+                    if (openLoudnessDialog(hwnd)) gain_apply_all(hwnd);
+                    break;
                 case kSnapBtnId: openSnapshotDialog(hwnd); break;
                 case 1027:
                     g_loopPlay = SendMessageW(g_loopChk, BM_GETCHECK, 0, 0) == BST_CHECKED;
@@ -7942,6 +8393,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     std::wstring abTestFile, abTestA, abTestB;
     std::wstring loadShotPath;
     std::wstring loudTestFile, snapTestFile, playTestFile, v17TestFile, editTestFile;
+    std::wstring gainTestSnd, gainTestBgm;
     int abTestSeg = -1, abTestIdx = -1;
     bool fontcheck = false;
     bool uiProbe = false;
@@ -7988,6 +8440,13 @@ bool askLoopTest = false;
         openPath = args[2];
         g_autoConfirm = true;
         g_autoSavePath = widen(exeDir()) + L"\\_edittest_out.bin";
+    }
+    if (args.size() >= 3 && args[1] == L"--gaintest") {
+        gainTestSnd = args[2];
+        openPath = args[2];
+        if (args.size() >= 4) gainTestBgm = args[3];
+        g_autoConfirm = true;
+        g_autoSavePath = widen(exeDir()) + L"\\_gaintest_out.bin";
     }
     if (args.size() >= 3 && args[1] == L"--v17test") { v17TestFile = args[2]; openPath = args[2]; if (args.size() >= 4) g_v17TestExtra = args[3]; }
     if (args.size() >= 3 && args[1] == L"--playtest") {
@@ -8285,6 +8744,11 @@ bool askLoopTest = false;
             meter_reset();
         }
     }
+    if (!gainTestSnd.empty()) {
+        runGainProbe(hwnd, gainTestBgm);
+        DestroyWindow(hwnd);
+        return 0;
+    }
     if (!editTestFile.empty()) {
         runEditProbe(hwnd);
         DestroyWindow(hwnd);
@@ -8320,7 +8784,7 @@ bool askLoopTest = false;
             selectRow(0);
             updateEditors(true);
         }
-        openLoudnessDialog(hwnd);
+        if (openLoudnessDialog(hwnd)) gain_apply_all(hwnd);
         DestroyWindow(hwnd);
         return 0;
     }
