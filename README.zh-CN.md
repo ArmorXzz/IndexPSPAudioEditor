@@ -138,6 +138,19 @@ indexpspaudio other-wav "E:\路径\vaw\ame.vaw" -o ame.wav
 ```
 同样的文件也可以用上面的命令行参数试听与导出。
 
+### 修改记录：所有修改渠道（v0.16.6）
+
+* **每次修改都会在日志里留下一条「修改记录」**：日志与程序同目录（`IndexPSPAudioEditor.log`，UTF-8），每条形如
+  `修改记录 | 何时=2026-12-19 23:53:08 | 何地=PSPSND · 文件 "PSPSND.BIN" · 段 5 #1 "SE_INDEX_PNOTE_SCOREUP" | 增改=设置循环：… | 删除=原循环点：…`
+  ——何时、何地（页面 · 文件 · 行/轨/快照/响度条件/待应用修改）、增改了什么、删除了什么。
+* **覆盖渠道**：PSPSND / PSPBGM 的替换音频与追加音频（记录里含本次响度处理选择；PSPSND 支持 WAV/MP3/FLAC/MP4 等，
+  PSPBGM 支持 WAV→ATRAC3+ 与直接 AT3 镜像）、采样率/重采样（即时输入合并为一条，切回原值记录「取消自定义采样率」）、
+  应用并保存、保存并导出、放弃修改 / 还原该行、快照保存/覆盖/删除/恢复、响度条件（只记改动字段）、
+  A-B 循环点设置/清除（A/B 未变化不记录）、打开文件（含丢弃的暂存修改列表）、备注、标记。
+* 对话框「确定」只暂存，真正应用时才记录（取消不产生记录）；只读操作（导出 WAV…、导出循环 WAV…、日志、帮助、语言切换）不记录。
+* **验证**：新增 `--edittest <PSPSND.BIN>` 探针（21 项全 PASS，`build\edittest.txt`）；`--abtest` 验证改循环有记录、同帧循环无记录；
+  回归 `--v17test/--loudtest/--snaptest/--playtest` 全部 `RESULT pass=1`，`tests.exe` 与 `bgm_test.exe`（真实文件 70 checks）全过。
+
 ### 取消同目录 PSPBGM 检测（v0.16.5）
 
 * **导入始终走音频文件对话框**：在 PSPSND 页「替换 WAV…」/「追加 WAV…」不再检测同目录 `PSPBGM.BIN`，也不再打开曲目选择窗；

@@ -153,6 +153,13 @@ std::wstring g_v17TestExtra;   // optional extra audio file for --v17test
 std::wstring abLatFile, abLatA, abLatB;  // --ablat: loop latency probe
 int abLatSeg = -1, abLatIdx = -1, abLatMs = 5000;
 std::map<int, int> g_snd_base_last;
+// --- v0.16.6: 修改记录 (edit records) + coalesced live rate edits ------------
+bool g_rateLiveEdit = false;
+std::pair<int, int> g_rateEditKey{-1, -1};
+std::uint32_t g_rateEditBase = 0;
+bool g_autoConfirm = false;    // probes: auto-answer confirm boxes / skip end prompts
+std::wstring g_autoSavePath;   // probes: doSave target when no file dialog is wanted
+bool g_snapRestoreActive = false;  // suppress the "discard staged edits" record on restore
 void snd_capture_base();
 void meter_reset();
 bool openLoudnessDialog(HWND parent);
@@ -524,6 +531,29 @@ std::string narrow(const std::wstring& w) { return ipsaudio::wide_to_utf8(w); }
 void setStatus(const wchar_t* text) { SetWindowTextW(g_status, text); }
 
 size_t pendingCount();
+// --- v0.16.6: 修改记录 (edit records) -----------------------------------------
+// Every edit channel emits one log line: 何时 / 何地 / 增改 / 删除 (see edit_record).
+std::string current_path();
+std::wstring leaf_name(const std::wstring& path);
+std::wstring edit_stamp();
+void edit_append0(std::wstring& parts, const std::wstring& p);
+std::wstring edit_page();
+std::wstring edit_file_of(const std::wstring& path);
+std::wstring edit_where(const wchar_t* target);
+std::wstring edit_row_label(const std::pair<int, int>& key);
+std::wstring edit_where_row(const std::pair<int, int>& key);
+std::wstring edit_pending_list();
+std::wstring edit_loud_choice(const ipsaudio::LoudnessCond& c, bool manual_on);
+std::wstring edit_loud_diff_text(const ipsaudio::LoudnessCond& oldc,
+                                 const ipsaudio::LoudnessCond& newc);
+void edit_record(const std::wstring& where, const std::wstring& added,
+                 const std::wstring& removed);
+void edit_record_write(const std::wstring& where, const std::wstring& added,
+                       const std::wstring& removed, std::wstring& out);
+void record_open(Kind kind, const std::wstring& file, const std::wstring& dropped);
+void edit_record_rate(std::uint32_t base, std::uint32_t new_rate, std::uint32_t stored,
+                      const std::pair<int, int>& key);
+void flush_rate_record();
 // "All files\0*.*\0...\0\0"
 const wchar_t* filter_all() {
     static wchar_t buf[640];
@@ -881,16 +911,37 @@ void flushNote() {
     wchar_t buf[1024] = L"";
     GetWindowTextW(g_noteEdit, buf, 1024);
     if (std::wstring(buf) == g_selNote) return;
+    const std::wstring note(buf);
     if (buf[0]) {
         g_notes.set(g_selKind.c_str(), g_selA, g_selB, buf);
     } else {
         g_notes.erase(g_selKind.c_str(), g_selA, g_selB);
     }
-    g_selNote = buf;
+    const std::string side = g_selKind == "bgm" ? g_bg.path() : g_ps.path;
     std::string err;
-    if (!g_notes.save(g_selKind == "bgm" ? g_bg.path() : g_ps.path, &err)) {
+    if (!g_notes.save(side, &err)) {
         logf("notes: save failed: %s", err.c_str());
     }
+    // v0.16.6: 修改记录 for the note (增改 = old → new, or 删除 = the old note).
+    {
+        std::wstring where = g_selKind == "bgm" ? L"PSPBGM" : L"PSPSND";
+        if (!side.empty()) where += L" · 文件 \"" + edit_file_of(widen(side)) + L"\"";
+        if (g_selKind == "bgm") {
+            where += L" · 轨 " + std::to_wstring(g_selA);
+        } else {
+            where += L" · 段 " + std::to_wstring(g_selA) + L" #" + std::to_wstring(g_selB);
+            const std::string lbl = ipsaudio::snd_sample_label(g_selA, g_selB, 1);
+            if (!lbl.empty()) where += L" \"" + widen(lbl) + L"\"";
+        }
+        const std::wstring old_t = g_selNote.empty() ? L"（空）" : L"\"" + g_selNote + L"\"";
+        const std::wstring new_t = note.empty() ? L"（空）" : L"\"" + note + L"\"";
+        if (note.empty()) {
+            edit_record(where, L"", L"备注：" + old_t);
+        } else {
+            edit_record(where, L"备注：" + old_t + L" → " + new_t, L"");
+        }
+    }
+    g_selNote = buf;
 }
 
 void selectRow(int row) {
@@ -978,13 +1029,223 @@ EffLoop snd_eff_loop(const Sample& s) {
     return r;
 }
 
+// ---------------------------------------------------------------------------
+// v0.16.6: 修改记录 (edit record) helpers ------------------------------------
+// Every edit channel writes one line through logf() describing what changed,
+// where and when, plus what was removed:
+//   修改记录 | 何时=YYYY-MM-DD HH:MM:SS | 何地=<page> · 文件 "<file>" · <target>
+//            | 增改=<...> | 删除=<...>
+// ---------------------------------------------------------------------------
+std::wstring edit_stamp() {
+    SYSTEMTIME t;
+    GetLocalTime(&t);
+    wchar_t buf[32];
+    swprintf(buf, 32, L"%04u-%02u-%02u %02u:%02u:%02u", t.wYear, t.wMonth, t.wDay, t.wHour,
+             t.wMinute, t.wSecond);
+    return buf;
+}
+
+void edit_append0(std::wstring& parts, const std::wstring& p) {
+    if (p.empty()) return;
+    if (!parts.empty()) parts += L"；";
+    parts += p;
+}
+
+std::wstring edit_page() {
+    switch (g_kind) {
+        case KIND_SND: return L"PSPSND";
+        case KIND_BGM: return L"PSPBGM";
+        case KIND_OTHER: return L"外部格式";
+        default: return L"未打开";
+    }
+}
+
+std::wstring edit_file_of(const std::wstring& path) {
+    const std::wstring n = leaf_name(path);
+    return n.empty() ? path : n;
+}
+
+std::wstring edit_where(const wchar_t* target) {
+    std::wstring w = edit_page();
+    const std::string cp = current_path();
+    if (!cp.empty()) w += L" · 文件 \"" + edit_file_of(widen(cp)) + L"\"";
+    if (target && *target) w += L" · " + std::wstring(target);
+    return w;
+}
+
+std::wstring edit_row_label(const std::pair<int, int>& key) {
+    const int a = key.first, b = key.second;
+    if (g_kind == KIND_BGM) return L"轨 " + std::to_wstring(a);
+    if (g_kind == KIND_SND) {
+        std::wstring t = L"段 " + std::to_wstring(a) + L" #" + std::to_wstring(b);
+        const std::string lbl = ipsaudio::snd_sample_label(a, b, 1);
+        if (!lbl.empty()) t += L" \"" + widen(lbl) + L"\"";
+        return t;
+    }
+    return L"第 " + std::to_wstring(a + 1) + L" 行";
+}
+
+std::wstring edit_where_row(const std::pair<int, int>& key) {
+    const std::wstring t = edit_row_label(key);
+    return edit_where(t.c_str());
+}
+
+// "段 0 #0、段 1 #2" / "轨 3、轨 5": the rows that currently carry staged edits.
+std::wstring edit_pending_list() {
+    std::wstring out;
+    auto sep = [&]() {
+        if (!out.empty()) out += L"、";
+    };
+    if (g_kind == KIND_BGM) {
+        for (const auto& t : g_bg.tracks()) {
+            if (!g_bg.staged(t.index)) continue;
+            sep();
+            out += L"轨 " + std::to_wstring(t.index);
+        }
+    } else if (g_kind == KIND_SND) {
+        for (const auto& kv : g_ps.over) {
+            sep();
+            out += L"段 " + std::to_wstring(kv.first.first) + L" #" +
+                   std::to_wstring(kv.first.second);
+        }
+    }
+    return out;
+}
+
+void edit_record_write(const std::wstring& where, const std::wstring& added,
+                       const std::wstring& removed, std::wstring& out) {
+    out = L"修改记录 | 何时=" + edit_stamp() + L" | 何地=" + where + L" | 增改=" +
+          (added.empty() ? L"（无）" : added) + L" | 删除=" +
+          (removed.empty() ? L"（无）" : removed);
+}
+
+void edit_record(const std::wstring& where, const std::wstring& added,
+                 const std::wstring& removed) {
+    // v0.16.6: a coalesced live rate edit is written before any later record so the
+    // log keeps chronological order even when the rate field still has focus.
+    if (g_rateLiveEdit) flush_rate_record();
+    std::wstring line;
+    edit_record_write(where, added, removed, line);
+    logf("%s", narrow(line).c_str());
+}
+
+std::wstring edit_loud_choice(const ipsaudio::LoudnessCond& c, bool manual_on) {
+    if (!c.enabled) return L"增益处理：按原文件（响度条件关闭）";
+    if (c.manual && manual_on) {
+        wchar_t b[64];
+        swprintf(b, 64, L"手动增益 %.2f dB（优先于自动响度）", c.manual_db);
+        return b;
+    }
+    wchar_t b[160];
+    swprintf(b, 160,
+             L"自动响度匹配（%ls，目标 %.2f dBFS ± %.2f dB，最大提升 %.2f dB，最大衰减 %.2f dB）",
+             c.use_peak ? L"峰值 (Peak)" : L"有效值 (RMS)", c.target_db, c.tolerance_db,
+             c.max_boost_db, c.max_cut_db);
+    return b;
+}
+
+// Changes between two loudness conditions as one "old → new" list; empty when
+// nothing changed, so pressing OK without touching anything writes no record.
+std::wstring edit_loud_diff_text(const ipsaudio::LoudnessCond& oldc,
+                                 const ipsaudio::LoudnessCond& newc) {
+    std::wstring parts;
+    auto flag = [&](bool o, bool n, const wchar_t* on, const wchar_t* off) {
+        if (o == n) return;
+        edit_append0(parts, n ? on : off);
+    };
+    flag(oldc.enabled, newc.enabled, L"启用自动响度调节", L"停用自动响度调节");
+    if (oldc.use_peak != newc.use_peak)
+        edit_append0(parts, std::wstring(L"测量指标：") +
+                               (oldc.use_peak ? L"峰值 (Peak)" : L"有效值 (RMS)") + L" → " +
+                               (newc.use_peak ? L"峰值 (Peak)" : L"有效值 (RMS)"));
+    auto num = [&](double o, double n, const wchar_t* name, const wchar_t* unit) {
+        if (o == n) return;
+        wchar_t b[160];
+        swprintf(b, 160, L"%ls：%.2f → %.2f %ls", name, o, n, unit);
+        edit_append0(parts, b);
+    };
+    num(oldc.target_db, newc.target_db, L"目标值", L"dBFS");
+    num(oldc.tolerance_db, newc.tolerance_db, L"允许范围", L"dB");
+    num(oldc.max_boost_db, newc.max_boost_db, L"最大提升", L"dB");
+    num(oldc.max_cut_db, newc.max_cut_db, L"最大衰减", L"dB");
+    flag(oldc.manual, newc.manual, L"手动增益：开", L"手动增益：关");
+    num(oldc.manual_db, newc.manual_db, L"手动增益值", L"dB");
+    flag(oldc.ceiling, newc.ceiling, L"峰值上限：启用", L"峰值上限：停用");
+    num(oldc.ceiling_db, newc.ceiling_db, L"峰值上限值", L"dBFS");
+    flag(oldc.snd_replace, newc.snd_replace, L"应用范围：PSPSND 替换 WAV 开",
+         L"应用范围：PSPSND 替换 WAV 关");
+    flag(oldc.snd_append, newc.snd_append, L"应用范围：PSPSND 追加 WAV 开",
+         L"应用范围：PSPSND 追加 WAV 关");
+    flag(oldc.bgm_replace, newc.bgm_replace, L"应用范围：PSPBGM 替换 WAV 开",
+         L"应用范围：PSPBGM 替换 WAV 关");
+    flag(oldc.bgm_append, newc.bgm_append, L"应用范围：PSPBGM 追加 WAV 开",
+         L"应用范围：PSPBGM 追加 WAV 关");
+    return parts;
+}
+
+void edit_record_rate(std::uint32_t base, std::uint32_t new_rate, std::uint32_t stored,
+                      const std::pair<int, int>& key) {
+    if (new_rate == base) return;
+    std::wstring added, removed;
+    wchar_t b[160];
+    if (new_rate == stored) {
+        swprintf(b, 160, L"取消自定义采样率：采样率 %u → %u Hz", (unsigned)base,
+                 (unsigned)new_rate);
+        added = b;
+        swprintf(b, 160, L"自定义采样率 %u Hz", (unsigned)base);
+        removed = b;
+    } else {
+        swprintf(b, 160, L"重采样：采样率 %u → %u Hz（原采样率 %u Hz）", (unsigned)base,
+                 (unsigned)new_rate, (unsigned)stored);
+        added = b;
+        swprintf(b, 160, L"原采样率 %u Hz", (unsigned)base);
+        removed = b;
+    }
+    edit_record(edit_where_row(key), added, removed);
+}
+
+// Emits the coalesced 修改记录 line for a live (typing) rate edit.  The live edit
+// remembers the rate before the first keystroke, so typing 22050 → 24000 one key
+// at a time still records a single "采样率 22050 → 24000 Hz" line.
+void flush_rate_record() {
+    if (!g_rateLiveEdit) return;
+    const std::pair<int, int> key = g_rateEditKey;
+    const std::uint32_t base = g_rateEditBase;
+    g_rateLiveEdit = false;
+    g_rateEditKey = {-1, -1};
+    g_rateEditBase = 0;
+    const Sample* sp = g_ps.find(key.first, key.second);
+    if (!sp) return;
+    edit_record_rate(base, snd_eff_rate(*sp), sp->rate, key);
+}
+
+// v0.16.6: 修改记录 for opening a container (doOpen): the new file and the staged edits
+// the open discards.  Shared by doOpen() and the --edittest probe.
+void record_open(Kind kind, const std::wstring& file, const std::wstring& dropped) {
+    const bool bgm = (kind == KIND_BGM);
+    wchar_t b[400];
+    if (bgm)
+        swprintf(b, 400, L"打开文件：%ls（PSPBGM，%d 轨）", edit_file_of(file).c_str(),
+                 (int)g_bg.count());
+    else
+        swprintf(b, 400, L"打开文件：%ls（PSPSND，%zu 段 / %zu 样本）", edit_file_of(file).c_str(),
+                 g_ps.sections.size(), g_ps.sample_count());
+    // The page/file come from the arguments (not from the current window state), so the
+    // same helper works in doOpen() and in the probe.
+    std::wstring where = std::wstring(bgm ? L"PSPBGM" : L"PSPSND") + L" · 文件 \"" +
+                         edit_file_of(file) + L"\"";
+    if (!dropped.empty()) where += L" · 待应用修改";
+    edit_record(where, b, dropped.empty() ? std::wstring()
+                                          : (L"丢弃未保存的暂存修改（" + dropped + L"）"));
+}
+
 // Applies the rate dropdown / field to the selected PSPSND sample as a rate-only edit:
 // "custom" resamples the sample's audio to the typed rate (then fills the list with the
 // new rate and duration right away), "same as the original" drops a pending rate change.
 // This is what makes the rate field work live and lets "Apply"/"Save" honour it without a
 // WAV replacement.  Returns 1 when a rate edit was staged, 0 when nothing changed and -1
 // when the typed value is invalid (a message box is shown only with show_error).
-int applyRateField(HWND hwnd, bool show_error) {
+int applyRateField(HWND hwnd, bool show_error, bool live = false) {
     if (g_kind != KIND_SND || !g_rateModeCombo || !IsWindowVisible(g_rateModeCombo)) return 0;
     const int r = selRow();
     if (r < 0 || r >= (int)g_rows.size()) return 0;
@@ -994,6 +1255,8 @@ int applyRateField(HWND hwnd, bool show_error) {
     const std::pair<int, int> key{seg, idx};
     const bool custom = SendMessageW(g_rateModeCombo, CB_GETCURSEL, 0, 0) == 1;
     const bool has_override = g_ps.over_rate.find(key) != g_ps.over_rate.end();
+    // v0.16.6: the effective rate before this change, so the 修改记录 can show old → new.
+    const std::uint32_t before_rate = snd_eff_rate(*sp);
     std::uint32_t want = sp->rate;
     if (custom) {
         std::wstring rerr;
@@ -1003,7 +1266,7 @@ int applyRateField(HWND hwnd, bool show_error) {
             return -1;
         }
         if (!want) return 0;
-        if (want == snd_eff_rate(*sp)) return 0;
+        if (want == before_rate) return 0;
     } else if (!has_override) {
         return 0;
     }
@@ -1017,6 +1280,17 @@ int applyRateField(HWND hwnd, bool show_error) {
     // "applied" until the user presses Apply.
     g_applied.erase(key);
     logf("gui: rate %d#%d -> %u Hz (custom=%d)", seg, idx, (unsigned)want, (int)custom);
+    // v0.16.6: 修改记录 for the rate change.  A live (typing) edit is coalesced until
+    // the field loses focus / the selection changes; one-shot edits record right away.
+    if (live) {
+        if (!g_rateLiveEdit || g_rateEditKey != key) {
+            g_rateLiveEdit = true;
+            g_rateEditKey = key;
+            g_rateEditBase = before_rate;
+        }
+    } else if (!(g_rateLiveEdit && g_rateEditKey == key)) {
+        edit_record_rate(before_rate, want, sp->rate, key);
+    }
     const int top = ListView_GetTopIndex(g_list);
     g_rateBusy = true;
     fillList(top, r);
@@ -1031,6 +1305,10 @@ void updateEditors(bool forceRow) {
     g_selNote.clear();
     const int row = ListView_GetNextItem(g_list, -1, LVNI_SELECTED);
     const bool has = row >= 0 && row < (int)g_rows.size();
+    // v0.16.6: finish a coalesced live rate edit once the selection moves to another
+    // row.  Not while applyRateField is refreshing the list (g_rateBusy held by it).
+    if (g_rateLiveEdit && !g_rateBusy && (!has || g_rows[row] != g_rateEditKey))
+        flush_rate_record();
     if (has) {
         const int a = g_rows[row].first, b = g_rows[row].second;
         g_selKind = (g_kind == KIND_OTHER) ? "" : ((g_kind == KIND_BGM) ? "bgm" : "pspsnd");
@@ -1103,6 +1381,7 @@ void updateEditors(bool forceRow) {
         // back to "same as original" and the field is disabled until "custom" is picked.
         const bool has_rate =
             has && g_ps.over_rate.find({g_rows[row].first, g_rows[row].second}) != g_ps.over_rate.end();
+        const bool rateWasBusy = g_rateBusy;
         g_rateCustom = has_rate;
         g_rateBusy = true;
         if (g_rateModeCombo) SendMessageW(g_rateModeCombo, CB_SETCURSEL, has_rate ? 1 : 0, 0);
@@ -1114,7 +1393,7 @@ void updateEditors(bool forceRow) {
         } else if (g_rateModeCombo == nullptr) {
             // nothing to show
         }
-        g_rateBusy = false;
+        g_rateBusy = rateWasBusy;
     }
     if (g_loopInfo) {
         SetWindowTextW(g_loopInfo, info.c_str());
@@ -1352,6 +1631,7 @@ int row_mark(int a, int b) { return g_marks.get(kind_key(), a, b); }
 void switchTab(int tab) {
     if (tab == g_tab) return;
     flushNote();
+    flush_rate_record();
     // v0.16.4: switching pages keeps unsaved edits in memory and never asks.
     doStop();
     // Park the page we are leaving (and remember where it was scrolled to).
@@ -1399,12 +1679,18 @@ void switchTab(int tab) {
 void revertRow(int row) {
     if (row < 0 || row >= (int)g_rows.size()) return;
     const std::pair<int, int> key = g_rows[row];
+    const std::wstring row_label = edit_row_label(key);
+    // v0.16.6: only a row that really carries a staged edit has something to record.
+    const size_t pend_before = pendingCount();
     if (g_kind == KIND_BGM) {
         g_bg.unstage(key.first);
     } else if (g_kind == KIND_SND) {
         g_ps.unstage(key.first, key.second);
     }
     g_applied.erase(key);
+    if (pendingCount() < pend_before)
+        edit_record(edit_where_row(key), L"还原该行：撤销待应用的修改（放弃修改）",
+                    L"暂存修改：" + row_label);
     fillList(ListView_GetTopIndex(g_list), selRow());
     std::wstring what = std::to_wstring(key.first);
     if (g_kind == KIND_SND) what += L" #" + std::to_wstring(key.second);
@@ -1550,6 +1836,10 @@ void layout(HWND hwnd) {
 
 void closeCurrent() {
     flushNote();
+    flush_rate_record();
+    g_rateLiveEdit = false;
+    g_rateEditKey = {-1, -1};
+    g_rateEditBase = 0;
     PlaySoundW(nullptr, nullptr, 0);
     g_ps.clear_pending();
     g_bg.clear_pending();
@@ -1764,6 +2054,19 @@ void doOpen(HWND hwnd) {
         if (MessageBoxW(hwnd, q, T(ipsaudio::S_TITLE_CONFIRM), MB_ICONWARNING | MB_YESNO) != IDYES)
             return;
     }
+    // v0.16.6: capture the staged edits on both pages before loading, so the 修改记录
+    // line can say exactly which edits the load of this container discards.
+    std::wstring drop_snd, drop_bgm;
+    for (const auto& kv : g_ps.over) {
+        if (!drop_snd.empty()) drop_snd += L"、";
+        drop_snd += L"段 " + std::to_wstring(kv.first.first) + L" #" +
+                    std::to_wstring(kv.first.second);
+    }
+    for (const auto& t : g_bg.tracks()) {
+        if (!g_bg.staged(t.index)) continue;
+        if (!drop_bgm.empty()) drop_bgm += L"、";
+        drop_bgm += L"轨 " + std::to_wstring(t.index);
+    }
     flushNote();
     doStop();
     PlaySoundW(nullptr, nullptr, 0);
@@ -1823,6 +2126,8 @@ void doOpen(HWND hwnd) {
     if (kind == KIND_SND) snd_capture_base();
     meter_reset();
 
+    // v0.16.6: 修改记录 for opening a container (and the staged edits it discarded).
+    record_open(kind, widen(path), (kind == KIND_BGM) ? drop_bgm : drop_snd);
     wchar_t st[300];
     if (bgm) {
         swprintf(st, 300, T(ipsaudio::S_ST_TRACKS), (int)g_bg.count());
@@ -3133,6 +3438,40 @@ void ab_apply_from_fields(HWND d) {
     std::string err;
     bool ok = false;
     const std::uint32_t rate = st->rate ? st->rate : 44100;
+    // v0.16.6: capture the previous loop so the 修改记录 can show old → new.
+    std::wstring old_loop;
+    bool same_loop = false;
+    {
+        wchar_t b[200];
+        if (st->kind == KIND_SND) {
+            const Sample* oldsp = g_ps.find(st->seg, st->idx);
+            if (oldsp && oldsp->has_loop) {
+                swprintf(b, 200, L"%ls–%ls（%u–%u 帧）",
+                         fmt_time(oldsp->loop_start_frame * 28u, rate).c_str(),
+                         fmt_time(oldsp->loop_end_frame * 28u + 27u, rate).c_str(),
+                         (unsigned)oldsp->loop_start_frame, (unsigned)oldsp->loop_end_frame);
+                old_loop = b;
+                same_loop = (oldsp->loop_start_frame == (std::uint32_t)ua &&
+                             oldsp->loop_end_frame == (std::uint32_t)ub);
+            } else {
+                old_loop = L"无循环点";
+            }
+        } else {
+            const ipsaudio::BgmTrack* oldt = g_bg.track(st->idx);
+            if (oldt && oldt->has_smpl) {
+                swprintf(b, 200, L"%ls–%ls（%u–%u 采样）",
+                         fmt_time(oldt->music_loop_start(), rate).c_str(),
+                         fmt_time(oldt->music_loop_end(), rate).c_str(),
+                         (unsigned)oldt->music_loop_start(),
+                         (unsigned)oldt->music_loop_end());
+                old_loop = b;
+                same_loop = (oldt->music_loop_start() == (std::uint32_t)ua &&
+                             oldt->music_loop_end() == (std::uint32_t)ub);
+            } else {
+                old_loop = L"无循环点";
+            }
+        }
+    }
     if (st->kind == KIND_SND) {
         ok = g_ps.set_sample_loop(st->seg, st->idx, ua, ub, &err);
         if (ok) {
@@ -3159,6 +3498,25 @@ void ab_apply_from_fields(HWND d) {
         ab_set_msg(widen(err), true);
         return;
     }
+    // v0.16.6: 修改记录 for the loop change (nothing recorded when A/B are unchanged).
+    if (!same_loop) {
+        wchar_t b[300];
+        if (st->kind == KIND_SND) {
+            swprintf(b, 300, L"设置循环：%ls → %ls–%ls（帧 %u–%u）", old_loop.c_str(),
+                     fmt_time((std::uint32_t)ua * 28u, rate).c_str(),
+                     fmt_time((std::uint32_t)ub * 28u + 27u, rate).c_str(), (unsigned)ua,
+                     (unsigned)ub);
+        } else {
+            swprintf(b, 300, L"设置循环：%ls → %ls–%ls（采样 %u–%u）", old_loop.c_str(),
+                     fmt_time((std::uint32_t)ua, rate).c_str(),
+                     fmt_time((std::uint32_t)ub, rate).c_str(), (unsigned)ua, (unsigned)ub);
+        }
+        const std::pair<int, int> rk = (st->kind == KIND_SND)
+                                           ? std::make_pair(st->seg, st->idx)
+                                           : std::make_pair(st->idx, -1);
+        edit_record(edit_where_row(rk), b,
+                    old_loop == L"无循环点" ? L"" : L"原循环点：" + old_loop);
+    }
     g_sel_tab[g_tab] = st->row;
     fillList(g_top_tab[g_tab], st->row);
     st->applied = true;
@@ -3170,10 +3528,28 @@ void ab_clear_loop(HWND d) {
     if (!st || st->kind != KIND_SND) return;
     ab_stop_preview(st);
     std::string err;
+    // v0.16.6: capture the loop being removed for the 修改记录 line.
+    std::wstring old_loop = L"无循环点";
+    {
+        const std::uint32_t rate = st->rate ? st->rate : 44100;
+        const Sample* oldsp = g_ps.find(st->seg, st->idx);
+        if (oldsp && oldsp->has_loop) {
+            wchar_t b[200];
+            swprintf(b, 200, L"%ls–%ls（%u–%u 帧）",
+                     fmt_time(oldsp->loop_start_frame * 28u, rate).c_str(),
+                     fmt_time(oldsp->loop_end_frame * 28u + 27u, rate).c_str(),
+                     (unsigned)oldsp->loop_start_frame, (unsigned)oldsp->loop_end_frame);
+            old_loop = b;
+        }
+    }
     if (!g_ps.set_sample_loop(st->seg, st->idx, -1, -1, &err)) {
         ab_set_msg(widen(err), true);
         return;
     }
+    // v0.16.6: 修改记录 for clearing the loop (skip when the sample had no loop).
+    if (old_loop != L"无循环点")
+        edit_record(edit_where_row({st->seg, st->idx}), L"取消循环：改为单次播放",
+                    L"原循环点：" + old_loop);
     g_sel_tab[g_tab] = st->row;
     fillList(g_top_tab[g_tab], st->row);
     setStatus(T(ipsaudio::S_ST_LOOP_CLEARED));
@@ -4437,6 +4813,11 @@ LRESULT CALLBACK loud_dlg_proc(HWND d, UINT msg, WPARAM wp, LPARAM lp) {
                     loud_set_msg(st, b, true);
                     return 0;
                 }
+                // v0.16.6: 修改记录 for the loudness condition (only changed fields).
+                {
+                    const std::wstring diff = edit_loud_diff_text(g_loud, c);
+                    if (!diff.empty()) edit_record(edit_where(L"响度条件"), diff, L"");
+                }
                 g_loud = c;
                 loud_save_prefs();
                 st->ok = true;
@@ -4819,6 +5200,15 @@ bool v16_load_audio_path(const std::string& path, std::string* err) {
         if (err) *err = "file not found";
         return false;
     }
+    flush_rate_record();
+    const size_t old_pending = pendingCount();
+    if (old_pending && !g_snapRestoreActive) {
+        // v0.16.6: 修改记录 for staged edits dropped by opening another file.
+        const std::wstring where =
+            edit_where((L"待应用修改（" + std::to_wstring(old_pending) + L" 处）").c_str());
+        edit_record(where, L"打开文件：" + widen(path),
+                    L"丢弃未保存的暂存修改 " + std::to_wstring(old_pending) + L" 处");
+    }
     if (pendingCount()) {
         g_ps.clear_pending();
         g_bg.clear_pending();
@@ -4874,6 +5264,11 @@ bool v16_load_audio_path(const std::string& path, std::string* err) {
 bool v16_snapshot_restore(const std::string& text, int* staged_out, std::wstring* err) {
     using ipsaudio::json::Value;
     if (staged_out) *staged_out = 0;
+    // v0.16.6: pending edits of the page being replaced (for the 修改记录 line).
+    const size_t old_pending = pendingCount();
+    const std::wstring old_pending_txt =
+        old_pending ? (L"丢弃当前未保存的暂存修改 " + std::to_wstring(old_pending) + L" 处")
+                    : std::wstring();
     Value root;
     std::string perr;
     if (!Value::parse(text, &root, &perr) || !root.is_object() ||
@@ -4930,10 +5325,18 @@ bool v16_snapshot_restore(const std::string& text, int* staged_out, std::wstring
         meter_reset();
         if (staged_out) *staged_out = 0;
         logf("snapshot: restored other page dir=%s", odir.c_str());
+        // v0.16.6: 修改记录 for a snapshot restore.
+        edit_record(edit_where(L"快照"),
+                    L"恢复快照 \"" + widen(root.str("name")) + L"\"：外部格式页面（目录 " +
+                        widen(odir) + L"）",
+                    old_pending_txt);
         return true;
     }
     if (want_kind != KIND_SND && want_kind != KIND_BGM) {
         // Nothing was open when the snapshot was taken: only the settings are restored.
+        edit_record(edit_where(L"快照"),
+                    L"恢复快照 \"" + widen(root.str("name")) + L"\"：仅设置（无音频文件）",
+                    old_pending_txt);
         return true;
     }
     if (path.empty()) {
@@ -5063,6 +5466,12 @@ bool v16_snapshot_restore(const std::string& text, int* staged_out, std::wstring
     if (staged_out) *staged_out = staged;
     logf("snapshot: restored %s kind=%d staged=%d notes=%zu marks=%zu", path.c_str(), kind, staged,
          g_notes.size(), g_marks.size());
+    // v0.16.6: 修改记录 for a snapshot restore.
+    edit_record(edit_where(L"快照"),
+                L"恢复快照 \"" + widen(root.str("name")) + L"\"（" +
+                    (kind == KIND_SND ? L"PSPSND" : L"PSPBGM") + L"，" + widen(path) +
+                    L"，暂存修改 " + std::to_wstring(staged) + L" 处）",
+                old_pending_txt);
     return true;
 }
 
@@ -5151,7 +5560,9 @@ void snap_do_restore(SnapDlg* st) {
     if (name.empty()) return;
     wchar_t q[300];
     swprintf(q, 300, T(ipsaudio::S_SNAP_CONFIRM_RESTORE), name.c_str());
-    if (MessageBoxW(st->wnd, q, T(ipsaudio::S_SNAP_TITLE), MB_ICONWARNING | MB_YESNO) != IDYES) return;
+    if (!g_autoConfirm &&
+        MessageBoxW(st->wnd, q, T(ipsaudio::S_SNAP_TITLE), MB_ICONWARNING | MB_YESNO) != IDYES)
+        return;
     const std::wstring file = snap_dir() + L"\\" + name + L".json";
     std::string text;
     if (!v16_read_file(file, &text)) {
@@ -5162,7 +5573,10 @@ void snap_do_restore(SnapDlg* st) {
     }
     int staged = 0;
     std::wstring err;
-    if (!v16_snapshot_restore(text, &staged, &err)) {
+    g_snapRestoreActive = true;
+    const bool restored = v16_snapshot_restore(text, &staged, &err);
+    g_snapRestoreActive = false;
+    if (!restored) {
         wchar_t b[700];
         swprintf(b, 700, T(ipsaudio::S_SNAP_ERR), err.c_str());
         snap_set_msg(st, b, true);
@@ -5192,12 +5606,15 @@ void snap_do_save(SnapDlg* st) {
         return;
     }
     const std::wstring file = snap_dir() + L"\\" + name + L".json";
-    if (GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES) {
+    const bool overwritten = GetFileAttributesW(file.c_str()) != INVALID_FILE_ATTRIBUTES;
+    if (overwritten) {
         wchar_t q[300];
         swprintf(q, 300, T(ipsaudio::S_SNAP_OVERWRITE), name.c_str());
-        if (MessageBoxW(st->wnd, q, T(ipsaudio::S_SNAP_TITLE), MB_ICONWARNING | MB_YESNO) != IDYES)
+        if (!g_autoConfirm &&
+            MessageBoxW(st->wnd, q, T(ipsaudio::S_SNAP_TITLE), MB_ICONWARNING | MB_YESNO) != IDYES)
             return;
     }
+    flush_rate_record();
     SnapStats stats;
     const std::string json = v16_snapshot_json(&stats, name);
     if (!v16_write_file(file, json)) {
@@ -5210,6 +5627,12 @@ void snap_do_save(SnapDlg* st) {
     swprintf(okmsg, 500, T(ipsaudio::S_SNAP_SAVED_MSG), name.c_str());
     setStatus(okmsg);
     logf("snap: saved '%s' staged=%d bytes=%zu", narrow(name).c_str(), stats.staged, json.size());
+    // v0.16.6: 修改记录 for saving a snapshot (an overwrite removes the old file first).
+    edit_record(edit_where(L"快照"),
+                L"保存快照：\"" + name + L"\"（暂存修改 " + std::to_wstring(stats.staged) +
+                    L" 处，文件 " + widen(narrow(file)) + L"，" + std::to_wstring(json.size()) +
+                    L" 字节）",
+                overwritten ? (L"同名旧快照 \"" + name + L"\"") : L"");
     snap_refresh(st);
     snap_set_msg(st, okmsg, false);
 }
@@ -5219,7 +5642,9 @@ void snap_do_delete(SnapDlg* st) {
     if (name.empty()) return;
     wchar_t q[300];
     swprintf(q, 300, T(ipsaudio::S_SNAP_CONFIRM_DELETE), name.c_str());
-    if (MessageBoxW(st->wnd, q, T(ipsaudio::S_SNAP_TITLE), MB_ICONWARNING | MB_YESNO) != IDYES) return;
+    if (!g_autoConfirm &&
+        MessageBoxW(st->wnd, q, T(ipsaudio::S_SNAP_TITLE), MB_ICONWARNING | MB_YESNO) != IDYES)
+        return;
     const std::wstring file = snap_dir() + L"\\" + name + L".json";
     if (!DeleteFileW(file.c_str())) {
         wchar_t b[500];
@@ -5229,6 +5654,9 @@ void snap_do_delete(SnapDlg* st) {
     }
     wchar_t okmsg[400];
     swprintf(okmsg, 400, T(ipsaudio::S_SNAP_DELETED), name.c_str());
+    // v0.16.6: 修改记录 for deleting a snapshot.
+    edit_record(edit_where(L"快照"), L"",
+                L"删除快照：\"" + name + L"\"（文件 " + widen(narrow(file)) + L"）");
     snap_refresh(st);
     snap_set_msg(st, okmsg, false);
 }
@@ -5556,6 +5984,220 @@ void runSnapProbe(HWND hwnd) {
     (void)hwnd;
 }
 
+// v0.16.6: headless check of the 修改记录 (edit record) channels.  Drives the real
+// handlers (flushNote / applyRateField+flush_rate_record / doApply / doSave /
+// doRevert / snapshot save+delete / open-other-file discard) and verifies the log.
+void doApply(HWND hwnd);
+void doSave(HWND hwnd);
+void doRevert(HWND hwnd);
+
+void runEditProbe(HWND hwnd) {
+    const std::wstring probe = widen(exeDir()) + L"\\edittest.txt";
+    _wfreopen(probe.c_str(), L"w", stdout);
+    int pass = 0, fail = 0;
+    auto check = [&](const char* name, bool ok) {
+        std::printf("%s: %s\n", ok ? "PASS" : "FAIL", name);
+        if (ok) ++pass; else ++fail;
+    };
+    const std::wstring logfile = widen(log_path());
+    auto log_text = [&]() -> std::wstring {
+        std::string t;
+        if (!v16_read_file(logfile, &t)) return std::wstring();
+        return widen(t);
+    };
+    auto has_line = [&](const std::wstring& text, const std::wstring& needle) {
+        return text.find(needle) != std::wstring::npos;
+    };
+    if (g_kind != KIND_SND || g_rows.size() < 2) {
+        std::printf("edittest: needs a PSPSND container with >=2 rows\n");
+        return;
+    }
+    const std::wstring orig = widen(g_ps.path);
+    const std::wstring wav = widen(exeDir()) + L"\\_edittest.wav";
+    if (!v16_write_test_wav(wav, 3000.0, 0.8, 22050)) {
+        std::printf("edittest: cannot write test wav\n");
+        return;
+    }
+    std::string err;
+    const int seg0 = g_rows[0].first, idx0 = g_rows[0].second;
+
+    // 1. helper line structure
+    {
+        std::wstring line;
+        edit_record_write(edit_where_row(g_rows[0]), L"增改-示例", L"删除-示例", line);
+        check("helper line structure",
+              line.find(L"修改记录 | 何时=") == 0 &&
+                  line.find(L" | 何地=") != std::wstring::npos &&
+                  line.find(L" | 增改=增改-示例") != std::wstring::npos &&
+                  line.find(L" | 删除=删除-示例") != std::wstring::npos);
+        std::printf("  line: %s\n", narrow(line).c_str());
+    }
+
+    // 2. note (flushNote): add, then clear.  Start from a clean sidecar so a note
+    // left behind by an earlier probe run cannot change the recorded "old" value.
+    {
+        g_notes.erase("pspsnd", seg0, idx0);
+        g_notes.save(g_ps.path, &err);
+        selectRow(0);
+        updateEditors(true);
+        const std::wstring before = log_text();
+        SetWindowTextW(g_noteEdit, L"edittest note");
+        flushNote();
+        const std::wstring added = log_text().substr(before.size());
+        check("note record",
+              has_line(added, L"修改记录") &&
+                  has_line(added, L"增改=备注：（空） → \"edittest note\""));
+        const std::wstring before2 = log_text();
+        SetWindowTextW(g_noteEdit, L"");
+        flushNote();
+        const std::wstring added2 = log_text().substr(before2.size());
+        check("note delete record", has_line(added2, L"删除=备注：\"edittest note\""));
+        g_notes.erase("pspsnd", seg0, idx0);
+        g_notes.save(g_ps.path, &err);
+    }
+
+    // 3. live rate typing coalesces into ONE record line
+    {
+        selectRow(0);
+        updateEditors(true);
+        const std::wstring before = log_text();
+        g_rateCustom = true;
+        g_rateBusy = true;
+        SendMessageW(g_rateModeCombo, CB_SETCURSEL, 1, 0);
+        EnableWindow(g_rateEdit, TRUE);
+        const wchar_t* typed[] = {L"8", L"80", L"800", L"8000", L"24000"};
+        for (const wchar_t* t : typed) {
+            SetWindowTextW(g_rateEdit, t);
+            g_rateBusy = false;
+            applyRateField(hwnd, false, true);
+            g_rateBusy = true;
+        }
+        g_rateBusy = false;
+        const Sample* sp1 = g_ps.find(seg0, idx0);
+        check("live rate staged 24000", sp1 && snd_eff_rate(*sp1) == 24000u);
+        flush_rate_record();
+        const std::wstring added = log_text().substr(before.size());
+        const size_t first = added.find(L"修改记录");
+        check("rate record coalesced",
+              first != std::wstring::npos &&
+                  added.find(L"修改记录", first + 1) == std::wstring::npos &&
+                  has_line(added, L"重采样：采样率 22050 → 24000 Hz") &&
+                  has_line(added, L"删除=原采样率 22050 Hz"));
+        const std::wstring after1 = log_text();
+        flush_rate_record();
+        check("rate flush idempotent", log_text() == after1);
+    }
+
+    // 4. doApply
+    {
+        const std::wstring before = log_text();
+        doApply(hwnd);
+        const std::wstring added = log_text().substr(before.size());
+        check("apply record", has_line(added, L"应用并保存：确认 ") &&
+                                  has_line(added, L"待应用修改") &&
+                                  has_line(added, L"段 0 #0"));
+    }
+
+    // 5. doSave (g_autoSavePath: no file dialog, no completion message box)
+    {
+        const std::wstring before = log_text();
+        doSave(hwnd);
+        const std::wstring added = log_text().substr(before.size());
+        check("save record", has_line(added, L"保存并导出：_edittest_out.bin") &&
+                                 has_line(added, L"含 1 处修改") &&
+                                 has_line(added, L"段 0 #0"));
+        check("save cleared pending", pendingCount() == 0);
+    }
+
+    // 6. doRevert: stage a replacement through the engine, then discard it
+    {
+        ipsaudio::StageInfo si{};
+        const bool stg = g_ps.stage_wav(seg0, idx0, narrow(wav), &si, &err, false, 0);
+        check("revert staged wav", stg);
+        selectRow(0);
+        updateEditors(true);
+        const std::wstring before = log_text();
+        doRevert(hwnd);
+        const std::wstring added = log_text().substr(before.size());
+        check("revert record", has_line(added, L"放弃修改：回退到已保存内容") &&
+                                   has_line(added, L"删除=丢弃暂存修改 1 处") &&
+                                   has_line(added, L"段 0 #0"));
+        check("revert cleared pending", pendingCount() == 0);
+    }
+
+    // 7. snapshot save / overwrite / delete
+    {
+        SnapDlg st{};
+        st.wnd = hwnd;
+        st.hwList = CreateWindowExW(0, L"LISTBOX", L"", WS_CHILD, 0, 0, 120, 120, hwnd, nullptr,
+                                    nullptr, nullptr);
+        st.hwName = CreateWindowExW(0, L"EDIT", L"_edittest_snap", WS_CHILD | ES_AUTOHSCROLL, 0, 0,
+                                    160, 20, hwnd, nullptr, nullptr, nullptr);
+        ipsaudio::StageInfo si{};
+        const bool stg = g_ps.stage_wav(seg0, idx0, narrow(wav), &si, &err, false, 0);
+        check("snapshot staged wav", stg);
+        const std::wstring before = log_text();
+        snap_do_save(&st);
+        const std::wstring added = log_text().substr(before.size());
+        check("snapshot save record", has_line(added, L"保存快照：\"_edittest_snap\"") &&
+                                          has_line(added, L"暂存修改 1 处") &&
+                                          has_line(added, L"删除=（无）"));
+        const std::wstring before2 = log_text();
+        snap_do_save(&st);
+        const std::wstring added2 = log_text().substr(before2.size());
+        check("snapshot overwrite record",
+              has_line(added2, L"删除=同名旧快照 \"_edittest_snap\""));
+        SendMessageW(st.hwList, LB_SETCURSEL, 0, 0);
+        const std::wstring before3 = log_text();
+        snap_do_delete(&st);
+        const std::wstring added3 = log_text().substr(before3.size());
+        check("snapshot delete record", has_line(added3, L"删除快照：\"_edittest_snap\""));
+        DestroyWindow(st.hwList);
+        DestroyWindow(st.hwName);
+        g_ps.clear_pending();
+        g_applied.clear();
+        fillList();
+    }
+
+    // 8. opening another file drops pending edits (with a record)
+    {
+        selectRow(0);
+        updateEditors(true);
+        ipsaudio::StageInfo si{};
+        const bool stg = g_ps.stage_wav(seg0, idx0, narrow(wav), &si, &err, false, 0);
+        check("reload staged wav", stg);
+        const std::wstring before = log_text();
+        std::string lerr;
+        const bool lok = v16_load_audio_path(narrow(orig), &lerr);
+        const std::wstring added = log_text().substr(before.size());
+        check("reload ok", lok);
+        check("open-discard record", has_line(added, L"打开文件：") &&
+                                         has_line(added, L"删除=丢弃未保存的暂存修改 1 处"));
+    }
+
+    // 9. record_open() helper (what doOpen() emits after loading)
+    {
+        const std::wstring before = log_text();
+        record_open(KIND_SND, L"build\\data\\PSPSND_clone.bin", L"段 0 #0、段 1 #2");
+        record_open(KIND_BGM, L"build\\data\\PSPBGM_clone.bin", L"");
+        const std::wstring added = log_text().substr(before.size());
+        check("open record helper snd",
+              has_line(added, L"何地=PSPSND · 文件 \"PSPSND_clone.bin\" · 待应用修改") &&
+                  has_line(added, L"增改=打开文件：PSPSND_clone.bin（PSPSND，") &&
+                  has_line(added, L"删除=丢弃未保存的暂存修改（段 0 #0、段 1 #2）"));
+        check("open record helper bgm",
+              has_line(added, L"何地=PSPBGM · 文件 \"PSPBGM_clone.bin\"") &&
+                  has_line(added, L"增改=打开文件：PSPBGM_clone.bin（PSPBGM，") &&
+                  has_line(added, L"删除=（无）"));
+    }
+
+    DeleteFileW(wav.c_str());
+    if (!g_autoSavePath.empty()) DeleteFileW(g_autoSavePath.c_str());
+    DeleteFileW((snap_dir() + L"\\_edittest_snap.json").c_str());
+    std::printf("RESULT pass=%d fail=%d\n", pass, fail);
+    (void)hwnd;
+}
+
 void runPlayProbe(HWND hwnd) {
     const std::wstring probe = widen(exeDir()) + L"\\playtest.txt";
     _wfreopen(probe.c_str(), L"w", stdout);
@@ -5880,6 +6522,13 @@ void doReplace(HWND hwnd) {
         const int idx = g_rows[r].first;
         const ipsaudio::BgmTrack* before = g_bg.track(idx);
         const size_t old_size = before ? before->size : 0;
+        // v0.16.6: snapshot the old track for the 修改记录 (before/after pointers may be
+        // invalidated once the engine reloads the track).
+        const std::uint32_t old_total = before ? before->total_samples : 0u;
+        const std::uint32_t old_rate_n = before ? before->rate : 0u;
+        const bool old_has_loop = before && before->has_smpl;
+        const std::uint32_t old_loop_s = old_has_loop ? before->music_loop_start() : 0u;
+        const std::uint32_t old_loop_e = old_has_loop ? before->music_loop_end() : 0u;
         const std::wstring item = default_export_stem(KIND_BGM, r);
         if (ends_with_ci(picked, L".wav")) {
             // A plain WAV has to be resampled to the track rate and encoded with
@@ -5892,7 +6541,6 @@ void doReplace(HWND hwnd) {
                 (before && before->has_smpl) ? (std::int64_t)before->music_loop_start() : -1;
             const std::int64_t le =
                 (before && before->has_smpl) ? (std::int64_t)before->music_loop_end() : -1;
-            const std::uint32_t old_total = before ? before->total_samples : 0u;
             const ipsaudio::LoudnessCond* lp =
                 (g_loud.enabled && g_loud.bgm_replace) ? &g_loud : nullptr;
             ipsaudio::LoudnessResult lres;
@@ -5905,9 +6553,30 @@ void doReplace(HWND hwnd) {
                 MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
                 return;
             }
+            const ipsaudio::BgmTrack* after2 = g_bg.track(idx);
+            // v0.16.6: 修改记录 for the replaced track.
+            {
+                wchar_t s1[400], s2[240];
+                swprintf(s1, 400, L"替换音频（WAV）：%ls → %ls（%u 采样 / %zu B）",
+                         edit_file_of(picked).c_str(), item.c_str(),
+                         after2 ? after2->total_samples : 0u, after2 ? after2->size : (size_t)0);
+                std::wstring added = s1;
+                if (lp) edit_append0(added, edit_loud_choice(*lp, lp->manual));
+                std::wstring removed;
+                if (old_size) {
+                    swprintf(s2, 240, L"原音频 %u 采样 / %zu B", (unsigned)old_total, old_size);
+                    removed = s2;
+                    if (old_has_loop) {
+                        swprintf(s2, 240, L"；原循环点 %ls–%ls",
+                                 fmt_time(old_loop_s, old_rate_n).c_str(),
+                                 fmt_time(old_loop_e, old_rate_n).c_str());
+                        removed += s2;
+                    }
+                }
+                edit_record(edit_where_row({idx, -1}), added, removed);
+            }
             fillList(ListView_GetTopIndex(g_list), r);
             v16_loud_record(item, lres, lp, ok);
-            const ipsaudio::BgmTrack* after2 = g_bg.track(idx);
             wchar_t st2[600];
             swprintf(st2, 600, T(ipsaudio::S_ST_BGM_ENCODED),
                      after2 ? after2->total_samples : 0u, after2 ? after2->size : (size_t)0);
@@ -5921,6 +6590,25 @@ void doReplace(HWND hwnd) {
         if (!ok) {
             MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
             return;
+        }
+        // v0.16.6: 修改记录 for the replaced track (AT3 image).
+        {
+            const ipsaudio::BgmTrack* after0 = g_bg.track(idx);
+            wchar_t s1[400], s2[240];
+            swprintf(s1, 400, L"替换音频（AT3 镜像）：%ls → %ls（%u 采样 / %zu B）",
+                     edit_file_of(std::wstring(file)).c_str(), item.c_str(),
+                     after0 ? after0->total_samples : 0u, after0 ? after0->size : (size_t)0);
+            std::wstring removed;
+            if (old_size) {
+                swprintf(s2, 240, L"原音频 %u 采样 / %zu B", (unsigned)old_total, old_size);
+                removed = s2;
+                if (old_has_loop) {
+                    swprintf(s2, 240, L"；原循环点 %ls–%ls", fmt_time(old_loop_s, old_rate_n).c_str(),
+                             fmt_time(old_loop_e, old_rate_n).c_str());
+                    removed += s2;
+                }
+            }
+            edit_record(edit_where_row({idx, -1}), s1, removed);
         }
         fillList(ListView_GetTopIndex(g_list), r);
         const ipsaudio::BgmTrack* after = g_bg.track(idx);
@@ -5944,6 +6632,11 @@ void doReplace(HWND hwnd) {
     const int seg = g_rows[r].first;
     const int idx = g_rows[r].second;
     const std::wstring item = default_export_stem(KIND_SND, r);
+    // v0.16.6: snapshot the old sample for the 修改记录.
+    const ipsaudio::Sample* oldsp0 = g_ps.find(seg, idx);
+    const std::uint32_t old_rate0 = oldsp0 ? snd_eff_rate(*oldsp0) : 0u;
+    const size_t old_bytes0 = oldsp0 ? snd_eff_bytes(*oldsp0) : 0;
+    const EffLoop oldlp0 = oldsp0 ? snd_eff_loop(*oldsp0) : EffLoop{false, 0, 0};
     ipsaudio::StageInfo si;
     const ipsaudio::LoudnessCond* lp = (g_loud.enabled && g_loud.snd_replace) ? &g_loud : nullptr;
     ipsaudio::LoudnessResult lres;
@@ -5956,6 +6649,27 @@ void doReplace(HWND hwnd) {
     if (!ok) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
         return;
+    }
+    // v0.16.6: 修改记录 for the replaced sample.
+    {
+        wchar_t s1[500], s2[240];
+        swprintf(s1, 500, L"替换音频：%ls → %ls（%u Hz / %u B → %u Hz / %zu B）",
+                 edit_file_of(src_wav).c_str(), item.c_str(), (unsigned)old_rate0,
+                 (unsigned)old_bytes0, si.dst_rate, (size_t)si.raw_bytes);
+        std::wstring added = s1;
+        if (lp) edit_append0(added, edit_loud_choice(*lp, lp->manual));
+        std::wstring removed;
+        if (old_bytes0) {
+            swprintf(s2, 240, L"原音频 %u Hz / %u B", (unsigned)old_rate0, (unsigned)old_bytes0);
+            removed = s2;
+            if (oldlp0.has) {
+                swprintf(s2, 240, L"；原循环点 %ls–%ls",
+                         fmt_time(oldlp0.sf * 28u, old_rate0).c_str(),
+                         fmt_time(oldlp0.ef * 28u + 27u, old_rate0).c_str());
+                removed += s2;
+            }
+        }
+        edit_record(edit_where_row({seg, idx}), added, removed);
     }
     fillList(ListView_GetTopIndex(g_list), r);
     v16_loud_record(item, lres, lp, ok);
@@ -6031,6 +6745,16 @@ void doAppend(HWND hwnd) {
         const int idx = g_bg.count() - 1;
         const ipsaudio::BgmTrack* t = g_bg.track(idx);
         flushNote();
+        // v0.16.6: 修改记录 for the appended track.
+        {
+            wchar_t s1[500];
+            swprintf(s1, 500, L"追加音频：%ls → 新轨 %d（%u Hz，%u 采样 / %zu B）",
+                     edit_file_of(file_w).c_str(), idx, t ? t->rate : 0u,
+                     t ? t->total_samples : 0u, t ? t->size : (size_t)0);
+            std::wstring added = s1;
+            if (lp) edit_append0(added, edit_loud_choice(*lp, lp->manual));
+            edit_record(edit_where_row({idx, -1}), added, L"");
+        }
         fillList(ListView_GetTopIndex(g_list), r);
         v16_loud_record(item, lres, lp, ok);
         wchar_t st[300];
@@ -6057,6 +6781,18 @@ void doAppend(HWND hwnd) {
     int newIdx = 0;
     const ipsaudio::Section sec = g_ps.section(seg);
     if (!sec.samples.empty()) newIdx = (int)sec.samples.size() - 1;
+    // v0.16.6: 修改记录 for the appended sample.
+    {
+        const ipsaudio::Sample* nsp = nullptr;
+        if (newIdx >= 0 && newIdx < (int)sec.samples.size()) nsp = &sec.samples[(size_t)newIdx];
+        wchar_t s1[500];
+        swprintf(s1, 500, L"追加音频：%ls → 段 %d 新条目 #%d（%u Hz，%zu B）",
+                 edit_file_of(file_w).c_str(), seg, newIdx, nsp ? nsp->rate : 0u,
+                 nsp ? nsp->size : (size_t)0);
+        std::wstring added = s1;
+        if (lp) edit_append0(added, edit_loud_choice(*lp, lp->manual));
+        edit_record(edit_where_row({seg, newIdx}), added, L"");
+    }
     fillList(ListView_GetTopIndex(g_list), r);
     v16_loud_record(item, lres, lp, ok);
     wchar_t st[300];
@@ -6090,7 +6826,8 @@ void doApply(HWND hwnd) {
     if (applyRateField(hwnd, true) < 0) return;
     const size_t pending = pendingCount();
     if (!pending) {
-        MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOPENDING), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
+        if (!g_autoConfirm)
+            MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOPENDING), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
         return;
     }
     g_applied.clear();
@@ -6099,6 +6836,15 @@ void doApply(HWND hwnd) {
             if (g_bg.staged(t.index)) g_applied.insert(std::make_pair(t.index, -1));
     } else {
         for (const auto& kv : g_ps.over) g_applied.insert(kv.first);
+    }
+    // v0.16.6: 修改记录 for "Apply".
+    {
+        const std::wstring targets = edit_pending_list();
+        wchar_t b[300];
+        swprintf(b, 300, L"应用并保存：确认 %d 处待应用修改", (int)g_applied.size());
+        std::wstring added = b;
+        if (!targets.empty()) added += L"（" + targets + L"）";
+        edit_record(edit_where(L"待应用修改"), added, L"");
     }
     fillList(ListView_GetTopIndex(g_list), selRow());
     wchar_t st[300];
@@ -6114,22 +6860,32 @@ void doSave(HWND hwnd) {
     // Honour a custom rate typed in the Rate field even when nothing else is pending.
     if (applyRateField(hwnd, true) < 0) return;
     if (!pendingCount()) {
-        MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOPENDING), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
+        if (!g_autoConfirm)
+            MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOPENDING), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
         return;
     }
     const bool bgm = (g_kind == KIND_BGM);
+    // v0.16.6: the rows / staged count that are about to be written (captured before
+    // commit() clears the pending state).
+    const std::wstring saved_targets = edit_pending_list();
+    const int saved_count = (int)pendingCount();
     wchar_t file[MAX_PATH] = L"";
     wcscpy(file, bgm ? L"PSPBGM_mod.BIN" : L"PSPSND_mod.BIN");
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = filter_bin();
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrDefExt = L"BIN";
-    v17_init_dir(&ofn, "dir_save");
-    if (!GetSaveFileNameW(&ofn)) return;
-    v17_remember_dir("dir_save", std::wstring(file));
+    if (!g_autoSavePath.empty()) {
+        wcsncpy(file, g_autoSavePath.c_str(), MAX_PATH - 1);
+        file[MAX_PATH - 1] = L'\0';
+    } else {
+        OPENFILENAMEW ofn{};
+        ofn.lStructSize = sizeof(ofn);
+        ofn.hwndOwner = hwnd;
+        ofn.lpstrFilter = filter_bin();
+        ofn.lpstrFile = file;
+        ofn.nMaxFile = MAX_PATH;
+        ofn.lpstrDefExt = L"BIN";
+        v17_init_dir(&ofn, "dir_save");
+        if (!GetSaveFileNameW(&ofn)) return;
+        v17_remember_dir("dir_save", std::wstring(file));
+    }
     std::string err;
     PlaySoundW(nullptr, nullptr, 0);
     bool ok = false;
@@ -6159,21 +6915,40 @@ void doSave(HWND hwnd) {
     swprintf(st, 600, T(ipsaudio::S_ST_SAVED_FILE), file, bytes);
     setStatus(st);
     logf("gui: saved container (%s) %zu bytes", narrow(file).c_str(), bytes);
+    // v0.16.6: 修改记录 for "Save and export".
+    {
+        wchar_t b[500];
+        swprintf(b, 500, L"保存并导出：%ls（%ls，%zu B，含 %d 处修改）",
+                 edit_file_of(std::wstring(file)).c_str(),
+                 bgm ? L"PSPBGM_mod.BIN" : L"PSPSND_mod.BIN",
+                 bytes, saved_count);
+        std::wstring added = b;
+        if (!saved_targets.empty()) added += L"：" + saved_targets;
+        std::wstring where = bgm ? L"PSPBGM" : L"PSPSND";
+        where += L" · 文件 \"" + edit_file_of(std::wstring(file)) + L"\" · 导出容器";
+        edit_record(where, added, L"");
+    }
     wchar_t done[700];
     swprintf(done, 700, T(ipsaudio::S_EXPORT_DONE_BIN), file, bytes);
-    MessageBoxW(hwnd, done, T(ipsaudio::S_EXPORT_DONE_TITLE), MB_ICONINFORMATION);
+    if (!g_autoConfirm)
+        MessageBoxW(hwnd, done, T(ipsaudio::S_EXPORT_DONE_TITLE), MB_ICONINFORMATION);
 }
 
 void doRevert(HWND hwnd) {
     flushNote();
     const size_t n = pendingCount();
     if (!n) {
-        MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOPENDING), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
+        if (!g_autoConfirm)
+            MessageBoxW(hwnd, T(ipsaudio::S_ERR_NOPENDING), T(ipsaudio::S_TIP), MB_ICONINFORMATION);
         return;
     }
     wchar_t q[256];
     swprintf(q, 256, T(ipsaudio::S_CONFIRM_DISCARD), (int)n);
-    if (MessageBoxW(hwnd, q, T(ipsaudio::S_TITLE_CONFIRM), MB_ICONWARNING | MB_YESNO) != IDYES) return;
+    if (!g_autoConfirm &&
+        MessageBoxW(hwnd, q, T(ipsaudio::S_TITLE_CONFIRM), MB_ICONWARNING | MB_YESNO) != IDYES)
+        return;
+    // v0.16.6: capture what is being discarded for the 修改记录 line.
+    const std::wstring discarded = edit_pending_list();
     // v0.16.1: only the current page's staged edits are discarded; the other
     // page keeps its pending edits (and the parked copy of its applied marks).
     if (g_kind == KIND_BGM) {
@@ -6190,6 +6965,10 @@ void doRevert(HWND hwnd) {
         snd_capture_base();
     }
     g_applied.clear();
+    // v0.16.6: 修改记录 for "Discard edits".
+    edit_record(edit_where(L"待应用修改"), L"放弃修改：回退到已保存内容",
+                L"丢弃暂存修改 " + std::to_wstring(n) + L" 处" +
+                    (discarded.empty() ? L"" : L"（" + discarded + L"）"));
     fillList(ListView_GetTopIndex(g_list), selRow());
     wchar_t st[256];
     swprintf(st, 256, T(ipsaudio::S_ST_DISCARDED), (int)n);
@@ -6474,6 +7253,7 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     SendMessageW(g_rateEdit, EM_SETSEL, 0, -1);
                 } else if (!g_rateBusy) {
                     // "Same as the original": drop a pending rate change, if any.
+                    flush_rate_record();
                     applyRateField(hwnd, false);
                 }
                 return 0;
@@ -6484,10 +7264,12 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                     // rate-only resample and refreshing the list).  Invalid partial text
                     // is simply ignored until the number is complete / focus is lost.
                     if (!g_rateBusy && g_rateCustom && g_kind == KIND_SND)
-                        applyRateField(hwnd, false);
+                        applyRateField(hwnd, false, true);
                     return 0;
                 }
                 if (HIWORD(wp) == EN_KILLFOCUS && !g_rateBusy && g_kind == KIND_SND) {
+                    // v0.16.6: finish a coalesced live rate edit before leaving the field.
+                    flush_rate_record();
                     // Leaving the field with an invalid number (or one that never became
                     // valid while typing): show the effective rate again instead of
                     // keeping the un-applied text.
@@ -6644,6 +7426,19 @@ LRESULT CALLBACK WndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
                         g_marks.erase(kind_key(), key.first, key.second);
                     const std::string cp = current_path();
                     if (!cp.empty()) g_marks.save(cp);
+                    // v0.16.6: 修改记录 for the row mark (old → new, or the removed old
+                    // mark).  Picking the mark that is already set changes nothing.
+                    if (val != cur) {
+                        static const wchar_t* const kMarkNames[4] = {L"无", L"待改", L"核对", L"想法"};
+                        const std::wstring oldn =
+                            (cur >= 1 && cur <= 3) ? std::wstring(kMarkNames[cur]) : std::wstring(L"无");
+                        if (val) {
+                            edit_record(edit_where_row(key),
+                                        L"标记：" + oldn + L" → " + kMarkNames[val], L"");
+                        } else {
+                            edit_record(edit_where_row(key), L"", L"标记：" + oldn);
+                        }
+                    }
                     fillList(ListView_GetTopIndex(g_list), row);
                     logf("gui: mark row %d -> %d", row, val);
                 } else if (cmd == 3005) {
@@ -7146,7 +7941,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     std::wstring rateProbeFile;
     std::wstring abTestFile, abTestA, abTestB;
     std::wstring loadShotPath;
-    std::wstring loudTestFile, snapTestFile, playTestFile, v17TestFile;
+    std::wstring loudTestFile, snapTestFile, playTestFile, v17TestFile, editTestFile;
     int abTestSeg = -1, abTestIdx = -1;
     bool fontcheck = false;
     bool uiProbe = false;
@@ -7188,6 +7983,12 @@ bool askLoopTest = false;
     }
     if (args.size() >= 3 && args[1] == L"--loudtest") { loudTestFile = args[2]; openPath = args[2]; }
     if (args.size() >= 3 && args[1] == L"--snaptest") { snapTestFile = args[2]; openPath = args[2]; }
+    if (args.size() >= 3 && args[1] == L"--edittest") {
+        editTestFile = args[2];
+        openPath = args[2];
+        g_autoConfirm = true;
+        g_autoSavePath = widen(exeDir()) + L"\\_edittest_out.bin";
+    }
     if (args.size() >= 3 && args[1] == L"--v17test") { v17TestFile = args[2]; openPath = args[2]; if (args.size() >= 4) g_v17TestExtra = args[3]; }
     if (args.size() >= 3 && args[1] == L"--playtest") {
         playTestFile = args[2];
@@ -7483,6 +8284,11 @@ bool askLoopTest = false;
             if (kind == KIND_SND) snd_capture_base();
             meter_reset();
         }
+    }
+    if (!editTestFile.empty()) {
+        runEditProbe(hwnd);
+        DestroyWindow(hwnd);
+        return 0;
     }
     if (!loudTestFile.empty()) {
         runLoudProbe(hwnd);

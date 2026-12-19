@@ -474,3 +474,45 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
   PostMessage `WM_COMMAND 1005`（替换 WAV…）：顶层窗口只有主窗口 + 系统「打开」对话框（`#32770`），不存在
   `IPSAudioPspBgmPickClass` 选曲窗，也无任何提示框；关闭对话框后主窗口存活。
 * 回归：`tests.exe build\data\PSPSND.BIN` OK；`bgm_test.exe PSPBGM.BIN` 70 checks / 0 failed；`--v17test` `RESULT pass=1`。
+
+## 23. 修改记录（v0.16.6）
+
+* **目的**：编辑器的每一次修改写一条可追溯的记录（何时 / 何地 / 增改 / 删除），对应需求 m16700
+  「现在大部分操作都有修改记录，但部分修改没有，请检查所有可能的修改渠道并添加修改记录，修改记录要带上何时、何地、增改了什么、删除了什么」。
+* **位置与格式**：与其它 `logf()` 行同写 `IndexPSPAudioEditor.log`（exe 同目录，UTF-8，行首 `[YYYY-MM-DD HH:MM:SS] `），
+  记录主体为
+  `修改记录 | 何时=<YYYY-MM-DD HH:MM:SS> | 何地=<页面>[ · 文件 "<文件名>"][ · <目标>] | 增改=<内容> | 删除=<内容>`；
+  空内容写 `（无）`。`何地` 的页面为 `PSPSND` / `PSPBGM` / `外部格式` / `未打开`，目标如
+  `段 5 #1 "SE_INDEX_PNOTE_SCOREUP"`、`轨 4 "BGM_INDEX_BTL02"`、`快照`、`响度条件`、`待应用修改`、`导出容器`。
+* **实现**（`src/gui_win32.cpp`）：`edit_stamp()` / `edit_page()` / `edit_file_of()` / `edit_where()` / `edit_where_row()`
+  / `edit_row_label()` / `edit_pending_list()` / `edit_loud_choice()` / `edit_loud_diff_text()` 等辅助；
+  `edit_record_write()`（约 L1115）拼行，`edit_record()`（约 L1122）写日志并在写前 `flush_rate_record()`；
+  `edit_record_rate()` + `flush_rate_record()` 处理采样率即时输入的合并；`record_open()`（约 L1224）
+  统一 `doOpen()` 的打开记录并与 `--edittest` 共用；`v16_load_audio_path()` 的无对话框加载单独记录。
+* **覆盖渠道**：
+
+| 渠道 | 增改 | 删除 |
+|---|---|---|
+| 备注（失焦/切行） | `备注：（空） → "…"` | `备注："…"` |
+| 采样率 / 重采样 | `重采样：采样率 A → B Hz（原采样率 A Hz）`；`取消自定义采样率：采样率 A → B Hz` | `原采样率 A Hz` / `自定义采样率 A Hz` |
+| 替换音频（PSPSND） | `替换音频：<src> → <行>（old Hz / old B → new Hz / new B）[ + 响度选择]` | 原音频 / 原循环点 |
+| 替换音频（PSPBGM，WAV→AT3） | `替换音频（WAV）：<src> → <行>（N 采样 / B）[ + 响度选择]` | 原音频 / 原循环点 |
+| 替换音频（PSPBGM，AT3 镜像） | `替换音频（AT3 镜像）：<src> → <行>（N 采样 / B）` | 原音频 / 原循环点 |
+| 追加音频（PSPSND / PSPBGM） | `追加音频：<src> → 段 a 新条目 #b（…）` / `→ 新轨 i（…）` | （无） |
+| 应用并保存 | `应用并保存：确认 N 处待应用修改（<列表>）` | （无） |
+| 保存并导出 | `保存并导出：<文件名>（PSPSND_mod.BIN，N B，含 N 处修改）：<列表>` | （无） |
+| 放弃修改 / 还原该行 | `放弃修改：回退到已保存内容` / `还原该行：撤销待应用的修改（放弃修改）` | 丢弃的暂存修改列表 |
+| 快照 保存/覆盖 | `保存快照："<名>"（暂存 N 处，文件 <path>，N 字节）` | 覆盖时：`同名旧快照 "<名>"` |
+| 快照 删除 / 恢复 | `恢复快照："<名>"（…）` | `删除快照："<名>"（文件 …）`；恢复时入口丢弃的暂存修改或（无） |
+| 响度条件设置 | 仅字段差异（`目标值：-18.00 → -20.00 dBFS`、`手动增益：开` 等） | （无） |
+| A-B 循环点 | `设置循环：<旧> → <新>（帧 a–b / 采样 a–b）`、`取消循环：改为单次播放` | 原循环点（无则空）；A/B 未变化不记录 |
+| 打开文件（`doOpen`） | `打开文件：<文件名>（PSPSND，N 段 / M 样本 · PSPBGM，K 轨）` | 丢弃未保存的暂存修改（`段 a #b` / `轨 i` 列表） |
+| 打开文件（`v16_load_audio_path`） | `打开文件：<完整路径>` | `丢弃未保存的暂存修改 N 处` |
+| 标记（右键） | `标记：无 → 待改` 等 | `标记：<旧标记>` |
+
+* **不记录**：对话框「确定」只暂存（A/B、响度、备注/标记在应用或落盘时记录），取消不产生记录；只读导出（导出 WAV…、导出循环 WAV…）、
+  日志、帮助、语言切换不记录；v0.16.4 起切页只是暂存（不丢弃，因此无记录）。
+* **验证**：`--edittest build\data\PSPSND.BIN` → `build\edittest.txt` 21 项全 PASS（格式、备注增删、采样率合并/幂等、应用、保存、放弃、
+  快照保存/覆盖/删除、打开丢弃、`record_open` SND/BGM）；`--abtest` 改循环有记录、同帧循环无记录（实测）；回归
+  `--v17test / --loudtest / --snaptest / --playtest` 均 `RESULT pass=1`；`tests.exe build\data\PSPSND.BIN` 全过；
+  `bgm_test.exe` 真实 PSPBGM.BIN `OK: 70 checks, 0 failed`。

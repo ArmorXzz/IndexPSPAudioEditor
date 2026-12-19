@@ -172,6 +172,26 @@ indexpspaudio other-wav "E:\path\to\vaw\ame.vaw" -o ame.wav
 ```
 The same files can be previewed and decoded from the command line shown above.
 
+### Edit records in the log (v0.16.6)
+
+- **Every edit now leaves a record in the log.**  Each change appends one line to
+  `IndexPSPAudioEditor.log` (next to the executable, UTF-8), e.g.
+  `修改记录 | 何时=2026-12-19 23:53:08 | 何地=PSPSND · 文件 "PSPSND.BIN" · 段 5 #1 "SE_INDEX_PNOTE_SCOREUP" | 增改=设置循环：… | 删除=原循环点：…`
+  — when, where (page · file · row / track / snapshot / loudness condition / staged edits), what was
+  added or changed, and what was removed.
+- **Covered channels**: Replace WAV and Append WAV on both pages (PSPSND accepts WAV / MP3 / FLAC /
+  MP4 / …; PSPBGM handles WAV→ATRAC3+ and raw AT3 images; the chosen loudness handling is part of
+  the record), sample-rate / resampling edits (live typing is coalesced into one
+  `重采样：采样率 A → B Hz` line, switching back records `取消自定义采样率`), *Apply and save…*,
+  *Save and export…*, *Discard edits* and the per-row revert, snapshot save / overwrite / delete /
+  restore, loudness-condition changes (only changed fields), A-B loop apply and clear (an unchanged
+  A/B range records nothing), opening a file (including the staged edits it discards), notes and marks.
+- Dialog OK buttons only stage; the record is written when the change is applied (cancelling records
+  nothing).  Read-only actions (Export WAV…, loop export, Log, Help, language switch) write no record.
+- **Verified**: new probe `--edittest <PSPSND.BIN>` (21 checks, `build\edittest.txt`), `--abtest`
+  changed vs. same-frame loop, and the regression probes (`RESULT pass=1` for
+  `--v17test/--loudtest/--snaptest/--playtest`; real-file `tests.exe` and `bgm_test.exe` 70 checks pass).
+
 ### Sibling PSPBGM detection removed (v0.16.5)
 
 - **Import always uses the audio file dialog**: *Replace WAV…* / *Append WAV…* on a PSPSND sample
