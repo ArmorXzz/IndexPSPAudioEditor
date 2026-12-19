@@ -1,3 +1,20 @@
+## v0.16.4 - 2026-12-19
+
+### Silent page switches, picker without a question box
+
+* **Switching pages no longer asks about unsaved edits.**  Moving between the PSPSND / PSPBGM /
+  Other pages always keeps the staged edits in memory (the old "keep them in memory" choice), and
+  returning to the page brings back its list, selection and applied state.  *Save and export…*
+  remains the way to write them to a mod file.  The page-switch prompt and its save-first helper
+  were removed.
+* **The sibling `PSPBGM.BIN` picker opens directly.**  When a `PSPBGM.BIN` sits next to the opened
+  `PSPSND.BIN`, *Replace WAV…* / *Append WAV…* now opens the track picker straight away instead of
+  asking first.  The picker gained a *Choose a local audio file…* button that falls through to the
+  regular audio file dialog (WAV / MP3 / FLAC / MP4 / AT3 / ...).
+* Verified with the new headless picker test (`build\tmp\test_picker.py`): Replace opens the picker
+  window (no message box), Cancel closes it, *Choose a local audio file…* opens the system Open
+  dialog, closing that leaves the editor alive; `--v17test` still reports `RESULT pass=1`.
+
 ## v0.16.3 - 2026-12-19
 
 ### No flash when dialogs close, columns follow header drags

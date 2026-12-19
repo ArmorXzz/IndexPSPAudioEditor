@@ -440,3 +440,20 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
 * 回归：`tests.exe build\data\PSPSND.BIN` OK；`bgm_test.exe PSPBGM.BIN` 70 checks OK；`--v17test` /
   `--snaptest` / `--loudtest` 均 `RESULT pass=1`；`--abtest` 一致。
 
+## 21. 切换页面不再询问、PSPBGM 选曲窗直达（v0.16.4）
+
+* **切换页面不再询问**：`switchTab()` / `openOtherDir()` 不再调用 `v17_confirm_switch()`（原「保存到 mod 文件并继续 /
+  保留内存 / 取消」询问框）；切页时总是把当前页的暂存修改、滚动位置、选中行与应用标记留在内存（`v17_park_tab()`），
+  拍平后离开的页面暂存仍保存在 `g_ps` / `g_bg` 的 `over` 与 `g_applied_*` 中，切回即恢复。同时删除不再使用的
+  `v17_save_current()`、`v17_confirm_switch()`、`g_lastSavePath`、`g_lastSaveBytes`、`g_v17Quiet` 及其前向声明/探测赋值；
+  `--v17test` 的跨页保留断言保持 `RESULT pass=1`。
+* **同目录 `PSPBGM.BIN` 选曲窗直达**：`v17_choose_snd_source()` 去掉询问框（原「是否从 PSPBGM 中选择曲目？」MessageBox），
+  改为：同目录找到 `PSPBGM.BIN` → 直接打开曲目选择窗；窗口加「选择本地音频…」按钮（`kPickIdLocal = 3211`），选择后回到
+  本地音频文件对话框（任意格式，自动转临时 WAV）。选择窗返回值：0=取消/关闭，1=选中 PSPBGM 曲目（`file_wav` 临时 WAV），
+  2=选择本地音频（`file_wav` 置空，调用方改走文件对话框）。i18n 新增 `S_PSPBGM_LOCAL`（三语）。
+* **无头验证**（`build\tmp\test_picker.py`，ctypes 驱动真实 GUI）：打开同目录含 22,953,984 B `PSPBGM.BIN` 的
+  `build\data\PSPSND.BIN`，对 ListView 发 WM_LBUTTONDOWN/UP 选中第 0 行后 PostMessage `WM_COMMAND 1005`（替换 WAV…）：
+  顶层窗口为 `IPSAudioPspBgmPickClass`「从 PSPBGM 选曲」+ 主窗口（无任何 `#32770` 询问框）；发 `3010`（取消）后选择窗消失；
+  再次打开后发 `3211`（选择本地音频…）→ 出现系统「打开」对话框（`#32770`），关闭后主窗口仍存活。
+  截图：`build\tmp\v4_picker.png`（选择窗：曲目列表 + 左下「选择本地音频…」+ 取消/确定）。
+* 回归：`tests.exe build\data\PSPSND.BIN` OK；`bgm_test.exe PSPBGM.BIN` 70 checks / 0 failed；`--v17test` `RESULT pass=1`。

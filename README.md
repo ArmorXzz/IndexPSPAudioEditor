@@ -172,6 +172,15 @@ indexpspaudio other-wav "E:\path\to\vaw\ame.vaw" -o ame.wav
 ```
 The same files can be previewed and decoded from the command line shown above.
 
+### Silent page switches and direct PSPBGM picker (v0.16.4)
+
+- **No prompt when leaving a page**: switching between `PSPSND` / `PSPBGM` / Other always keeps the
+  staged edits in memory; the list, selection and applied state come back when you return, and
+  *Save and export…* is still how edits are written to a mod file.
+- **Sibling `PSPBGM.BIN` picker opens directly**: *Replace WAV…* / *Append WAV…* on a PSPSND file
+  that has a `PSPBGM.BIN` beside it opens the track list right away (no confirmation box).  The
+  picker has a *Choose a local audio file…* button for any other audio file.
+
 ### No flash when dialogs close, columns follow header drags (v0.16.3)
 
 - **Closing a modal window no longer flashes the desktop for a frame**: the loudness-condition,
@@ -197,14 +206,14 @@ The same files can be previewed and decoded from the command line shown above.
   `max_cut` / `max_boost` and the peak ceiling, and is reported like the automatic result
   (`manual +3.00 dB`, stored as `loud_manual` / `loud_manual_db`).
 - **Page switches never lose edits**: each of the three pages parks its own staged edits, list
-  position, selection and applied marks; with pending edits a prompt offers *save to the mod file
-  and continue* / *keep them in memory and continue* / *stay*.  Opening an *Other* folder no longer
-  clears PSPSND/PSPBGM pending edits; *Discard edits* only affects the current page (PSPSND reloads
-  the original file).
+  position, selection and applied marks; staged edits stay in memory when you switch (since
+  v0.16.4 silently, without a prompt).  Opening an *Other* folder no longer clears PSPSND/PSPBGM
+  pending edits; *Discard edits* only affects the current page (PSPSND reloads the original file).
 - **PSPSND import accepts WAV / MP3 / FLAC / MP4(M4A) / OGG / WMA / AIFF / AAC / AT3 / AT9**; non-WAV
   sources are decoded to a temporary WAV under the loading overlay before staging.
 - **Sibling `PSPBGM.BIN` picker**: when a `PSPBGM.BIN` lies next to the opened `PSPSND.BIN`, an
-  import asks whether to pick a track from it (list with name, rate, duration, loop).
+  import opens the track picker directly (name, rate, duration, loop; since v0.16.4 without a
+  confirmation box), with a *Choose a local audio file…* button for any other audio file.
 - **Other page playback fixed** (MP3/FLAC/MP4 decode under the loading overlay, failures reported
   and logged); **all file dialogs remember their last folder** (`dir_open`, `dir_other`,
   `dir_import`, `dir_export`, `dir_save`), and snapshots now also store/restore the *Other* folder,

@@ -119,13 +119,11 @@ void v17_remember_dir(const char* key, const std::wstring& picked);
 void v17_init_dir(OPENFILENAMEW* ofn, const char* key, wchar_t* buf, int n);
 void v17_init_dir(OPENFILENAMEW* ofn, const char* key);
 void v17_park_tab();
-bool v17_save_current(HWND hwnd);
-bool v17_confirm_switch(HWND hwnd);
 std::wstring v17_sibling_pspbgm();
 bool v17_to_wav(HWND hwnd, const std::wstring& picked, const std::wstring& item,
                 std::wstring* out_wav, std::string* err);
-bool pick_pspbgm_track(HWND parent, ipsaudio::Psbgm& bgm, const std::wstring& pspbgm_path,
-                       std::size_t* out_index);
+int pick_pspbgm_track(HWND parent, ipsaudio::Psbgm& bgm, const std::wstring& pspbgm_path,
+                      std::size_t* out_index);
 bool v17_decode_pspbgm_track(HWND hwnd, const std::wstring& pspbgm_path, std::size_t idx,
                              std::wstring* out_wav, std::string* err);
 int v17_choose_snd_source(HWND hwnd, std::wstring* file_wav, std::wstring* desc,
@@ -1359,8 +1357,7 @@ int row_mark(int a, int b) { return g_marks.get(kind_key(), a, b); }
 void switchTab(int tab) {
     if (tab == g_tab) return;
     flushNote();
-    // v0.16.1: switching pages must not silently drop staged edits.
-    if (!v17_confirm_switch(g_hwnd)) return;
+    // v0.16.4: switching pages keeps unsaved edits in memory and never asks.
     doStop();
     // Park the page we are leaving (and remember where it was scrolled to).
     v17_park_tab();
@@ -1683,11 +1680,10 @@ bool openOtherDir(HWND hwnd, const std::wstring& dir) {
         MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_OPENFAIL), MB_ICONERROR);
         return false;
     }
-    // v0.16.1: switching to the Other page must not throw away edits staged on
-    // the PSPSND / PSPBGM pages.  Ask what to do with unsaved changes, park the
-    // page we are leaving (its pending state stays in g_ps / g_bg), then switch.
+    // v0.16.4: switching to the Other page keeps unsaved edits in memory and
+    // never asks: park the page we are leaving (its pending state stays in
+    // g_ps / g_bg), then switch.
     flushNote();
-    if (!v17_confirm_switch(hwnd)) return false;
     doStop();
     PlaySoundW(nullptr, nullptr, 0);
     if (g_kind != KIND_OTHER) v17_park_tab();
@@ -3753,10 +3749,6 @@ bool ends_with_ci(const std::wstring& path, const wchar_t* suffix) {
 // v0.16.1: remembered folders, cross-tab persistence, audio import helpers, PSPBGM picker
 // ---------------------------------------------------------------------------------------
 
-std::wstring g_lastSavePath;
-size_t g_lastSaveBytes = 0;
-bool g_v17Quiet = false;  // true in headless probes: prompts answer "continue"
-
 // Parent directory of a file or folder path ("C:\a\b.wav" -> "C:\a").
 std::wstring v17_dir_of(const std::wstring& path) {
     std::wstring s = path;
@@ -3825,74 +3817,6 @@ void v17_park_tab() {
     }
 }
 
-// Writes the pending container edits to a user-chosen mod file (no message box).
-bool v17_save_current(HWND hwnd) {
-    flushNote();
-    if (g_kind != KIND_BGM && g_kind != KIND_SND) return true;
-    if (applyRateField(hwnd, false) < 0) return false;
-    if (!pendingCount()) return true;
-    const bool bgm = (g_kind == KIND_BGM);
-    wchar_t file[MAX_PATH] = L"";
-    wcscpy(file, bgm ? L"PSPBGM_mod.BIN" : L"PSPSND_mod.BIN");
-    wchar_t dirbuf[MAX_PATH] = L"";
-    OPENFILENAMEW ofn{};
-    ofn.lStructSize = sizeof(ofn);
-    ofn.hwndOwner = hwnd;
-    ofn.lpstrFilter = filter_bin();
-    ofn.lpstrFile = file;
-    ofn.nMaxFile = MAX_PATH;
-    ofn.lpstrDefExt = L"BIN";
-    v17_init_dir(&ofn, "dir_save", dirbuf, MAX_PATH);
-    if (!GetSaveFileNameW(&ofn)) return false;
-    const std::wstring outName(file);
-    PlaySoundW(nullptr, nullptr, 0);
-    std::string err;
-    bool ok = false;
-    size_t bytes = 0;
-    runWithLoading(hwnd, outName, bgm, [&](ipsaudio::ProgressFn prog, void* ctx) {
-        if (bgm) {
-            if (prog) prog(10, ipsaudio::PROG_WRITE, ctx);
-            ok = g_bg.commit(narrow(file), &err);
-            if (prog) prog(100, ipsaudio::PROG_WRITE, ctx);
-            bytes = g_bg.bytes().size();
-        } else {
-            ok = g_ps.commit(narrow(file), &bytes, &err, prog, ctx);
-        }
-    });
-    if (!ok) {
-        MessageBoxW(hwnd, widen(err).c_str(), T(ipsaudio::S_TITLE_APPLYFAIL), MB_ICONERROR);
-        return false;
-    }
-    // Labels and marks belong to the file that was just written.
-    g_notes.save(narrow(file));
-    g_marks.save(narrow(file));
-    g_applied.clear();
-    fillList(ListView_GetTopIndex(g_list), selRow());
-    v17_remember_dir("dir_save", outName);
-    wchar_t st[600];
-    swprintf(st, 600, T(ipsaudio::S_ST_SAVED_FILE), file, bytes);
-    setStatus(st);
-    logf("gui: saved container (%s) %zu bytes", narrow(file).c_str(), bytes);
-    g_lastSavePath = outName;
-    g_lastSaveBytes = bytes;
-    return true;
-}
-
-// Prompt shown when leaving a tab / folder while container edits are still staged:
-//   Yes = save them to a mod file first, No = keep them in memory, Cancel = stay put.
-bool v17_confirm_switch(HWND hwnd) {
-    if (g_v17Quiet) return true;
-    const size_t n = pendingCount();
-    if (!n || g_kind == KIND_OTHER || g_kind == KIND_NONE) return true;
-    wchar_t q[500];
-    swprintf(q, 500, T(ipsaudio::S_SWITCH_ASK), (int)n);
-    const int r = MessageBoxW(hwnd, q, T(ipsaudio::S_TITLE_CONFIRM),
-                              MB_ICONWARNING | MB_YESNOCANCEL);
-    if (r == IDCANCEL) return false;
-    if (r == IDYES) return v17_save_current(hwnd);
-    return true;
-}
-
 // PSPBGM.BIN sitting next to the loaded PSPSND container (the retail layout).
 std::wstring v17_sibling_pspbgm() {
     if (g_kind != KIND_SND || g_ps.path.empty()) return std::wstring();
@@ -3934,11 +3858,13 @@ bool v17_to_wav(HWND hwnd, const std::wstring& picked, const std::wstring& item,
 
 // ---- PSPBGM track picker dialog ---------------------------------------------------------
 struct PspBgmPick {
-    HWND wnd = nullptr, hwList = nullptr, hwOk = nullptr, hwCancel = nullptr;
+    HWND wnd = nullptr, hwList = nullptr, hwOk = nullptr, hwCancel = nullptr, hwLocal = nullptr;
     std::vector<std::size_t> tracks;
     int chosen = -1;
+    int choice = 0;  // 0 = cancelled, 1 = picked a PSPBGM track, 2 = choose a local audio file
     bool done = false;
 };
+const int kPickIdLocal = 3211;
 PspBgmPick* g_pickDlg = nullptr;
 std::wstring g_pickAutoShot;
 const wchar_t* kPickDlgClass = L"IPSAudioPspBgmPickClass";
@@ -3982,13 +3908,23 @@ LRESULT CALLBACK pick_dlg_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
                                                     LVNI_SELECTED);
                     if (r >= 0 && r < (int)st->tracks.size()) {
                         st->chosen = r;
+                        st->choice = 1;
                         st->done = true;
                     }
                 }
                 v16_close_dialog(wnd);
                 return 0;
             }
+            if (id == kPickIdLocal) {
+                if (st) {
+                    st->choice = 2;
+                    st->done = true;
+                }
+                v16_close_dialog(wnd);
+                return 0;
+            }
             if (id == kAbIdCancel) {
+                if (st) st->choice = 0;
                 v16_close_dialog(wnd);
                 return 0;
             }
@@ -4001,6 +3937,7 @@ LRESULT CALLBACK pick_dlg_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
                                                 LVNI_SELECTED);
                 if (r >= 0 && r < (int)st->tracks.size()) {
                     st->chosen = r;
+                    st->choice = 1;
                     st->done = true;
                 }
                 v16_close_dialog(wnd);
@@ -4015,6 +3952,7 @@ LRESULT CALLBACK pick_dlg_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
                     ListView_SetItemState(st->hwList, 0, LVIS_SELECTED | LVIS_FOCUSED,
                                           LVIS_SELECTED | LVIS_FOCUSED);
                     st->chosen = 0;
+                    st->choice = 1;
                     st->done = true;
                     saveShot(wnd, g_pickAutoShot.c_str());
                 }
@@ -4034,15 +3972,16 @@ LRESULT CALLBACK pick_dlg_proc(HWND wnd, UINT msg, WPARAM wp, LPARAM lp) {
     return DefWindowProcW(wnd, msg, wp, lp);
 }
 
-// Modal list of the tracks inside a PSPBGM.BIN; returns the chosen index.
-bool pick_pspbgm_track(HWND parent, ipsaudio::Psbgm& bgm, const std::wstring& pspbgm_path,
-                       std::size_t* out_index) {
+// Modal list of the tracks inside a PSPBGM.BIN.  Returns 0 = cancelled, 1 = track
+// chosen (*out_index), 2 = the user wants to pick a local audio file instead.
+int pick_pspbgm_track(HWND parent, ipsaudio::Psbgm& bgm, const std::wstring& pspbgm_path,
+                      std::size_t* out_index) {
     const int count = (int)bgm.count();
     if (count <= 0) {
         wchar_t e[600];
         swprintf(e, 600, T(ipsaudio::S_PSPBGM_ERR), leaf_name(pspbgm_path).c_str());
         MessageBoxW(parent, e, T(ipsaudio::S_TITLE_OPENFAIL), MB_ICONERROR);
-        return false;
+        return 0;
     }
     ipsaudio::Notes nb;
     nb.load(narrow(pspbgm_path));
@@ -4072,7 +4011,7 @@ bool pick_pspbgm_track(HWND parent, ipsaudio::Psbgm& bgm, const std::wstring& ps
                              wr.right - wr.left, wr.bottom - wr.top, parent, nullptr, inst, nullptr);
     if (!st.wnd) {
         g_pickDlg = nullptr;
-        return false;
+        return 0;
     }
     const int pad = 16;
     const int listH = CH - 16 - 36 - 14 - pad;
@@ -4124,6 +4063,10 @@ bool pick_pspbgm_track(HWND parent, ipsaudio::Psbgm& bgm, const std::wstring& ps
                                   WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW,
                                   CW - pad - 104 - 8 - 104, CH - 16 - 36, 104, 36, st.wnd,
                                   (HMENU)(INT_PTR)kAbIdCancel, inst, nullptr);
+    st.hwLocal = CreateWindowExW(0, L"BUTTON", T(ipsaudio::S_PSPBGM_LOCAL),
+                                 WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, pad,
+                                 CH - 16 - 36, 176, 36, st.wnd, (HMENU)(INT_PTR)kPickIdLocal, inst,
+                                 nullptr);
     ipsaudio::ui_font_apply(st.wnd);
     if (!g_pickAutoShot.empty()) SetTimer(st.wnd, 1, 300, nullptr);
     if (!st.tracks.empty())
@@ -4146,10 +4089,14 @@ bool pick_pspbgm_track(HWND parent, ipsaudio::Psbgm& bgm, const std::wstring& ps
         SetActiveWindow(parent);
         SetForegroundWindow(parent);
     }
+    if (st.choice == 2) {
+        g_pickDlg = nullptr;
+        return 2;
+    }
     const bool ok = st.done && st.chosen >= 0 && st.chosen < (int)st.tracks.size();
-    if (ok) *out_index = st.tracks[(size_t)st.chosen];
+    if (ok && st.choice == 1) *out_index = st.tracks[(size_t)st.chosen];
     g_pickDlg = nullptr;
-    return ok;
+    return (ok && st.choice == 1) ? 1 : 0;
 }
 
 // Decodes one track of a PSPBGM.BIN to a temp WAV for PSPSND import.
@@ -4182,43 +4129,41 @@ bool v17_decode_pspbgm_track(HWND hwnd, const std::wstring& pspbgm_path, std::si
     return true;
 }
 
-// Asks where a PSPSND import comes from: a track of the sibling PSPBGM.BIN (when
-// present) or an audio file picked by the user (WAV, MP3, FLAC, MP4, AT3...).
-// Returns 0 with *file_wav / *desc filled, or 1 when the user cancelled.
+// Chooses where a PSPSND import comes from.  When a PSPBGM.BIN sits next to the
+// loaded PSPSND container the PSPBGM track picker opens directly (its "Choose a
+// local audio file..." button falls through to the file dialog); otherwise the
+// audio file dialog opens.  Returns 0 with *file_wav / *desc filled, or 1 when
+// the user cancelled.
 int v17_choose_snd_source(HWND hwnd, std::wstring* file_wav, std::wstring* desc,
                           std::string* err) {
     const std::wstring sibling = v17_sibling_pspbgm();
     if (!sibling.empty()) {
-        wchar_t q[700];
-        swprintf(q, 700, T(ipsaudio::S_PSPBGM_FOUND), sibling.c_str());
-        const int r = MessageBoxW(hwnd, q, T(ipsaudio::S_TIP),
-                                  MB_ICONQUESTION | MB_YESNOCANCEL);
-        if (r == IDCANCEL) return 1;
-        if (r == IDYES) {
-            ipsaudio::Psbgm bgm;
-            std::string lerr;
-            if (!bgm.load(narrow(sibling), &lerr)) {
-                wchar_t e[700];
-                swprintf(e, 700, T(ipsaudio::S_PSPBGM_ERR), widen(lerr).c_str());
-                MessageBoxW(hwnd, e, T(ipsaudio::S_TITLE_OPENFAIL), MB_ICONERROR);
-                return 1;
-            }
+        ipsaudio::Psbgm bgm;
+        std::string lerr;
+        if (bgm.load(narrow(sibling), &lerr)) {
             std::size_t idx = 0;
-            if (!pick_pspbgm_track(hwnd, bgm, sibling, &idx)) return 1;
-            if (!v17_decode_pspbgm_track(hwnd, sibling, idx, file_wav, err)) {
-                wchar_t e[700];
-                swprintf(e, 700, T(ipsaudio::S_IMPORT_DECODEFAIL),
-                         widen(err->empty() ? std::string("decode failed") : *err).c_str());
-                MessageBoxW(hwnd, e, T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
-                return 1;
+            const int picked = pick_pspbgm_track(hwnd, bgm, sibling, &idx);
+            if (picked == 0) return 1;
+            if (picked == 1) {
+                if (!v17_decode_pspbgm_track(hwnd, sibling, idx, file_wav, err)) {
+                    wchar_t e[700];
+                    swprintf(e, 700, T(ipsaudio::S_IMPORT_DECODEFAIL),
+                             widen(err->empty() ? std::string("decode failed") : *err).c_str());
+                    MessageBoxW(hwnd, e, T(ipsaudio::S_TITLE_REPLACEFAIL), MB_ICONERROR);
+                    return 1;
+                }
+                ipsaudio::Notes nb;
+                nb.load(narrow(sibling));
+                const std::wstring nm = nb.get("bgm", (int)idx, -1);
+                wchar_t d[400];
+                swprintf(d, 400, T(ipsaudio::S_PSPBGM_SRC), (int)idx, nm.c_str());
+                *desc = d;
+                return 0;
             }
-            ipsaudio::Notes nb;
-            nb.load(narrow(sibling));
-            const std::wstring nm = nb.get("bgm", (int)idx, -1);
-            wchar_t d[400];
-            swprintf(d, 400, T(ipsaudio::S_PSPBGM_SRC), (int)idx, nm.c_str());
-            *desc = d;
-            return 0;
+            // picked == 2: the user wants a local audio file -> fall through.
+        } else {
+            logf("gui: sibling PSPBGM.BIN could not be read (%s); opening the file dialog",
+                 lerr.c_str());
         }
     }
     wchar_t file[MAX_PATH] = L"";
@@ -4243,9 +4188,6 @@ int v17_choose_snd_source(HWND hwnd, std::wstring* file_wav, std::wstring* desc,
     }
     return 0;
 }
-
-
-
 
 // PSPSND: stage one replacement (WAV -> mono 16-bit -> original rate -> PS-ADPCM).
 // PSPBGM: stage one complete ATRAC3+ track.
@@ -6174,7 +6116,6 @@ void runV17Probe(HWND hwnd) {
     const bool st = g_ps.stage_wav(seg, idx, narrow(wav), &si, &err, false, 0, nullptr, nullptr, &off, nullptr);
     std::printf("stage snd row0 ok=%d pending=%zu\n", st ? 1 : 0, g_ps.pending());
     if (!st || g_ps.pending() != 1) pass = false;
-    g_v17Quiet = true;
     switchTab(1);
     const size_t pAfterBgm = g_ps.pending();
     switchTab(0);
