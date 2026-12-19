@@ -1,3 +1,19 @@
+## v0.16.5 - 2026-12-19
+
+### Sibling `PSPBGM.BIN` detection removed
+
+* **Every sibling-`PSPBGM.BIN` derived operation is gone.**  Replacing or appending into a PSPSND
+  sample no longer looks for a `PSPBGM.BIN` next to the opened file: the audio file dialog always
+  opens (WAV / MP3 / FLAC / MP4 / AT3 / …; non-WAV sources still decode to a temporary WAV).
+  Removed: `v17_sibling_pspbgm()`, the PSPBGM track-picker dialog (`PspBgmPick` /
+  `pick_dlg_proc` / `pick_pspbgm_track`), `v17_decode_pspbgm_track()` and the sibling branch of
+  `v17_choose_snd_source()`.
+* The related strings (`S_PSPBGM_FOUND … S_PSPBGM_LOCAL`) and the leftover unused
+  `S_SWITCH_ASK` string were dropped from the i18n enum and all three tables.
+* Verified with the updated headless test (`build\tmp\test_picker.py`): Replace opens the system
+  Open dialog directly, no picker and no question box; Cancel leaves the editor alive;
+  `--v17test` still reports `RESULT pass=1`.
+
 ## v0.16.4 - 2026-12-19
 
 ### Silent page switches, picker without a question box

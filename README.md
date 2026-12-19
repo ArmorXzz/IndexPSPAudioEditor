@@ -172,14 +172,20 @@ indexpspaudio other-wav "E:\path\to\vaw\ame.vaw" -o ame.wav
 ```
 The same files can be previewed and decoded from the command line shown above.
 
+### Sibling PSPBGM detection removed (v0.16.5)
+
+- **Import always uses the audio file dialog**: *Replace WAV…* / *Append WAV…* on a PSPSND sample
+  no longer looks for a `PSPBGM.BIN` next to the opened file and no longer opens a track picker;
+  the dialog accepts WAV / MP3 / FLAC / MP4 / AT3 / … and decodes non-WAV sources automatically.
+- The PSPBGM track-picker window, its track-decode helper and the related strings were removed.
+
 ### Silent page switches and direct PSPBGM picker (v0.16.4)
 
 - **No prompt when leaving a page**: switching between `PSPSND` / `PSPBGM` / Other always keeps the
   staged edits in memory; the list, selection and applied state come back when you return, and
   *Save and export…* is still how edits are written to a mod file.
-- **Sibling `PSPBGM.BIN` picker opens directly**: *Replace WAV…* / *Append WAV…* on a PSPSND file
-  that has a `PSPBGM.BIN` beside it opens the track list right away (no confirmation box).  The
-  picker has a *Choose a local audio file…* button for any other audio file.
+- **Sibling `PSPBGM.BIN` picker opened directly** (v0.16.4; removed in v0.16.5): *Replace WAV…* /
+  *Append WAV…* on a PSPSND file with a `PSPBGM.BIN` beside it opened the track list right away.
 
 ### No flash when dialogs close, columns follow header drags (v0.16.3)
 
@@ -211,9 +217,9 @@ The same files can be previewed and decoded from the command line shown above.
   pending edits; *Discard edits* only affects the current page (PSPSND reloads the original file).
 - **PSPSND import accepts WAV / MP3 / FLAC / MP4(M4A) / OGG / WMA / AIFF / AAC / AT3 / AT9**; non-WAV
   sources are decoded to a temporary WAV under the loading overlay before staging.
-- **Sibling `PSPBGM.BIN` picker**: when a `PSPBGM.BIN` lies next to the opened `PSPSND.BIN`, an
-  import opens the track picker directly (name, rate, duration, loop; since v0.16.4 without a
-  confirmation box), with a *Choose a local audio file…* button for any other audio file.
+- **Sibling `PSPBGM.BIN` picker** (v0.16.1–v0.16.4; **removed in v0.16.5**): imports once looked
+  for a `PSPBGM.BIN` next to the opened `PSPSND.BIN` and opened a track picker.  Since v0.16.5 the
+  audio file dialog always opens — no sibling detection and no picker.
 - **Other page playback fixed** (MP3/FLAC/MP4 decode under the loading overlay, failures reported
   and logged); **all file dialogs remember their last folder** (`dir_open`, `dir_other`,
   `dir_import`, `dir_export`, `dir_save`), and snapshots now also store/restore the *Other* folder,

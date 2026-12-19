@@ -377,7 +377,7 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
   结果文本 `手动 +x.xx dB（RMS: a → b dBFS）`，状态后缀 `· 手动 +x.xx dB`，日志同样记录；对话框新增「手动增益（优先于
   自动响度）」复选框与 dB 输入（`kLoudIdManual` / `kLoudIdManualDb`），`--loudtest` 增加 manual 用例，`tests.exe`
   新增 4 组手动增益检查。
-* **跨页保留与切换提示**：`v17_park_tab()` 在切页/打开外部目录/打开容器前把当前页的 `g_kind_* / g_rows_* /
+* **跨页保留与切换提示**（v0.16.5 备注：切页询问在 v0.16.4 已取消，见 §21；下方描述为 v0.16.1 原始实现）：`v17_park_tab()` 在切页/打开外部目录/打开容器前把当前页的 `g_kind_* / g_rows_* /
   g_applied_* / g_top_tab / g_sel_tab` 存好；`v17_confirm_switch()` 在 `pendingCount()>0` 时弹出「保存并继续 / 不保存
   继续 / 取消」（保存走 `v17_save_current()`，与「保存并导出…」同路径）；`switchTab()` 与 `openOtherDir()` 不再
   调用 `closeCurrent()` 清空两个容器的暂存，切回时恢复列表、选中行与应用标记。`doOpen()` 打开容器时：提示统计
@@ -385,9 +385,9 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
   只对当前页生效（PSPSND 重新 `load()` 原文件，sample 循环标记与追加记录回到盘上状态）。
 * **任意音频导入**：导入文件对话框改为 `filter_audio()`（`wav;mp3;flac;mp4;m4a;ogg;wma;aiff;aac;at3;at9`）；
   `v17_to_wav()` 对非 `.wav` 用 `ensureDecoder()` + `Psbgm::decode_file()` 在加载窗内解码成临时 WAV（`ipsaudio_import.wav`），
-  `v17_choose_snd_source()` 统一「同目录 PSPBGM 选曲 / 本地音频」流程；实测 MP4/AAC 48 kHz→22050 与 FLAC 96 kHz→22050
+  `v17_choose_snd_source()` 统一「同目录 PSPBGM 选曲 / 本地音频」流程（v0.16.5 起同目录分支已删除，只剩文件对话框）；实测 MP4/AAC 48 kHz→22050 与 FLAC 96 kHz→22050
   都能成功 stage（`--v17test <PSPSND.BIN> <extra.flac>`：`import used=1 converted=1 frames=... ch=2 staged=1`）。
-* **同目录 PSPBGM 选曲**：`v17_sibling_pspbgm()` 检查 `g_ps.path` 同目录的 `PSPBGM.BIN`；存在时 `v17_choose_snd_source()`
+* **同目录 PSPBGM 选曲**（v0.16.5 已全部移除，见 §22；下方为 v0.16.1 原始实现）：`v17_sibling_pspbgm()` 检查 `g_ps.path` 同目录的 `PSPBGM.BIN`；存在时 `v17_choose_snd_source()`
   弹 `S_PSPBGM_FOUND`（是=选曲 / 否=选音频文件 / 取消）；`pick_pspbgm_track()` 为 660×440 模态窗口（列表：序/名称/采样率/
   时长/循环，双击或确定选曲，取消返回），`v17_decode_pspbgm_track()` 在加载窗内用 `Psbgm::decode_wav()` 解码所选轨到
   临时 WAV（`ipsaudio_bgmsrc.wav`）。
@@ -447,7 +447,7 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
   拍平后离开的页面暂存仍保存在 `g_ps` / `g_bg` 的 `over` 与 `g_applied_*` 中，切回即恢复。同时删除不再使用的
   `v17_save_current()`、`v17_confirm_switch()`、`g_lastSavePath`、`g_lastSaveBytes`、`g_v17Quiet` 及其前向声明/探测赋值；
   `--v17test` 的跨页保留断言保持 `RESULT pass=1`。
-* **同目录 `PSPBGM.BIN` 选曲窗直达**：`v17_choose_snd_source()` 去掉询问框（原「是否从 PSPBGM 中选择曲目？」MessageBox），
+* **同目录 `PSPBGM.BIN` 选曲窗直达**（v0.16.5 已整个移除，见 §22）：`v17_choose_snd_source()` 去掉询问框（原「是否从 PSPBGM 中选择曲目？」MessageBox），
   改为：同目录找到 `PSPBGM.BIN` → 直接打开曲目选择窗；窗口加「选择本地音频…」按钮（`kPickIdLocal = 3211`），选择后回到
   本地音频文件对话框（任意格式，自动转临时 WAV）。选择窗返回值：0=取消/关闭，1=选中 PSPBGM 曲目（`file_wav` 临时 WAV），
   2=选择本地音频（`file_wav` 置空，调用方改走文件对话框）。i18n 新增 `S_PSPBGM_LOCAL`（三语）。
@@ -456,4 +456,21 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
   顶层窗口为 `IPSAudioPspBgmPickClass`「从 PSPBGM 选曲」+ 主窗口（无任何 `#32770` 询问框）；发 `3010`（取消）后选择窗消失；
   再次打开后发 `3211`（选择本地音频…）→ 出现系统「打开」对话框（`#32770`），关闭后主窗口仍存活。
   截图：`build\tmp\v4_picker.png`（选择窗：曲目列表 + 左下「选择本地音频…」+ 取消/确定）。
+* 回归：`tests.exe build\data\PSPSND.BIN` OK；`bgm_test.exe PSPBGM.BIN` 70 checks / 0 failed；`--v17test` `RESULT pass=1`。
+
+## 22. 取消同目录 PSPBGM 检测（v0.16.5）
+
+* 需求：用户要求「取消检测同目录 PSPBGM 的所有衍生操作」——连同 v0.16.4 的「选曲窗直达」一起移除。
+* `src/gui_win32.cpp` 删除：`v17_sibling_pspbgm()`（原来按 `g_ps.path` 同目录找 `PSPBGM.BIN`，L3820 起）；
+  曲目选择窗整段（`PspBgmPick` 结构、`kPickIdLocal`/`g_pickDlg`/`g_pickAutoShot`/`kPickDlgClass`、
+  `pick_dlg_proc()`、`pick_pspbgm_track()`，原 L3859–4100）；`v17_decode_pspbgm_track()`（原 L4103）；
+  以及 `v17_choose_snd_source()` 内的同目录分支（原 L4139–4168）。`v17_choose_snd_source()` 现在只做：
+  打开音频文件对话框（`filter_audio()`，初始目录 `dir_import`）→ 记目录 → `v17_to_wav()` 解码非 WAV → 填 `desc`。
+  调用方 `doReplace()` / `doAppend()` 无需改动（签名不变）。前向声明 `pick_pspbgm_track` /
+  `v17_decode_pspbgm_track` / `v17_sibling_pspbgm` 同步删除；保留 `v17_to_wav()`（任意格式导入）。
+* `src/i18n.hpp/.cpp` 删除枚举项 `S_SWITCH_ASK`（v0.16.4 后已无引用）与 `S_PSPBGM_FOUND`、`S_PSPBGM_PICK`、
+  `S_PSPBGM_COL_IDX/NAME/RATE/DUR/LOOP`、`S_PSPBGM_ERR`、`S_PSPBGM_SRC`、`S_PSPBGM_LOCAL`，三张表各删 11 行（保持枚举与表索引对齐）。
+* 验证（`build\tmp\test_picker.py`，v0.16.5 版）：打开同目录含 `PSPBGM.BIN` 的 `build\data\PSPSND.BIN`，选中第 0 行后
+  PostMessage `WM_COMMAND 1005`（替换 WAV…）：顶层窗口只有主窗口 + 系统「打开」对话框（`#32770`），不存在
+  `IPSAudioPspBgmPickClass` 选曲窗，也无任何提示框；关闭对话框后主窗口存活。
 * 回归：`tests.exe build\data\PSPSND.BIN` OK；`bgm_test.exe PSPBGM.BIN` 70 checks / 0 failed；`--v17test` `RESULT pass=1`。
