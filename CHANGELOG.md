@@ -1,3 +1,22 @@
+## v0.16.2 - 2026-12-19
+
+### Seamless A-B preview loop
+
+* **A-B preview no longer hesitates when it wraps from B back to A.**  The preview player in
+  `audio_out.cpp` is event-driven now (`CALLBACK_EVENT` + `WaitForSingleObject` instead of
+  `CALLBACK_NULL` + `Sleep(5)` polling), uses 10 ms buffers with an 8-buffer queue (previously
+  46 ms buffers at 22 kHz, 4 deep), raises the system timer to 1 ms (`timeBeginPeriod(1)`), and the
+  A-B preview starts at **A** instead of sample 0 (`AudioClip::start_frame`).  The loop wrap stays
+  sample-accurate in the filler, so B->A is seamless.
+* **Measured** with the new `--ablat` probe: a 1.500 s loop gives `mean_wrap_gap 1500.9 ms`
+  (min 1500.3 / max 1501.5, jitter 1.2 ms), effective rate error 0.01 %, largest position-update
+  gap 21.9 ms; a 0.550 s loop gives `550.0 ms` (min 548.9 / max 551.0, jitter 2.1 ms), rate error
+  0.01 %, largest gap 13.0 ms.  No stream gap / underrun shows up.
+* **`--ablat <file> <seg> <idx> <A> <B> [ms]`** headless probe: plays the A-B loop and writes
+  `ablat.txt` with `period_ms`, `wraps`, `mean_wrap_gap`, `min`/`max`, `jitter`, `upd`,
+  `eff_rate`, `rate_err_pct`, `max_pos_gap_ms` and `RESULT pass=`.  `pass=1` for PSPSND 5/1
+  1.522-3.022 s and PSPBGM track 0 0.300-0.850 s.
+
 ## v0.16.1 - 2026-12-19
 
 ### Manual gain for imports, remembered folders, and six usability fixes

@@ -172,6 +172,16 @@ indexpspaudio other-wav "E:\path\to\vaw\ame.vaw" -o ame.wav
 ```
 The same files can be previewed and decoded from the command line shown above.
 
+### Seamless A-B loop preview (v0.16.2)
+
+- **No more hesitation at the B->A wrap**: the preview player was rewritten to be event-driven
+  (`CALLBACK_EVENT` + `WaitForSingleObject`, 10 ms buffers x 8, `timeBeginPeriod(1)`) and starts at
+  A instead of sample 0 (`AudioClip::start_frame`); the loop wrap itself stays sample-accurate.
+  `--ablat` measures a 1.500 s loop at 1500.9 ms mean (jitter 1.2 ms, rate error 0.01 %) and a
+  0.550 s loop at 550.0 ms (jitter 2.1 ms).
+- **`--ablat <file> <seg> <idx> <A> <B> [ms]`** headless probe writes `ablat.txt` (`wraps`,
+  `mean_wrap_gap`, `min`/`max`, `jitter`, `eff_rate`, `max_pos_gap_ms`, `RESULT pass=`).
+
 ### Manual gain, page prompts, any-format import and folder memory (v0.16.1)
 
 - **Manual gain**: tick *Manual gain (overrides automatic matching)* in *Loudness condition…* and

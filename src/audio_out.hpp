@@ -17,6 +17,9 @@ struct AudioClip {
     size_t loop_begin = 0;  // frame index, inclusive
     size_t loop_end = 0;    // frame index, exclusive
     bool loop = false;
+    // v0.16.2: first frame to play (default 0).  The A-B preview starts at A so
+    // the loop is heard immediately instead of after the intro.
+    size_t start_frame = 0;
 };
 
 // Starts playback, replacing anything that was already playing.  Returns false with a

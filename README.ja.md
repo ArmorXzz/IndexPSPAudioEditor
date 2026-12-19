@@ -154,6 +154,15 @@ indexpspaudio other-wav "E:\path\to\vaw\ame.vaw" -o ame.wav
 ```
 同じファイルは上記のコマンドラインからも試聴・書き出しできます。
 
+### A-B 試聴のシームレスループ（v0.16.2）
+
+* **A-B 試聴の B→A に遅延なし**：試聴プレーヤーをイベント駆動（`CALLBACK_EVENT` +
+  `WaitForSingleObject`、10 ms × 8 バッファ、`timeBeginPeriod(1)`）に変更し、サンプル 0 ではなく A から
+  再生を開始（`AudioClip::start_frame`）。折り返しはサンプル単位のままです。`--ablat` の実測は 1.500 s ループで
+  平均 1500.9 ms（ジッタ 1.2 ms、レート誤差 0.01 %）、0.550 s ループで平均 550.0 ms（ジッタ 2.1 ms）。
+* **`--ablat <ファイル> <セグ> <インデックス> <A> <B> [ms]`** ヘッドレス計測。`ablat.txt` に `wraps`、
+  `mean_wrap_gap`、`min/max`、`jitter`、`eff_rate`、`max_pos_gap_ms`、`RESULT pass=` を出力。
+
 ### 手動ゲイン・ページ切替の保持・任意形式インポートとフォルダ記憶（v0.16.1）
 
 * **手動ゲイン**：「ラウドネス条件…」で「手動ゲイン（自動一致より優先）」を有効にして dB を入力すると、そのゲインで

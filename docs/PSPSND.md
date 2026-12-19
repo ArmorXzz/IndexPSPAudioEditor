@@ -402,3 +402,20 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
 * 验证：`tests.exe build\data\PSPSND.BIN` OK（真实文件）；`bgm_test.exe PSPBGM.BIN` 70 checks OK；`--v17test` 输出
   `RESULT pass=1`（跨页保留、外部格式往返、快照目录字段 `dirs=1 other_dir=1`）；`--loudtest`/`--snaptest`/`--playtest`
   均 pass；`--playtest <外部格式目录>` `RESULT pass=1`。
+
+## 19. A-B 试听低延迟（v0.16.2）
+
+* **问题**：A-B 循环试听在 B 点跳回 A 点时听感延迟明显。`fill()` 本身一直按样本精确回绕，延迟来自播放层：
+  旧 `audio_out.cpp` 用 `CALLBACK_NULL` + 5 ms 轮询 `Sleep(5)` 补缓冲，22 kHz 下每块 1024 帧（46 ms）× 4 块，
+  且 `ab_start_preview()` 从样本 0 起播（A 点不靠近开头时先放前奏），也没有 1 ms 定时精度。
+* **修复**：`audio_out.cpp` 改为事件驱动（`waveOutOpen` 带 `CALLBACK_EVENT`、每播放器一个事件、`WaitForSingleObject(ev,4)`），
+  缓冲改为 10 ms/块（`rate/100`，钳 256..2048）× 8 块，`ao_play` 时 `timeBeginPeriod(1)` / 停止时 `timeEndPeriod(1)`；
+  `AudioClip` 新增 `start_frame`，`ab_start_preview()` 在有循环时 `clip.start_frame = wa`，试听从 A 开始。
+* **无头测量**：新增 `--ablat <file> <seg> <idx> <A> <B> [ms]`（`runAbLatProbe`，写 `ablat.txt`）：播放 A-B 循环，
+  每 1 ms 读 `ao_position()` 统计回绕间隔与位置更新间隔、有效速率：
+  * PSPSND 5/1（1.522–3.022 s，1.500 s 循环）：`period_ms=1499.7 wraps=3 mean_wrap_gap=1500.9 min=1500.3 max=1501.5
+    jitter=1.2 eff_rate=22047.7 (+0.01 %) max_pos_gap_ms=21.9 RESULT pass=1`。
+  * PSPBGM 0（0.300–0.850 s，0.550 s 循环）：`period_ms=550.0 wraps=10 mean_wrap_gap=550.0 min=548.9 max=551.0
+    jitter=2.1 eff_rate=44106.6 (+0.01 %) max_pos_gap_ms=13.0 RESULT pass=1`。
+* 回归：`tests.exe build\data\PSPSND.BIN` OK；`bgm_test.exe PSPBGM.BIN` 70 checks OK；`--v17test` / `--snaptest` /
+  `--loudtest` 均 `RESULT pass=1`；`--abtest` 循环值与输入一致。

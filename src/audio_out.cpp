@@ -22,11 +22,15 @@ namespace {
 
 #ifdef _WIN32
 
-constexpr int kBuffers = 4;
-// Chosen per clip in ao_play(): about 20 ms per buffer, so a 96 kHz clip does
-// not starve the device the way a fixed 1024-frame buffer would.
-size_t g_buf_frames = 1024;
+// v0.16.2: 8 x 10 ms buffers give a short queue (the device stays fed while the
+// worker still refills within a few ms of each buffer completing), which keeps
+// the B->A wrap tight and the start/stop latency low.
+constexpr int kBuffers = 8;
+// Chosen per clip in ao_play(): about 10 ms per buffer (256..2048 frames).
+size_t g_buf_frames = 441;
 constexpr size_t kNoSeek = static_cast<size_t>(-1);
+HANDLE g_ev = nullptr;        // waveOut completion event (CALLBACK_EVENT)
+bool g_timer_active = false;  // timeBeginPeriod(1) is in effect
 
 std::mutex g_mutex;
 std::thread g_thread;
@@ -52,6 +56,7 @@ struct Player {
     WAVEHDR hdr[kBuffers] = {};
     std::vector<int16_t> buf[kBuffers];
     size_t pos = 0;  // next frame to copy
+    HANDLE ev = nullptr;  // completion event (also passed to waveOutOpen)
 };
 
 // Advances a position by `count` frames, wrapping inside the loop range.
@@ -187,7 +192,14 @@ void worker(Player* pp) {
             idle = false;
         }
         if (idle) break;
-        Sleep(5);
+        // Woken by waveOut when a buffer finishes (WOM_DONE); the timeout is
+        // only a safety net, so the next buffer is queued without a 5 ms poll
+        // delay and the device never runs dry.
+        if (p.ev) {
+            WaitForSingleObject(p.ev, 4);
+        } else {
+            Sleep(4);
+        }
     }
 
     waveOutReset(p.dev);
@@ -205,6 +217,14 @@ void stop_locked() {
     if (g_thread.joinable()) {
         g_running.store(false);
         g_thread.join();
+    }
+    if (g_ev) {
+        CloseHandle(g_ev);
+        g_ev = nullptr;
+    }
+    if (g_timer_active) {
+        timeEndPeriod(1);
+        g_timer_active = false;
     }
     g_playing.store(false);
 }
@@ -231,11 +251,13 @@ bool ao_play(const AudioClip& clip, std::string* err) {
     g_loop_begin = g_loop ? clip.loop_begin : 0;
     g_loop_end = g_loop ? (clip.loop_end > g_frames ? g_frames : clip.loop_end) : g_frames;
     if (g_loop_end <= g_loop_begin) g_loop = false;
-    g_buf_frames = (size_t)g_sample_rate / 50;
-    if (g_buf_frames < 1024) g_buf_frames = 1024;
-    if (g_buf_frames > 8192) g_buf_frames = 8192;
+    g_buf_frames = (size_t)g_sample_rate / 100;  // ~10 ms per buffer
+    if (g_buf_frames < 256) g_buf_frames = 256;
+    if (g_buf_frames > 2048) g_buf_frames = 2048;
     g_rate.store(g_sample_rate);
-    g_play_pos.store(0);
+    const size_t start = clip.start_frame < g_frames ? clip.start_frame
+                                                     : (g_loop ? g_loop_begin : 0);
+    g_play_pos.store(start);
     g_seek.store(kNoSeek);
     g_transport.store(0);
 
@@ -248,9 +270,17 @@ bool ao_play(const AudioClip& clip, std::string* err) {
     fmt.nAvgBytesPerSec = g_sample_rate * fmt.nBlockAlign;
 
     Player* p = new Player();
-    MMRESULT r = waveOutOpen(&p->dev, WAVE_MAPPER, &fmt, 0, 0, CALLBACK_NULL);
+    p->pos = start;
+    p->ev = CreateEventW(nullptr, FALSE, FALSE, nullptr);
+    timeBeginPeriod(1);
+    g_timer_active = true;
+    MMRESULT r = waveOutOpen(&p->dev, WAVE_MAPPER, &fmt, (DWORD_PTR)p->ev, 0,
+                             p->ev ? CALLBACK_EVENT : CALLBACK_NULL);
     if (r != MMSYSERR_NOERROR) {
+        if (p->ev) CloseHandle(p->ev);
         delete p;
+        timeEndPeriod(1);
+        g_timer_active = false;
         if (err) *err = "cannot open the audio output device (waveOutOpen " +
                         std::to_string((int)r) + ")";
         return false;

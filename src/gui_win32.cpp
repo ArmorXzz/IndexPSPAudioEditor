@@ -30,6 +30,7 @@
 #include <cmath>
 #include <cstdlib>
 #include <cstdio>
+#include <chrono>
 #include <cstring>
 #include <functional>
 #include <map>
@@ -156,6 +157,8 @@ ipsaudio::LoudnessCond g_loud;
 std::wstring g_loudLastItem, g_loudLastText;
 std::wstring g_loudAutoShot, g_snapAutoShot, g_playTestBmp;
 std::wstring g_v17TestExtra;   // optional extra audio file for --v17test
+std::wstring abLatFile, abLatA, abLatB;  // --ablat: loop latency probe
+int abLatSeg = -1, abLatIdx = -1, abLatMs = 5000;
 std::map<int, int> g_snd_base_last;
 void snd_capture_base();
 void meter_reset();
@@ -3064,6 +3067,9 @@ void ab_start_preview(AbState* st) {
         clip.loop = true;
         clip.loop_begin = wa;
         clip.loop_end = wb;
+        // v0.16.2: start at A, not at 0: the preview is a loop preview, so the
+        // first audible cycle is A..B and the B->A wrap happens right away.
+        clip.start_frame = wa;
     }
     std::string err;
     if (!ipsaudio::ao_play(clip, &err)) {
@@ -5955,6 +5961,160 @@ void runPlayProbe(HWND hwnd) {
     std::printf("RESULT pass=%d\n", pass ? 1 : 0);
 }
 
+// Headless probe for the A-B loop preview latency: plays the chosen SND sample
+// or BGM track with the loop [A,B) starting at A and samples ao_position() every
+// millisecond.  It reports the cadence of the B->A wraps, the effective playback
+// rate (below the clip rate means the device starved) and the largest gap
+// between position updates (a stalled queue shows up here).
+void runAbLatProbe(HWND hwnd) {
+    const std::wstring probe = widen(exeDir()) + L"\\ablat.txt";
+    _wfreopen(probe.c_str(), L"w", stdout);
+    std::vector<int16_t> wave;
+    uint32_t rate = 0;
+    uint16_t channels = 1;
+    size_t n = 0;
+    if (g_kind == KIND_SND) {
+        const Sample* sp = g_ps.find(abLatSeg, abLatIdx);
+        if (!sp) {
+            std::printf("ablat: seg %d #%d not found\n", abLatSeg, abLatIdx);
+            return;
+        }
+        rate = snd_eff_rate(*sp);
+        std::vector<uint8_t> frames = g_ps.staged(sp->seg, sp->index)
+                                          ? g_ps.over[{sp->seg, sp->index}]
+                                          : g_ps.frames(*sp);
+        wave = Pspsnd::decode(frames.data(), frames.size());
+        channels = 1;
+        n = wave.size();
+    } else if (g_kind == KIND_BGM) {
+        const ipsaudio::BgmTrack* t = g_bg.track(abLatSeg);
+        if (!t) {
+            std::printf("ablat: track %d not found\n", abLatSeg);
+            return;
+        }
+        const ipsaudio::Psbgm::Decoder dec = ensureDecoder(hwnd, false);
+        if (!dec.ok()) {
+            std::printf("ablat: no decoder\n");
+            return;
+        }
+        const std::wstring wav = scratch_path(L"ipsaudio_ablat.wav");
+        std::string derr;
+        if (!g_bg.decode_wav(abLatSeg, dec, narrow(wav), &derr)) {
+            std::printf("ablat: decode failed: %s\n", derr.c_str());
+            return;
+        }
+        ipsaudio::AudioClip tmp;
+        std::string lerr;
+        if (!load_wav16(wav, &tmp, &lerr) || tmp.channels == 0 || tmp.pcm.empty()) {
+            std::printf("ablat: wav load failed: %s\n", lerr.c_str());
+            return;
+        }
+        wave = tmp.pcm;
+        rate = tmp.rate;
+        channels = tmp.channels;
+        n = tmp.frames ? tmp.frames : tmp.pcm.size() / tmp.channels;
+        DeleteFileW(wav.c_str());
+    } else {
+        std::printf("ablat: not a container\n");
+        return;
+    }
+    if (n == 0 || wave.empty()) {
+        std::printf("ablat: empty audio\n");
+        return;
+    }
+    std::uint32_t sa = 0, sb = 0;
+    if (!parse_span(abLatA.c_str(), rate, &sa) || !parse_span(abLatB.c_str(), rate, &sb) ||
+        sb <= sa) {
+        std::printf("ablat: bad A/B\n");
+        return;
+    }
+    size_t wa = sa, wb = sb;
+    if (wb > n) wb = n;
+    if (wa >= wb) {
+        std::printf("ablat: loop outside the clip\n");
+        return;
+    }
+    const size_t period = wb - wa;
+    const double period_ms = 1000.0 * (double)period / (double)rate;
+    ipsaudio::AudioClip clip;
+    clip.pcm = wave;
+    clip.rate = rate;
+    clip.channels = channels;
+    clip.frames = n;
+    clip.loop = true;
+    clip.loop_begin = wa;
+    clip.loop_end = wb;
+    clip.start_frame = wa;
+    std::string err;
+    if (!ipsaudio::ao_play(clip, &err)) {
+        std::printf("ablat: ao_play failed: %s\n", err.c_str());
+        return;
+    }
+    const auto t_start = std::chrono::steady_clock::now();
+    const auto ms_since_start = [&]() {
+        return std::chrono::duration<double, std::milli>(
+                   std::chrono::steady_clock::now() - t_start)
+            .count();
+    };
+    size_t prev = (size_t)ipsaudio::ao_position();
+    size_t wraps = 0, upd_n = 0;
+    double last_wrap_t = 0.0, max_gap_ms = 0.0;
+    double sum_wrap_gap = 0.0, min_wrap_gap = 1e9, max_wrap_gap = 0.0;
+    size_t wrap_gap_n = 0;
+    double first_t = -1.0, last_t = 0.0, sum_adv = 0.0;
+    double prev_t = 0.0;
+    while (ms_since_start() < (double)abLatMs) {
+        Sleep(1);
+        const size_t pos = (size_t)ipsaudio::ao_position();
+        if (pos == prev) continue;
+        const double now_t = ms_since_start();
+        const double gap = now_t - prev_t;
+        const bool had_first = first_t >= 0.0;
+        if (had_first && gap > max_gap_ms) max_gap_ms = gap;
+        const double adv = (pos >= prev) ? (double)(pos - prev)
+                                         : (double)(wb - prev) + (double)(pos - wa);
+        if (!had_first) {
+            first_t = now_t;
+        } else {
+            sum_adv += adv;
+            last_t = now_t;
+            upd_n++;
+        }
+        if (pos < prev) {
+            if (wraps > 0) {
+                const double d = now_t - last_wrap_t;
+                sum_wrap_gap += d;
+                if (d < min_wrap_gap) min_wrap_gap = d;
+                if (d > max_wrap_gap) max_wrap_gap = d;
+                wrap_gap_n++;
+            }
+            last_wrap_t = now_t;
+            wraps++;
+        }
+        prev_t = now_t;
+        prev = pos;
+    }
+    const bool playing = ipsaudio::ao_playing();
+    ipsaudio::ao_stop();
+    // Frames counted between the first and the last position update divided by
+    // the elapsed time: the effective playback rate.  Any hole in the stream
+    // shows up as a lower effective rate and as a larger max update gap.
+    const double eff_rate = (last_t > first_t) ? sum_adv * 1000.0 / (last_t - first_t) : 0.0;
+    const double rate_err_pct = rate > 0 ? 100.0 * (eff_rate - (double)rate) / (double)rate
+                                         : 100.0;
+    const double mean_gap = wrap_gap_n ? sum_wrap_gap / (double)wrap_gap_n : 0.0;
+    const double jitter = wrap_gap_n ? max_wrap_gap - min_wrap_gap : 0.0;
+    const bool pass = playing && wraps >= 2 && std::fabs(rate_err_pct) < 1.5 &&
+                      max_gap_ms < 60.0 && jitter < 50.0;
+    std::printf("ablat kind=%d ch=%u rate=%u loop=[%zu,%zu] period_ms=%.1f ms=%d wraps=%zu "
+                "mean_wrap_gap=%.1f min=%.1f max=%.1f jitter=%.1f upd=%zu "
+                "eff_rate=%.1f rate_err_pct=%.2f max_pos_gap_ms=%.1f RESULT pass=%d\n",
+                (int)g_kind, (unsigned)channels, rate, wa, wb, period_ms, abLatMs, wraps,
+                mean_gap, wrap_gap_n ? min_wrap_gap : 0.0, max_wrap_gap, jitter, upd_n,
+                eff_rate, rate_err_pct, max_gap_ms, pass ? 1 : 0);
+    (void)hwnd;
+}
+
 // Headless self-test for the v0.16.1 fixes: cross-tab persistence, Other-page
 // round trip, remembered folders in the snapshot JSON.
 void runV17Probe(HWND hwnd) {
@@ -7378,6 +7538,15 @@ bool askLoopTest = false;
     }
     if (args.size() >= 4 && args[1] == L"--loudshot") { g_loudAutoShot = args[3]; openPath = args[2]; }
     if (args.size() >= 4 && args[1] == L"--snapshot") { g_snapAutoShot = args[3]; openPath = args[2]; }
+    if (args.size() >= 7 && args[1] == L"--ablat") {
+        abLatFile = args[2];
+        abLatSeg = _wtoi(args[3].c_str());
+        abLatIdx = _wtoi(args[4].c_str());
+        abLatA = args[5];
+        abLatB = args[6];
+        if (args.size() >= 8) abLatMs = _wtoi(args[7].c_str());
+        openPath = args[2];
+    }
     if (!sndTestFile.empty() && sndTestSeg >= 0 && sndTestIdx >= 0) {
         // Headless check of the PSPSND preview path, including the 0x06/0x03 loop
         // markers.  Frames are decoded, wrapped in an AudioClip and handed to the
@@ -7674,6 +7843,11 @@ bool askLoopTest = false;
     }
     if (!playTestFile.empty()) {
         runPlayProbe(hwnd);
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (!abLatFile.empty()) {
+        runAbLatProbe(hwnd);
         DestroyWindow(hwnd);
         return 0;
     }

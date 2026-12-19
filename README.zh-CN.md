@@ -138,6 +138,15 @@ indexpspaudio other-wav "E:\路径\vaw\ame.vaw" -o ame.wav
 ```
 同样的文件也可以用上面的命令行参数试听与导出。
 
+### A-B 试听无缝循环（v0.16.2）
+
+* **A-B 试听 B→A 不再有延迟**：试听播放引擎改为事件驱动（`CALLBACK_EVENT` + `WaitForSingleObject`，
+  10 ms 小块 × 8 缓冲，`timeBeginPeriod(1)`），并从 A 点起播而不是从 0 起播（`AudioClip::start_frame`）；
+  回绕本身仍按样本精确拼接。`--ablat` 实测 1.500 s 循环均值 1500.9 ms（抖动 1.2 ms，速率误差 0.01 %）、
+  0.550 s 循环均值 550.0 ms（抖动 2.1 ms）。
+* **`--ablat <文件> <段> <序号> <A> <B> [毫秒]`** 无头延迟探针，写 `ablat.txt`（`wraps`、`mean_wrap_gap`、
+  `min/max`、`jitter`、`eff_rate`、`max_pos_gap_ms`、`RESULT pass=`）。
+
 ### 手动增益、跨页保留与导入改进（v0.16.1）
 
 * **响度手动增益**：在「响度条件…」窗口勾选「手动增益（优先于自动响度）」并填写 dB 值，导入音频即按该增益处理
