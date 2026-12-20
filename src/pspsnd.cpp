@@ -464,6 +464,37 @@ std::vector<int16_t> Pspsnd::decode(const uint8_t* raw, size_t n) {
     return out;
 }
 
+std::vector<int16_t> Pspsnd::decode_all(const uint8_t* raw, size_t n) {
+    std::vector<int16_t> out;
+    if (n < 16) return out;
+    out.reserve((n / 16) * 28);
+    int hist1 = 0, hist2 = 0;
+    for (size_t p = 0; p + 15 < n; p += 16) {
+        if (raw[p + 1] == 0x07) break;  // terminator frame: never decoded
+        uint8_t head = raw[p];
+        int sh = head & 0x0F;
+        int filt = (head >> 4) & 0x0F;
+        if (filt > 4) filt = 0;
+        int c1 = kCoef[filt][0], c2 = kCoef[filt][1];
+        for (size_t i = p + 2; i < p + 16; ++i) {
+            uint8_t byte = raw[i];
+            for (int half = 0; half < 2; ++half) {
+                int nib = half == 0 ? (byte & 0x0F) : ((byte >> 4) & 0x0F);
+                int s = nib << 12;
+                if (s & 0x8000) s -= 0x10000;
+                s >>= sh;
+                s += (hist1 * c1 + hist2 * c2) >> 6;
+                if (s > 32767) s = 32767;
+                if (s < -32768) s = -32768;
+                hist2 = hist1;
+                hist1 = s;
+                out.push_back((int16_t)s);
+            }
+        }
+    }
+    return out;
+}
+
 void Pspsnd::scan_loop(const uint8_t* raw, size_t n, Sample* sample) {
     sample->has_loop = false;
     sample->loop_start_frame = 0;

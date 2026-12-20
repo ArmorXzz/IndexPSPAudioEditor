@@ -189,6 +189,10 @@ void gain_clear();
 void gain_forget(int a, int b);
 void gain_apply_all(HWND hwnd);
 int gain_selected();
+ipsaudio::LoudnessCond gain_effective(const GainItem& it);
+// v0.17.1: rebuilds the re-gain source of an import restored from a snapshot.
+void gain_track_restored(Kind kind, int a, int b, bool appended, const std::wstring& item,
+                         const uint8_t* audio, size_t len, uint32_t snd_rate);
 Psbgm::Decoder ensureEmbeddedDecoder();
 
 // The note currently shown in the edit box, so a selection change knows what to
@@ -5169,6 +5173,13 @@ int snd_base_last(int seg) {
     return it == g_snd_base_last.end() ? -1 : it->second;
 }
 
+// v0.17.1: finds the tracked gain item of one staged row (PSPSND key or PSPBGM index).
+const GainItem* gain_find_item(Kind kind, int a, int b) {
+    for (const auto& it : g_gain_items)
+        if (it.kind == kind && it.a == a && it.b == b) return &it;
+    return nullptr;
+}
+
 struct SnapStats {
     int staged = 0;
     int snd_staged = 0;
@@ -5242,6 +5253,18 @@ std::string v16_snapshot_json(SnapStats* stats, const std::wstring& display_name
             e.set("loop_ef", Value::number(sp->loop_end_frame));
             ++st.appended;
         }
+        if (const GainItem* gi = gain_find_item(KIND_SND, kv.first.first, kv.first.second)) {
+            Value g = Value::object();
+            g.set("on", Value::boolean(gi->gain_on));
+            g.set("man", Value::boolean(gi->man_on));
+            g.set("man_db", Value::number(gi->man_db));
+            g.set("item", Value::string(ipsaudio::wide_to_utf8(gi->item)));
+            std::string sb;
+            if (v16_read_file(gi->src, &sb) && !sb.empty())
+                g.set("src", Value::string(ipsaudio::json::b64_encode(
+                                   std::vector<uint8_t>(sb.begin(), sb.end()))));
+            e.set("gain", g);
+        }
         snd_over.push(e);
     }
     snd.set("over", snd_over);
@@ -5254,6 +5277,18 @@ std::string v16_snapshot_json(SnapStats* stats, const std::wstring& display_name
         Value e = Value::object();
         e.set("index", Value::number(kv.first));
         e.set("data", Value::string(ipsaudio::json::b64_encode(kv.second)));
+        if (const GainItem* gi = gain_find_item(KIND_BGM, kv.first, -1)) {
+            Value g = Value::object();
+            g.set("on", Value::boolean(gi->gain_on));
+            g.set("man", Value::boolean(gi->man_on));
+            g.set("man_db", Value::number(gi->man_db));
+            g.set("item", Value::string(ipsaudio::wide_to_utf8(gi->item)));
+            std::string sb;
+            if (v16_read_file(gi->src, &sb) && !sb.empty())
+                g.set("src", Value::string(ipsaudio::json::b64_encode(
+                                   std::vector<uint8_t>(sb.begin(), sb.end()))));
+            e.set("gain", g);
+        }
         bgm_over.push(e);
     }
     bgm.set("over", bgm_over);
@@ -5465,6 +5500,15 @@ bool v16_snapshot_restore(const std::string& text, int* staged_out, std::wstring
     }
 
     int staged = 0;
+    // v0.17.1: per-row gain state + pre-gain source saved with each staged entry.
+    struct GainRestore {
+        bool have = false, on = false, man = false;
+        double man_db = 0.0;
+        std::wstring item;
+        std::string src;
+    };
+    std::map<std::pair<int, int>, GainRestore> snd_gains;
+    std::map<int, GainRestore> bgm_gains;
     // ---- PSPSND staged edits ----
     if (kind == KIND_SND) {
         g_ps.clear_pending();
@@ -5498,6 +5542,18 @@ bool v16_snapshot_restore(const std::string& text, int* staged_out, std::wstring
                     if (const Value* rv = e.find("rate"); rv && rv->is_number() && rv->as_number() > 0.0)
                         g_ps.over_rate[key] = (uint32_t)rv->as_int(0);
                     if (e.flag("rate_only", false)) g_ps.rate_only.insert(key);
+                    if (const Value* gv = e.find("gain"); gv && gv->is_object()) {
+                        GainRestore gr;
+                        gr.have = true;
+                        gr.on = gv->flag("on", false);
+                        gr.man = gv->flag("man", false);
+                        gr.man_db = gv->num("man_db", 0.0);
+                        gr.item = widen(gv->str("item"));
+                        std::vector<uint8_t> sb;
+                        if (ipsaudio::json::b64_decode(gv->str("src"), &sb))
+                            gr.src.assign(sb.begin(), sb.end());
+                        snd_gains[key] = gr;
+                    }
                     if (!e.flag("appended", false)) {
                         // An over entry restored on a *base* sample must not pretend to be an
                         // appended sample: drop any record the side-map still holds for it.
@@ -5511,6 +5567,7 @@ bool v16_snapshot_restore(const std::string& text, int* staged_out, std::wstring
         g_applied_snd = g_applied;
     }
     // ---- PSPBGM staged edits (ascending index; index == tracks_.size() appends) ----
+    const int bgm_base = (int)g_bg.count();
     if (kind == KIND_BGM) {
         g_bg.clear_pending();
         if (const Value* bg = root.find("bgm"); bg && bg->is_object()) {
@@ -5526,6 +5583,18 @@ bool v16_snapshot_restore(const std::string& text, int* staged_out, std::wstring
                     if (idx < 0 || !ipsaudio::json::b64_decode(e.str("data"), &image)) continue;
                     std::string merr;
                     if (g_bg.restore_staged(idx, image, &merr)) ++staged;
+                    if (const Value* gv = e.find("gain"); gv && gv->is_object()) {
+                        GainRestore gr;
+                        gr.have = true;
+                        gr.on = gv->flag("on", false);
+                        gr.man = gv->flag("man", false);
+                        gr.man_db = gv->num("man_db", 0.0);
+                        gr.item = widen(gv->str("item"));
+                        std::vector<uint8_t> sb;
+                        if (ipsaudio::json::b64_decode(gv->str("src"), &sb))
+                            gr.src.assign(sb.begin(), sb.end());
+                        bgm_gains[idx] = gr;
+                    }
                 }
             }
         }
@@ -5563,6 +5632,57 @@ bool v16_snapshot_restore(const std::string& text, int* staged_out, std::wstring
     layout(g_hwnd);
     fillList(g_top_tab[g_tab], g_sel_tab[g_tab]);
     meter_reset();
+    // v0.17.1: rebuild the re-gain source of every restored staged row so its gain can still
+    // be adjusted by hand after a snapshot restore.  The restored audio is the reference
+    // level; the shared automatic condition restored from the snapshot counts as applied.
+    if (staged > 0 && kind == KIND_SND) {
+        std::vector<std::pair<int, int>> keys;
+        for (const auto& kv : g_ps.over) keys.push_back(kv.first);
+        std::sort(keys.begin(), keys.end());
+        for (const auto& k : keys) {
+            const auto it = g_ps.over.find(k);
+            const Sample* sp = g_ps.find(k.first, k.second);
+            if (it == g_ps.over.end() || it->second.empty() || !sp) continue;
+            const bool appended = (int)sp->index > snd_base_last(sp->seg);
+            gain_track_restored(KIND_SND, k.first, k.second, appended, edit_row_label(k),
+                                it->second.data(), it->second.size(), snd_eff_rate(*sp));
+        }
+    } else if (staged > 0 && kind == KIND_BGM) {
+        std::vector<std::pair<int, std::vector<uint8_t>>> imgs = g_bg.staged_images();
+        std::sort(imgs.begin(), imgs.end(),
+                  [](const std::pair<int, std::vector<uint8_t>>& x,
+                     const std::pair<int, std::vector<uint8_t>>& y) { return x.first < y.first; });
+        for (const auto& im : imgs) {
+            const bool appended = im.first >= bgm_base;
+            gain_track_restored(KIND_BGM, im.first, -1, appended,
+                                edit_row_label(std::make_pair(im.first, -1)), im.second.data(),
+                                im.second.size(), 0);
+        }
+    }
+    // v0.17.1: put back the per-row gain state and the original pre-gain source saved in the
+    // snapshot, so a restored row keeps its manual gain and absolute re-gain semantics.  The
+    // decoded restored audio above is only the fallback for snapshots saved before v0.17.1.
+    for (auto& it : g_gain_items) {
+        const GainRestore* gr = nullptr;
+        if (it.kind == KIND_SND) {
+            const auto gi = snd_gains.find({it.a, it.b});
+            if (gi != snd_gains.end() && gi->second.have) gr = &gi->second;
+        } else if (it.kind == KIND_BGM) {
+            const auto gi = bgm_gains.find(it.a);
+            if (gi != bgm_gains.end() && gi->second.have) gr = &gi->second;
+        }
+        if (!gr) continue;
+        if (!gr->src.empty() && !v16_write_file(it.src, gr->src)) {
+            logf("gain: cannot write restored source %ls", it.src.c_str());
+            continue;
+        }
+        if (!gr->item.empty()) it.item = gr->item;
+        it.man_on = gr->man;
+        it.man_db = gr->man_db;
+        it.gain_on = gr->on;
+        const ipsaudio::LoudnessCond eff = gain_effective(it);
+        it.cond = gr->on ? eff : ipsaudio::LoudnessCond();
+    }
     if (staged_out) *staged_out = staged;
     logf("snapshot: restored %s kind=%d staged=%d notes=%zu marks=%zu", path.c_str(), kind, staged,
          g_notes.size(), g_marks.size());
@@ -6069,6 +6189,57 @@ ipsaudio::LoudnessCond gain_effective(const GainItem& it) {
         c.enabled = g_loud.enabled && gain_scope_on(it.kind, it.appended);
     }
     return c;
+}
+
+// v0.17.1: rebuilds a tracked import from audio restored out of a snapshot, so the restored
+// row keeps a re-gain source and its manual gain stays adjustable.  PSPSND audio is decoded
+// from the staged VAG frames; PSPBGM restored images are decoded with the ATRAC3+ decoder.
+// The restored audio is the reference level: the shared automatic condition is considered
+// already applied (so pressing OK without a change does not re-render), while a manual gain
+// or a later automatic-condition change re-renders from this source.
+void gain_track_restored(Kind kind, int a, int b, bool appended, const std::wstring& item,
+                         const uint8_t* audio, size_t len, uint32_t snd_rate) {
+    if (!audio || !len) return;
+    gain_forget(a, b);
+    std::wstring dir;
+    gain_src_dir(&dir);
+    wchar_t name[64];
+    swprintf(name, 64, L"g%03d.wav", g_gain_seq++);
+    const std::wstring dst = dir + L"\\" + name;
+    if (kind == KIND_SND) {
+        const std::vector<int16_t> pcm = ipsaudio::Pspsnd::decode_all(audio, len);
+        const std::vector<uint8_t> wb =
+            pcm.empty() || snd_rate == 0 ? std::vector<uint8_t>()
+                                         : ipsaudio::Pspsnd::wav_bytes(pcm, snd_rate);
+        if (wb.empty() || !v16_write_file(dst, std::string((const char*)wb.data(), wb.size()))) {
+            logf("gain: cannot rebuild restored PSPSND source %ls", dst.c_str());
+            return;
+        }
+    } else {
+        const ipsaudio::Psbgm::Decoder dec = ensureDecoder(g_hwnd, false);
+        if (!dec.ok()) {
+            logf("gain: no decoder for restored PSPBGM track %d", a);
+            return;
+        }
+        std::string derr;
+        if (!g_bg.decode_wav(a, dec, narrow(dst), &derr)) {
+            logf("gain: cannot decode restored PSPBGM track %d: %s", a, derr.c_str());
+            return;
+        }
+    }
+    GainItem it;
+    it.kind = kind;
+    it.a = a;
+    it.b = b;
+    it.appended = appended;
+    it.item = item;
+    it.src = dst;
+    const ipsaudio::LoudnessCond eff = gain_effective(it);
+    it.gain_on = eff.enabled;
+    it.cond = eff.enabled ? eff : ipsaudio::LoudnessCond();
+    g_gain_items.push_back(it);
+    logf("gain: restored tracked %ls (kind=%d, %d/%d, appended=%d, gain_on=%d)", item.c_str(),
+         (int)kind, a, b, (int)appended, (int)it.gain_on);
 }
 
 // Re-renders every tracked import whose effective gain changed (the shared automatic
@@ -7683,6 +7854,192 @@ void runGainProbe(HWND hwnd, const std::wstring& bgm_path, const std::wstring& b
     std::printf("RESULT pass=%d fail=%d\n", pass, fail);
 }
 
+// v0.17.1: a staged audio sample restored from a snapshot keeps a re-gain source, so its
+// gain can still be adjusted by hand exactly like a freshly imported row.
+void runRestProbe(HWND hwnd, const std::wstring& bgm_path) {
+    const std::wstring probe = widen(exeDir()) + L"\\resttest.txt";
+    _wfreopen(probe.c_str(), L"w", stdout);
+    int pass = 0, fail = 0;
+    auto check = [&](const char* name, bool ok) {
+        std::printf("%s: %s\n", ok ? "PASS" : "FAIL", name);
+        if (ok) ++pass; else ++fail;
+    };
+    auto iabs = [](int v) { return v < 0 ? -v : v; };
+    if (g_kind != KIND_SND || g_rows.empty()) {
+        std::printf("resttest: needs a PSPSND container\n");
+        return;
+    }
+    const std::wstring wav = widen(exeDir()) + L"\\_resttest.wav";
+    if (!v16_write_test_wav(wav, 8000.0, 0.8, 22050)) {
+        std::printf("resttest: cannot write test wav\n");
+        return;
+    }
+    auto audio_of = [&](int seg, int idx) -> std::vector<uint8_t> {
+        const auto it = g_ps.over.find({seg, idx});
+        return it == g_ps.over.end() ? std::vector<uint8_t>() : it->second;
+    };
+    auto log_has = [&](const std::wstring& needle) {
+        std::string t;
+        if (!v16_read_file(widen(log_path()), &t)) return false;
+        return widen(t).find(needle) != std::wstring::npos;
+    };
+    const int seg0 = g_rows[0].first, idx0 = g_rows[0].second;
+    selectRow(0);
+    updateEditors(true);
+    // --- PSPSND: one row with a manual gain, one row with automatic matching ---
+    g_loud = ipsaudio::LoudnessCond();
+    g_autoImportPath = wav;
+    doReplace(hwnd);
+    check("snd replace staged", !audio_of(seg0, idx0).empty());
+    g_gain_items.back().man_on = true;
+    g_gain_items.back().man_db = -8.0;
+    gain_apply_all(hwnd);
+    g_autoImportPath = wav;
+    doAppend(hwnd);
+    const int app_idx = (int)g_ps.section(seg0).samples.back().index;
+    std::string rerr;
+    g_ps.set_sample_loop(seg0, idx0, 5, 25, &rerr);
+    g_ps.set_sample_loop(seg0, app_idx, 3, 40, &rerr);
+    const double rms_man0 = gain_probe_rms_db(audio_of(seg0, idx0));
+    const double rms_auto0 = gain_probe_rms_db(audio_of(seg0, app_idx));
+    std::printf("  before snapshot: manual row=%.2f auto row=%.2f\n", rms_man0, rms_auto0);
+    SnapStats ss;
+    const std::string json = v16_snapshot_json(&ss, L"_resttest");
+    check("snapshot carries both staged rows", ss.snd_staged == 2 && ss.appended == 1);
+    check("snapshot saves gain state and source",
+          json.find("\"gain\"") != std::string::npos && json.find("\"src\"") != std::string::npos);
+    // Drop pending edits and all tracking: as if the session had been restarted.
+    g_ps.clear_pending();
+    g_applied.clear();
+    gain_clear();
+    g_loud = ipsaudio::LoudnessCond();
+    fillList();
+    int staged = 0;
+    std::wstring rerr2;
+    const bool rok = v16_snapshot_restore(json, &staged, &rerr2);
+    check("snapshot restore ok", rok && staged == 2);
+    bool tr0 = false, tr1 = false;
+    for (const auto& it : g_gain_items) {
+        if (it.kind != KIND_SND) continue;
+        if (it.a == seg0 && it.b == idx0 && !it.appended) tr0 = true;
+        if (it.a == seg0 && it.b == app_idx && it.appended) tr1 = true;
+    }
+    check("restored rows are tracked again", tr0 && tr1);
+    selectRow(0);
+    updateEditors(true);
+    const int gi = gain_selected();
+    check("restored selected row resolves as a gain target",
+          gi >= 0 && gi < (int)g_gain_items.size() && g_gain_items[gi].b == idx0);
+    check("restored row keeps its manual gain state",
+          gi >= 0 && g_gain_items[gi].man_on && std::fabs(g_gain_items[gi].man_db + 8.0) <= 0.01);
+    {
+        bool auto_ok = false;
+        for (const auto& it : g_gain_items)
+            if (it.kind == KIND_SND && it.a == seg0 && it.b == app_idx && it.appended)
+                auto_ok = it.gain_on && !it.man_on && std::fabs(it.cond.target_db + 18.0) <= 0.01;
+        check("restored auto row keeps its automatic state", auto_ok);
+    }
+    const double r0 = gain_probe_rms_db(audio_of(seg0, idx0));
+    const double a0 = gain_probe_rms_db(audio_of(seg0, app_idx));
+    std::printf("  after restore: manual row=%.2f auto row=%.2f\n", r0, a0);
+    check("restore keeps the audio levels",
+          std::fabs(r0 - rms_man0) <= 0.5 && std::fabs(a0 - rms_auto0) <= 0.5);
+    // The restored row's manual gain is adjustable again: -8 -> -12 on row0 only.
+    g_gain_items[gi].man_on = true;
+    g_gain_items[gi].man_db = -12.0;
+    gain_apply_all(hwnd);
+    const double r1 = gain_probe_rms_db(audio_of(seg0, idx0));
+    const double a1 = gain_probe_rms_db(audio_of(seg0, app_idx));
+    std::printf("  after manual -12 on restored row: row=%.2f other=%.2f\n", r1, a1);
+    check("restored row manual gain re-applies", std::fabs(r1 - (r0 - 4.0)) <= 0.8);
+    check("restored auto row unaffected by the manual change", std::fabs(a1 - a0) <= 0.2);
+    {
+        const EffLoop el = snd_eff_loop(*g_ps.find(seg0, idx0));
+        check("restored manual row keeps loop markers", el.has && el.sf == 5 && el.ef == 25);
+        const EffLoop el2 = snd_eff_loop(*g_ps.find(seg0, app_idx));
+        check("restored appended row keeps loop markers", el2.has && el2.sf == 3 && el2.ef == 40);
+    }
+    check("log records restored manual re-gain",
+          log_has(L"重新应用增益：") && log_has(L"手动增益 -12.00 dB（优先于自动响度）"));
+    // An automatic condition change still re-renders only the automatic restored row.
+    g_loud.target_db = -24.0;
+    gain_apply_all(hwnd);
+    const double r2 = gain_probe_rms_db(audio_of(seg0, idx0));
+    const double a2 = gain_probe_rms_db(audio_of(seg0, app_idx));
+    std::printf("  after auto -24: manual row=%.2f auto row=%.2f\n", r2, a2);
+    check("restored manual row survives an automatic change", std::fabs(r2 - (r0 - 4.0)) <= 0.8);
+    check("restored automatic row follows the automatic change", std::fabs(a2 + 24.0) <= 2.0);
+    // --- PSPBGM: same for a restored replacement track ---
+    if (!bgm_path.empty()) {
+        std::string lerr;
+        if (v16_load_audio_path(narrow(bgm_path), &lerr)) {
+            selectRow(0);
+            updateEditors(true);
+            g_loud = ipsaudio::LoudnessCond();
+            g_autoImportPath = wav;
+            doReplace(hwnd);
+            g_gain_items.back().man_on = true;
+            g_gain_items.back().man_db = -8.0;
+            gain_apply_all(hwnd);
+            const ipsaudio::BgmTrack* b0 = g_bg.track(0);
+            const std::uint32_t tot0 = b0 ? b0->total_samples : 0u;
+            const bool loop0 = b0 && b0->has_smpl;
+            const std::uint32_t ls0 = loop0 ? b0->music_loop_start() : 0u;
+            const std::uint32_t le0 = loop0 ? b0->music_loop_end() : 0u;
+            const std::vector<uint8_t> img0 = g_bg.track_image(0);
+            SnapStats ss2;
+            const std::string json2 = v16_snapshot_json(&ss2, L"_resttest_bgm");
+            check("bgm snapshot carries the restored track", ss2.bgm_staged == 1);
+            g_bg.clear_pending();
+            g_applied.clear();
+            gain_clear();
+            g_loud = ipsaudio::LoudnessCond();
+            fillList();
+            int staged2 = 0;
+            std::wstring rerr3;
+            const bool rok2 = v16_snapshot_restore(json2, &staged2, &rerr3);
+            check("bgm snapshot restore ok", rok2 && staged2 == 1);
+            bool trb = false;
+            for (const auto& it : g_gain_items)
+                if (it.kind == KIND_BGM && it.a == 0 && !it.appended) trb = true;
+            check("restored bgm row is tracked again", trb && !g_gain_items.empty());
+            selectRow(0);
+            updateEditors(true);
+            const int gib = gain_selected();
+            check("restored bgm row resolves as a gain target", gib >= 0);
+            check("restored bgm row keeps its manual gain state",
+                  gib >= 0 && g_gain_items[gib].man_on &&
+                      std::fabs(g_gain_items[gib].man_db + 8.0) <= 0.01);
+            const std::vector<uint8_t> img1 = g_bg.track_image(0);
+            check("bgm restore keeps the staged image", img1 == img0);
+            if (gib >= 0) {
+                g_gain_items[gib].man_on = true;
+                g_gain_items[gib].man_db = -14.0;
+                gain_apply_all(hwnd);
+            }
+            const ipsaudio::BgmTrack* b2 = g_bg.track(0);
+            const std::uint32_t tot2 = b2 ? b2->total_samples : 0u;
+            const bool loop2 = b2 && b2->has_smpl;
+            const std::uint32_t ls2 = loop2 ? b2->music_loop_start() : 0u;
+            const std::uint32_t le2 = loop2 ? b2->music_loop_end() : 0u;
+            const std::vector<uint8_t> img2 = g_bg.track_image(0);
+            std::printf("  bgm restored manual -14: total=%u loop=%u..%u bytes=%zu->%zu\n", tot2,
+                        ls2, le2, img1.size(), img2.size());
+            check("restored bgm manual gain changes bytes", img2 != img1);
+            check("restored bgm manual gain keeps length",
+                  tot0 > 0 && iabs((int)tot2 - (int)tot0) <= 4096);
+            check("restored bgm manual gain keeps loop markers",
+                  loop2 && iabs((int)ls2 - (int)ls0) <= 64 && iabs((int)le2 - (int)le0) <= 64);
+        } else {
+            check("bgm container opens", false);
+        }
+    }
+    gain_clear();
+    DeleteFileW(wav.c_str());
+    g_loud = ipsaudio::LoudnessCond();
+    std::printf("RESULT pass=%d fail=%d\n", pass, fail);
+}
+
 HWND makeButton(HWND hwnd, int id, const wchar_t* text) {
     return CreateWindowExW(0, L"BUTTON", text,
                            WS_CHILD | WS_VISIBLE | WS_TABSTOP | BS_OWNERDRAW, 0, 0, 0, 0, hwnd,
@@ -8653,6 +9010,7 @@ int WINAPI wWinMain(HINSTANCE inst, HINSTANCE, PWSTR, int show) {
     std::wstring loadShotPath;
     std::wstring loudTestFile, snapTestFile, playTestFile, v17TestFile, editTestFile;
     std::wstring gainTestSnd, gainTestBgm, gainTestReplace, gainTestAppend;
+    std::wstring restTestSnd, restTestBgm;
     int abTestSeg = -1, abTestIdx = -1;
     bool fontcheck = false;
     bool uiProbe = false;
@@ -8708,6 +9066,12 @@ bool askLoopTest = false;
         if (args.size() >= 6) gainTestAppend = args[5];
         g_autoConfirm = true;
         g_autoSavePath = widen(exeDir()) + L"\\_gaintest_out.bin";
+    }
+    if (args.size() >= 3 && args[1] == L"--resttest") {
+        g_autoConfirm = true;
+        restTestSnd = args[2];
+        openPath = args[2];
+        if (args.size() >= 4) restTestBgm = args[3];
     }
     if (args.size() >= 3 && args[1] == L"--v17test") { v17TestFile = args[2]; openPath = args[2]; if (args.size() >= 4) g_v17TestExtra = args[3]; }
     if (args.size() >= 3 && args[1] == L"--playtest") {
@@ -9007,6 +9371,11 @@ bool askLoopTest = false;
     }
     if (!gainTestSnd.empty()) {
         runGainProbe(hwnd, gainTestBgm, gainTestReplace, gainTestAppend);
+        DestroyWindow(hwnd);
+        return 0;
+    }
+    if (!restTestSnd.empty()) {
+        runRestProbe(hwnd, restTestBgm);
         DestroyWindow(hwnd);
         return 0;
     }

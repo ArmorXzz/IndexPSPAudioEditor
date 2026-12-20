@@ -571,3 +571,28 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
   只重算非手动行、关闭自动保留手动增益、BGM 替换 / 追加非 WAV 及再调增益保持时长与循环、日志记录）；
   `--edittest` 21、`tests.exe`、`bgm_test.exe`（70）、`--loudtest / --snaptest / --v17test / --playtest`
   全过；`docs/img/loudness_*.png` 已按新界面重截。
+
+## 26. 恢复快照后仍可手动调节增益（v0.17.1）
+
+* **原因**：`v16_snapshot_restore()` 先 `gain_clear()`，恢复暂存条目后只做 `gain_track_restored()`（把恢复音频
+  解码写进 `gain_src\` 作为源），没有保存/恢复每行的 `man_on` / `man_db`；而且源是「已加过增益的恢复音频」，
+  再次手动调增益只能叠加（相对已渲染音频的 delta）。旧版本快照没有 `gain` 信息，无法还原原始源。
+* **快照格式**：`snd.over[]` 与 `bgm.over[]` 每个条目新增 `gain` 对象：`{on, man, man_db, item, src}`，其中
+  `on` / `man` / `man_db` / `item` 为该行增益状态与条目名，`src` 为加增益前的源 WAV（base64）。
+  生成见 `gain_find_item()` + `v16_snapshot_json()`。
+* **恢复流程**：`v16_snapshot_restore()` 用 `struct GainRestore` 收集每个条目的 `gain` 信息
+  （`snd_gains` / `bgm_gains`）；跟踪循环（`gain_track_restored()`）之后，按条目覆盖保存的 `src`
+  （`v16_write_file(it.src, gr->src)`）、`item`、`man_on` / `man_db` / `gain_on` 与 `cond`
+  （`it.cond = gr->on ? gain_effective(it) : LoudnessCond()`）。旧快照无 `gain` 时保留「解码恢复音频作源、
+  无手动增益」的兼容路径。
+* **语义**：恢复后与刚导入一致——手动增益按源文件绝对电平重算（如源 −15.26 dBFS + 手动 −12 dB → −27.27 dBFS），
+  自动行跟随自动条件变化、手动行不受影响，循环标记与时长保持；`gain_selected()` 可命中恢复行，对话框
+  自动启用「手动增益（仅对选中条目）」并显示条目名。
+* **验证**：`--resttest <PSPSND.BIN> <PSPBGM.BIN>` → 25 项全 PASS（`build\resttest.txt`）：
+  `snapshot saves gain state and source`、`restored row keeps its manual gain state`、
+  `restored auto row keeps its automatic state`、`restored row manual gain re-applies`（r0 −23.27 → −27.27，
+  另一行保持 −17.99）、`restored manual row survives an automatic change`、`restored automatic row follows the
+  automatic change`、`restored manual row keeps loop markers`、`restored bgm row keeps its manual gain state`、
+  `restored bgm manual gain changes bytes`、`restored bgm manual gain keeps length`（total 35280）与
+  `keeps loop markers`（1960..35279）；回归 `--gaintest` 32、`--edittest` 21、`tests.exe`、`bgm_test.exe`（70）、
+  `--loudtest / --snaptest / --v17test / --playtest` 全过。

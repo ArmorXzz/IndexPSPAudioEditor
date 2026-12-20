@@ -205,11 +205,34 @@ The same files can be previewed and decoded from the command line shown above.
 - Replace and Append both work; PSPBGM keeps the track length and loop points, PSPSND keeps its sample
   rate and loop markers without adding or removing samples, and rows that were never imported are left
   alone.  Each re-render appends a `重新应用增益` edit record carrying the previous condition.
-- *Discard edits*, the per-row revert, opening another file and snapshot restore forget the tracked
-  imports (so a later gain change cannot re-stage discarded audio); audio restored from a snapshot has
-  no kept source and is not re-gained.
+- *Discard edits*, the per-row revert and opening another file forget the tracked imports (so a
+  later gain change cannot re-stage discarded audio).  Since v0.17.1 a snapshot restore re-tracks
+  the restored audio and saves each row's gain state and pre-gain source, so restored rows can be
+  re-gained as well (see the v0.17.1 section).
 - **Verified**: new probe `--gaintest` (22 checks, `build\gaintest.txt`); real-file `tests.exe`,
   `bgm_test.exe` (70 checks) and the `--edittest / --loudtest / --snaptest / --v17test / --playtest`
+  regressions pass.
+
+### Restored snapshots keep their manual gain (v0.17.1)
+
+- **Snapshot restore no longer loses manual gain.**  Restoring a snapshot re-tracks the staged
+  rows as gain targets again, so *Loudness condition…* enables *Manual gain (selected row only)*
+  for a restored row and re-renders it on OK — previously the restored row was not an imported
+  item and the manual controls stayed disabled.
+- **Snapshots save the gain state and the pre-gain source.**  Each staged row in a snapshot now
+  stores `gain: {on, man, man_db, item, src}` (`src` is the source WAV before gain, base64).
+  After a restore the row behaves exactly like a freshly imported one: its manual gain is
+  restored and is the absolute gain relative to the source (e.g. source −15.26 dBFS, manual
+  −12 dB → −27.27 dBFS), its automatic state is restored (an automatic row follows later
+  automatic changes, a manual row is left untouched), and the loop markers / length are kept.
+  Snapshots saved before v0.17.1 (no `gain` field) fall back to the decoded restored audio as
+  the source and start without a manual gain.
+- **Verified**: new probe `--resttest <PSPSND.BIN> <PSPBGM.BIN>` — 25 checks all PASS
+  (`build\resttest.txt`): snapshot carries gain state + source, restored manual/auto state,
+  manual −12 re-applies from the source (−23.27 → −27.27 dBFS) while the other row stays −17.99,
+  automatic −24 re-renders only the automatic row, loop markers kept, BGM restore keeps total
+  35280 / loop 1960..35279 and changes bytes on manual −14; `--gaintest` 32, `--edittest` 21,
+  `tests.exe`, `bgm_test.exe` 70 checks and `--loudtest / --snaptest / --v17test / --playtest`
   regressions pass.
 
 ### Per-row manual gain and any-format PSPBGM imports (v0.17.0)

@@ -139,6 +139,10 @@ public:
 
     // PS-ADPCM
     static std::vector<int16_t> decode(const uint8_t* raw, size_t n);
+    // v0.17.1: decodes every frame of a staged VAG buffer, loop markers (0x06/0x03) included
+    // and stopping only at the 0x07 terminator.  Used to rebuild the re-gain source of audio
+    // restored from a snapshot so its frame count (and loop points / length) stay intact.
+    static std::vector<int16_t> decode_all(const uint8_t* raw, size_t n);
     static std::vector<uint8_t> encode(const std::vector<int16_t>& pcm, int filt = 4, int shiftv = 8);
     // Per-frame search over the 5 prediction filters and 13 shift values: picks the
     // combination with the lowest reconstruction error for that frame.  Same output
