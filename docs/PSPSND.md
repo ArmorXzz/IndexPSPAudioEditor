@@ -543,3 +543,31 @@ v0.14.0 之前，「采样率」下拉/输入框只影响**替换 WAV / 追加 W
   关闭恢复源电平、再开启自动、追加条目 -12→-6 不增样本且循环保持、放弃修改清除跟踪且不再暂存、PSPBGM 替换后
   -12 保持 total=35280 与循环 1960..35279、日志含 `重新应用增益`）；`tests.exe` / `bgm_test.exe`（70）/ `--edittest`
   （21 项）/ `--loudtest / --snaptest / --v17test / --playtest` 全过。
+
+## 25. 按条目手动增益与 PSPBGM 任意格式（v0.17.0）
+
+* **手动增益按条目**：`GainItem` 新增 `man_on` / `man_db`。`loudness_apply()` 语义不变，但由
+  `gain_effective(it)` 为每条已导入条目生成生效条件：`c = g_loud`（`manual` 清零）；若 `it.man_on`
+  → `c.manual = true; c.manual_db = it.man_db; c.enabled = true`，否则
+  `c.enabled = g_loud.enabled && gain_scope_on(it.kind, it.appended)`。`g_loud.manual` 不再被导入 /
+  重算使用（`loud_load_prefs()` 与 `v16_loud_from_json()` 读入后清零）。
+* **对话框**：`openLoudnessDialog()` 打开时用 `gain_selected()`（当前选中行匹配 `GainItem`）确定目标
+  条目 `st.gain_item`；手动增益控件只在目标存在时启用，标签显示 `手动增益目标：<条目>` 或
+  `（未选中已导入条目）`；OK 把手动值存入 `st.gain_man_on/gain_man_db` 并清零 `g_loud.manual`，关闭后
+  写回目标 `GainItem`，调用方再 `gain_apply_all()`——逐条按 `gain_effective()` 与上次生效条件比较，
+  只重算变化的那一行。
+* **自动条件全局**：修改目标值 / 允许范围 / 最大提升 / 最大衰减 / 峰值上限 / 应用范围 后，无手动增益的
+  条目按新条件重算；带手动增益的条目不跟着变（除非清掉勾选）。关闭自动响度时手动增益仍生效，仍受
+  峰值上限约束。
+* **PSPBGM 任意格式**：PSPBGM 页的 `doReplace` / `doAppend` 对非 WAV 源统一走 `v17_to_wav()`（解码器
+  `ensureDecoder` → `decode_file`）；`ensureEmbeddedDecoder()` 优先于外部 `at3tool` / `ffmpeg`，且
+  `doOpen` / `v16_load_audio_path` 加载 PSPBGM 时都走内嵌解码器。替换用
+  `replace_from_wav(..., 旧轨音乐循环点, old_total)` 缩放循环点，追加用 `append_track()`；两者成功后
+  `gain_track()` 记录来源并保留解码后的 WAV 副本（临时文件随后删除）。
+* **记录 / 文案**：替换 / 追加条目名带源格式（`MP3→WAV` 等）；`edit_loud_choice()` 对手动增益仍输出
+  「手动增益 ±x dB（优先于自动响度）」；响度窗口提示文案按条目语义改写；i18n 新增 `S_LOUD_MANUAL_TARGET`
+  与 `S_LOUD_MANUAL_NONE`。
+* **验证**：`--gaintest <PSND> <PBGM> <mp3> <mp4>` → 49 项全 PASS（逐行手动增益只影响选中行、自动条件
+  只重算非手动行、关闭自动保留手动增益、BGM 替换 / 追加非 WAV 及再调增益保持时长与循环、日志记录）；
+  `--edittest` 21、`tests.exe`、`bgm_test.exe`（70）、`--loudtest / --snaptest / --v17test / --playtest`
+  全过；`docs/img/loudness_*.png` 已按新界面重截。

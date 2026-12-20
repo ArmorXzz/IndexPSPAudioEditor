@@ -205,7 +205,7 @@ const wchar_t* kZh[] = {
     L"已调节 %+.2f dB（%ls：%.2f → %.2f dBFS；峰值：%.2f → %.2f dBFS）",
     L"（受峰值上限 %.2f dBFS 限制）",
     L"%ls（%ls）",
-    L"响度在导入音频时按 16-bit 源音频测量并施加增益：PSPSND 在重采样前、PSPBGM 在 ATRAC3+ 编码前。勾选“手动增益”时直接使用该增益（优先于自动响度），仍受峰值上限限制；否则增益不超过目标值与峰值上限的限制。",
+    L"自动响度匹配按“应用范围”在导入 WAV 时生效（PSPSND 重采样前、PSPBGM ATRAC3+ 编码前）；停用后原文件按 0 dBFS 导入。手动增益只对所选条目生效：每条已导入音频各自独立，可随时再次调整，优先于自动响度并仍受峰值上限限制，自动响度关闭时也生效。确定后只重新渲染受影响的已导入条目。",
     L"参数无效：%ls",
     L"恢复默认",
     L"响度 %+.2f dB",
@@ -237,7 +237,7 @@ const wchar_t* kZh[] = {
     L"快照操作失败：%ls",
     L"%ls · %ls · %ls · %zu 项修改",
     L"快照 %ls",
-    L"手动增益（优先于自动响度）",
+    L"手动增益（仅对选中条目）",
     L"增益（dB）",
     L"手动增益 %+.2f dB（%ls：%.2f → %.2f dBFS）",
     L"手动 %+.2f dB",
@@ -247,6 +247,9 @@ const wchar_t* kZh[] = {
     L"正在重新应用增益…",
     L"已按新响度重新生成 %d 个已导入条目",
     L"重新应用增益失败：%ls",
+    L"追加音频…",
+    L"目标：%ls",
+    L"（未选中已导入条）",
 };
 
 const wchar_t* kEn[] = {
@@ -440,7 +443,7 @@ const wchar_t* kEn[] = {
     L"Adjusted %+.2f dB (%ls: %.2f -> %.2f dBFS; peak: %.2f -> %.2f dBFS)",
     L" (limited by the %.2f dBFS ceiling)",
     L"%ls (%ls)",
-    L"Loudness is measured on the 16-bit source audio and gain is applied before resampling (PSPSND) or ATRAC3+ encoding (PSPBGM). With the manual gain option ticked that gain is used directly (overrides automatic matching) and is still limited by the peak ceiling; otherwise the boost is capped by the target and the peak ceiling.",
+    L"Automatic matching applies on WAV import inside the checked scopes (before resampling for PSPSND, before ATRAC3+ encoding for PSPBGM); with the switch off, source files import at 0 dBFS. Manual gain applies to the selected imported row only: every imported audio keeps its own manual gain, adjustable at any time, overrides automatic matching, is still limited by the peak ceiling, and stays active when automatic matching is off. OK re-renders only the imported rows affected.",
     L"Invalid value: %ls",
     L"Reset defaults",
     L"loudness %+.2f dB",
@@ -472,7 +475,7 @@ const wchar_t* kEn[] = {
     L"Snapshot failed: %ls",
     L"%ls · %ls · %ls · %zu edits",
     L"snapshot %ls",
-    L"Manual gain (overrides automatic matching)",
+    L"Manual gain (selected row only)",
     L"Gain (dB)",
     L"Manual gain %+.2f dB (%ls: %.2f → %.2f dBFS)",
     L"manual %+.2f dB",
@@ -482,6 +485,9 @@ const wchar_t* kEn[] = {
     L"Re-applying gain…",
     L"Re-rendered %d imported item(s) with the new loudness condition",
     L"Re-applying gain failed: %ls",
+    L"Append audio…",
+    L"Target: %ls",
+    L"(no imported row)",
 };
 
 const wchar_t* kJa[] = {
@@ -675,7 +681,7 @@ const wchar_t* kJa[] = {
     L"調整 %+.2f dB（%ls：%.2f → %.2f dBFS、ピーク：%.2f → %.2f dBFS）",
     L"（ピーク上限 %.2f dBFS により制限）",
     L"%ls（%ls）",
-    L"ラウドネスは 16-bit の元音声で測定し、PSPSND はリサンプリング前、PSPBGM は ATRAC3+ エンコード前にゲインを適用します。「手動ゲイン」を有効にするとそのゲインを直接使用し（自動ラウドネスより優先）、ピーク上限で制限されます。無効時はブーストが目標値とピーク上限で制限されます。",
+    L"自動ラウドネスは「適用範囲」に従い WAV 取り込み時に適用されます（PSPSND はリサンプリング前、PSPBGM は ATRAC3+ エンコード前）。オフの場合は元ファイルを 0 dBFS で取り込みます。手動ゲインは選択中の取り込み済み行のみに適用され、音声ごとに独立して保持され、いつでも再調整でき、自動ラウドネスより優先され、ピーク上限で制限され、自動ラウドネスがオフでも有効です。OK で影響を受ける取り込み済み行だけを再生成します。",
     L"無効な値：%ls",
     L"既定値に戻す",
     L"ラウドネス %+.2f dB",
@@ -707,7 +713,7 @@ const wchar_t* kJa[] = {
     L"スナップショット操作に失敗：%ls",
     L"%ls · %ls · %ls · 変更 %zu 件",
     L"スナップショット %ls",
-    L"手動ゲイン（自動一致より優先）",
+    L"手動ゲイン（選択行のみ）",
     L"ゲイン（dB）",
     L"手動ゲイン %+.2f dB（%ls：%.2f → %.2f dBFS）",
     L"手動 %+.2f dB",
@@ -717,6 +723,9 @@ const wchar_t* kJa[] = {
     L"ゲインを再適用中…",
     L"新しいラウドネス条件で取り込み済み %d 件を再生成しました",
     L"ゲインの再適用に失敗：%ls",
+    L"音声を追加…",
+    L"対象：%ls",
+    L"（取り込み済み行なし）",
 };
 
 static_assert(sizeof(kZh) / sizeof(kZh[0]) == S_COUNT, "zh table size");

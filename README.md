@@ -51,7 +51,9 @@ Single `.exe`, no runtime dependencies.
   target (`-18 dBFS` default), tolerance (`±1 dB`), max boost (`+12 dB`), max cut (`-24 dB`),
   optional peak ceiling (`-1 dBFS`), and four scope switches (PSPSND replace / append, PSPBGM
   replace / append). The gain is measured on the 16-bit source before resampling / ATRAC3+ encoding;
-  the last measurement is shown in the dialog, appended to the status line and written to the log
+  the last measurement is shown in the dialog, appended to the status line and written to the log.
+  Since v0.17.0 manual gain is per selected imported row (each row keeps its own) and PSPBGM
+  replace / append accept any decodable audio format (MP3, MP4, FLAC, OGG, …)
 - **Level meter**: the transport card shows *Peak* and *RMS* bars (green / yellow / red, -60…0 dBFS)
   with dBFS readouts while playing; after playback stops the bars fall back to `—`
 - **Snapshots**: *Snapshot…* saves the whole in-memory working state (open file, page/selection,
@@ -198,7 +200,8 @@ The same files can be previewed and decoded from the command line shown above.
   PSPBGM pages keeps the original source WAV under `gain_src\gNNN.wav` next to the executable.  When
   you change the loudness condition in *Loudness condition…* and press OK, every affected imported item
   is re-rendered with the new condition: manual gain = source level + that gain, loudness off = back to
-  the source level, loudness on again = automatic matching again.
+  the source level, loudness on again = automatic matching again.  Since v0.17.0 the manual gain is
+  per imported row and the automatic condition re-renders only rows without a manual gain.
 - Replace and Append both work; PSPBGM keeps the track length and loop points, PSPSND keeps its sample
   rate and loop markers without adding or removing samples, and rows that were never imported are left
   alone.  Each re-render appends a `重新应用增益` edit record carrying the previous condition.
@@ -208,6 +211,32 @@ The same files can be previewed and decoded from the command line shown above.
 - **Verified**: new probe `--gaintest` (22 checks, `build\gaintest.txt`); real-file `tests.exe`,
   `bgm_test.exe` (70 checks) and the `--edittest / --loudtest / --snaptest / --v17test / --playtest`
   regressions pass.
+
+### Per-row manual gain and any-format PSPBGM imports (v0.17.0)
+
+- **Manual gain is now per imported row.**  Tick *Manual gain (selected row only)* in *Loudness
+  condition…*: the dB value applies only to the imported row currently selected in the list (replace
+  or append).  Pressing OK re-renders that one row and leaves every other imported row untouched.
+  Each imported row keeps its own manual gain — select a different row and the dialog shows and
+  edits its value.  When the selection is not an imported row the manual controls are disabled and
+  the target label reads *(no imported row selected)*.
+- **The automatic loudness condition stays global.**  Target / tolerance / max boost / max cut /
+  peak ceiling / scopes apply to every imported row without a manual gain, and changing them
+  re-renders only those rows.  A manual gain still takes effect while automatic matching is switched
+  off and is still capped by *Limit peaks to a ceiling*.
+- **PSPBGM accepts any decodable audio.**  *Replace audio…* / *Append audio…* no longer require
+  WAV / AT3 only: MP3, MP4, FLAC, OGG, AAC, M4A, WMA… are decoded to a temporary WAV and encoded to
+  ATRAC3+ (PSPSND has used the same decoder path since v0.16.1).  Replace keeps the track length and
+  loop points (the loop is scaled to the new length), append adds a new track, and both are tracked
+  like WAV imports so the gain can be re-adjusted later.
+- **Fixed**: loading a PSPBGM container prefers the embedded decoder (`ensureEmbeddedDecoder`) over
+  an external `at3tool.exe` / `ffmpeg`, which fixes non-WAV decoding on the PSPBGM page.
+- **Records**: replace / append log `替换音频（MP3→WAV）：…` / `追加音频（MP4→WAV）：…`, manual gain
+  lines read `手动增益 -12.00 dB（优先于自动响度）`, re-apply records carry old and new conditions.
+- **Verified**: `--gaintest <PSND> <PBGM> <mp3> <mp4>` — 49 checks all PASS (per-row manual gain only
+  touches the selected row, automatic changes re-render non-manual rows only, loudness off keeps
+  manual gains, non-WAV replace / append and re-gain); `--edittest` 21, `tests.exe`, `bgm_test.exe`
+  70 checks and the `--loudtest / --snaptest / --v17test / --playtest` regressions pass.
 
 ### Sibling PSPBGM detection removed (v0.16.5)
 
